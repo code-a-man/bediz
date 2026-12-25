@@ -1,0 +1,17 @@
+namespace specimen
+
+pub fn main() fails { std.sys.IoError, bediz.FontError, image.Error } {
+    provide { std.sys.Host } {
+        let font = bediz.Font.parse(std.sys.Fs.read("assets/SpaceGrotesk-Bold.ttf")?)?
+        let c = bediz.Canvas.new(960, 380)?
+        c.fill_rect(0.0, 0.0, 960.0, 380.0, 0x142338ff)
+        c.fill_text(font, "BEDIZ    /    SPACE GROTESK BOLD", 47.0, 55.0, 21.0, 0xffab68ff)?
+        c.fill_text(font, "Çağrı", 38.0, 217.0, 148.0, 0xfff1d3ff)?
+        c.stroke_text(font, "İpek", 517.0, 217.0, 148.0, 0xffab68ff, bediz.Stroke { width: 2.4 })?
+        c.fill_text(font, "Çç  Ğğ  Iı  İi  Öö  Şş  Üü", 45.0, 332.0, 48.0, 0xfff1d3ff)?
+        let caption = "AVATAR"
+        let w = font.measure_text(caption, 48.0)?
+        c.fill_text(font, caption, 912.0-w, 332.0, 48.0, 0xffab68ff)?
+        std.sys.Fs.write("out/bediz-type.png", c.png()?)?
+    }
+}

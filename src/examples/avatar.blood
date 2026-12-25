@@ -1,0 +1,52 @@
+namespace avatar
+
+pub fn draw_icon(mut c: bediz.Canvas, icon: bediz.Surface) fails { bediz.InvalidRadius } {
+    c.save()
+    let clip = bediz.Path.new()
+    clip.circle(116.0, 112.0, 76.0)?
+    c.clip_path(clip, .NonZero)
+    let w = icon.width().to_f64()
+    let h = icon.height().to_f64()
+    let size = std.num.min(w, h)
+    c.draw_image_rect(icon, bediz.ImageRect { x: (w-size)*0.5, y: (h-size)*0.5, w: size, h: size },
+        bediz.ImageRect { x: 40.0, y: 36.0, w: 152.0, h: 152.0 })
+    c.restore()
+}
+
+// Profile card workload. Reuse the background, decode the supplied avatar
+// each time and center-crop it into a circular clip. Labels are still paths.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, image.Error, bediz.InvalidRadius } {
+    provide { std.sys.Host } {
+        let scene = std.json.decode<example.Scene>(std.sys.Fs.read_text("out/scene.json")?)?
+        let bytes = std.sys.Fs.read("out/avatar.png")?
+        let layers: Vec<example.Layer> = []
+        example.append(mut layers, scene.backdrop)
+        let bg = bediz.Canvas.new(960, 320)?
+        for layer in layers { bg.fill_path(layer.path, layer.color, .NonZero) }
+        let background = bg.snapshot()
+        layers.clear()
+        example.append(mut layers, scene.overlay)
+        let draw: u64 = 0
+        let decode: u64 = 0
+        let encode: u64 = 0
+        for i in 0..110u64 {
+            let t0 = std.perf.now_ns()
+            let icon = bediz.Surface.decode(bytes)?
+            let t1 = std.perf.now_ns()
+            let c = bediz.Canvas.new(960, 320)?
+            c.draw_image(background, 0.0, 0.0)
+            draw_icon(mut c, icon)?
+            for layer in layers { c.fill_path(layer.path, layer.color, .NonZero) }
+            let t2 = std.perf.now_ns()
+            let png = c.png()?
+            let t3 = std.perf.now_ns()
+            if i == 0 { std.sys.Fs.write("out/bediz-avatar.png", png)? }
+            if i >= 10 {
+                decode += t1-t0
+                draw += t2-t1
+                encode += t3-t2
+            }
+        }
+        std.sys.Stdio.write_out("100 frames, decode ${decode/100000} us, draw ${draw/100000} us, PNG ${encode/100000} us, ${100000000000/(decode+draw+encode)} frames/s\n")?
+    }
+}

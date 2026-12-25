@@ -1,0 +1,79 @@
+namespace bediz
+
+@derive(Copy)
+pub enum FillRule { NonZero, EvenOdd }
+
+@derive(Copy, Eq)
+priv struct Point { x: f64, y: f64 }
+
+priv fn same(a: Point, b: Point) -> bool { a.x == b.x && a.y == b.y }
+
+priv struct Contour { points: Vec<Point>, curves: Vec<Curve>, closed: bool }
+
+pub struct Path { priv contours: Vec<Contour> }
+
+pub fn Path.new() -> Path { Path { contours: [] } }
+
+// Ignore isolated moves. Equal endpoints alone do not rule out a loop.
+pub fn Path.has_extent(p: Path) -> bool {
+    let origin: Option<Point> = .None
+    for part in p.contours {
+        if part.points.len() == 1 && !part.closed { continue }
+        let a = origin ?? part.points[0]
+        origin = .Some(a)
+        for point in part.points {
+            if !same(a, point) { return true }
+        }
+        for curve in part.curves {
+            if curve.bend is .Quad { control } {
+                if !same(a, control) { return true }
+            } else if curve.bend is .Cubic { first, second } {
+                if !same(a, first) || !same(a, second) { return true }
+            } else { return true }
+        }
+    }
+    false
+}
+
+priv fn discard_pending_move(mut p: Path) {
+    let n = p.contours.len()
+    if n != 0 && p.contours[n-1].points.len() == 1 && !p.contours[n-1].closed {
+        p.contours.truncate(n-1)
+    }
+}
+
+pub fn Path.move_to(mut p: Path, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() { return }
+    discard_pending_move(mut p)
+    p.contours.push(Contour { points: [Point { x, y }], curves: [], closed: false })
+}
+
+pub fn Path.line_to(mut p: Path, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() { return }
+    let n = p.contours.len()
+    if n == 0 { p.move_to(x, y); return }
+    if p.contours[n-1].closed {
+        let first = p.contours[n-1].points[0]
+        p.move_to(first.x, first.y)
+    }
+    let i = p.contours.len()-1
+    p.contours[i].points.push(Point { x, y })
+}
+
+pub fn Path.close(mut p: Path) {
+    let n = p.contours.len()
+    if n > 0 { p.contours[n-1].closed = true }
+}
+
+pub fn Path.rect(mut p: Path, x: f64, y: f64, w: f64, h: f64) {
+    if !(x+w).is_finite() || !(y+h).is_finite() { return }
+    p.move_to(x, y)
+    p.line_to(x+w, y)
+    p.line_to(x+w, y+h)
+    p.line_to(x, y+h)
+    p.close()
+}
+
+pub fn Canvas.fill_path(mut c: Canvas, path: Path, color: u32, rule: FillRule) {
+    paint_path(mut c, path, color, rule, false)
+}

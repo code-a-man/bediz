@@ -1,0 +1,140 @@
+namespace bediz
+
+// A horizontal translation preserves the scanline cuts and winding order.
+// Keep the unrounded trapezoids, not samples of a shifted A8 image.
+priv struct GlyphBands {
+    id: u64, x: f64, y: f64, size: f64
+    y0: u64, y1: u64, data: Vec<u8>
+}
+
+@inline
+priv fn band_value(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_be(data,at))
+}
+
+// Integrate each boundary independently. For a slope contained in one
+// column its mean x is exact. Wider slopes contribute the difference of
+// the cumulative triangular areas at successive column boundaries.
+@inline
+priv fn band_edge(mut row: [f64], a: f64, b: f64, dy: f64, right: bool) {
+    let x = a.to_u64()
+    let end = b.ceil().to_u64()
+    if end <= x { return }
+    if end == x+1 {
+        let middle = (a+b)*0.5-x.to_f64()
+        row[x] += (if right { middle } else { 1.0-middle })*dy
+        return
+    }
+    let scale = 0.5*dy/(b-a)
+    let prev = 0.0
+    while x+1 < end {
+        let d = (x+1).to_f64()-a
+        let next = scale*d*d
+        row[x] += (if right { dy-(next-prev) } else { next-prev })
+        prev = next
+        x += 1
+    }
+    let d = b-x.to_f64()
+    let tail = scale*d*d
+    row[x] += (if right { tail } else { dy-tail })
+}
+
+@inline
+priv fn glyph_band(mut row: [f64], l: Hit, r: Hit, dy: f64) {
+    let a = std.num.min(l.top,l.bottom)
+    let b = std.num.max(l.top,l.bottom)
+    let c = std.num.min(r.top,r.bottom)
+    let d = std.num.max(r.top,r.bottom)
+    let start = b.ceil().to_u64()
+    let end = c.to_u64()
+    if start <= end {
+        band_edge(mut row,a,b,dy,false)
+        for i in start..end { row[i] += dy }
+        band_edge(mut row,c,d,dy,true)
+    } else {
+        for i in a.to_u64()..d.ceil().to_u64() {
+            let lo = i.to_f64()
+            row[i] += (area(r,lo,lo+1.0)-area(l,lo,lo+1.0))*dy
+        }
+    }
+}
+
+priv fn replay_bands(b: GlyphBands, x: f64, width: u32, height: u32, mut mask: Mask) -> bool {
+    let data = b.data.view_of()
+    if data.len() < 60 || (data.len()-16)%44 != 0 || b.y1 <= b.y0 ||
+        b.y1 > height.to_u64() || b.y1-b.y0 > 129 { return false }
+    let shift = x-b.x
+    let left = band_value(data,0)+shift
+    let right = band_value(data,8)+shift
+    if !(left > 0.0 && right < width.to_f64() && right > left && right-left <= 96.0) { return false }
+    let bounds = Rect { left,right,top: b.y0.to_f64(),bottom: b.y1.to_f64() }
+    mask = new_mask(bounds,true)
+    let row = Vec.filled<f64>(mask.x1-mask.x0,0.0)
+    let dx = shift-mask.x0.to_f64()
+    let w = row.len().to_f64()
+    let y = b.y0
+    let i = 16u64
+    while i < data.len() {
+        let next = std.bytes.load_u32_be(data,i).to_u64()
+        if next < y || next >= b.y1 { return false }
+        while y < next { store_row(mut mask,mut row,y,true); y += 1 }
+        let l = Hit { top: band_value(data,i+4)+dx,bottom: band_value(data,i+12)+dx,winding: 1 }
+        let r = Hit { top: band_value(data,i+20)+dx,bottom: band_value(data,i+28)+dx,winding: -1 }
+        let dy = band_value(data,i+36)
+        if !(l.top >= 0.0 && l.bottom >= 0.0 && r.top <= w && r.bottom <= w &&
+            l.top <= r.top && l.bottom <= r.bottom && dy > 0.0 && dy <= 1.0) { return false }
+        glyph_band(mut row.view_of_mut(),l,r,dy)
+        i += 44
+    }
+    store_row(mut mask,mut row,y,true)
+    // Addition can change the last bit at a half-byte coverage threshold.
+    // Regenerate those exceptional masks with the original coordinate order.
+    !mask.tie
+}
+
+priv fn remember_bands(mut cache: GlyphCache, move b: GlyphBands) {
+    let n = b.data.cap()
+    if n > cache.band_budget || b.data.len() < 60 || b.data.len() >= 32768 { return }
+    while cache.bands.len() >= 128 || n > cache.band_budget-cache.band_used {
+        let last = cache.bands.len()-1
+        // Preserve insertion order across eviction and snapshot reloads.
+        for i in 0..last { cache.bands.swap(i,i+1) }
+        cache.band_used -= cache.bands[last].data.cap()
+        cache.bands.truncate(last)
+    }
+    cache.band_used += n
+    cache.bands.push(move b)
+}
+
+priv fn save_bands(cache: GlyphCache, mut out: Vec<u8>) {
+    out.push_u32_be(cache.bands.len().to_u32())
+    for b in cache.bands {
+        out.push_u32_be(b.data.len().to_u32())
+        out.push_u32_be(b.id.to_u32())
+        out.push_u32_be(b.y0.to_u32())
+        out.push_u32_be(b.y1.to_u32())
+        out.push_u64_be(b.x.to_bits())
+        out.push_u64_be(b.y.to_bits())
+        out.push_u64_be(b.size.to_bits())
+        out.append_copy(b.data)
+    }
+}
+
+priv fn load_bands(mut cache: GlyphCache, src: [u8]) {
+    if src.len() < 4 || cache.band_budget == 0 { return }
+    let count = std.bytes.load_u32_be(src,0).to_u64()
+    if count > 128 { return }
+    let i = 4u64
+    for _ in 0..count {
+        if i+40 > src.len() { return }
+        let n = std.bytes.load_u32_be(src,i).to_u64()
+        let end = i+40+n
+        if end > src.len() || n < 60 || n >= 32768 || (n-16)%44 != 0 { return }
+        remember_bands(mut cache,GlyphBands {
+            id: std.bytes.load_u32_be(src,i+4).to_u64(),y0: std.bytes.load_u32_be(src,i+8).to_u64(),
+            y1: std.bytes.load_u32_be(src,i+12).to_u64(),x: band_value(src,i+16),y: band_value(src,i+24),
+            size: band_value(src,i+32),data: src[i+40..end].to_vec()
+        })
+        i = end
+    }
+}

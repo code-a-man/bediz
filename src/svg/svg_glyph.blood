@@ -1,0 +1,56 @@
+namespace bediz
+
+// SVG canvas exports TrueType glyphs on a canonical 64 ppem outline
+// grid with six fractional bits. Advances use the requested ppem instead.
+pub fn GlyphCache.svg_outline(cache: GlyphCache, text: str, x: f64, y: f64, size: f64) -> Path fails { FontError } {
+    let f = cache.font
+    if f.cff.table.end != 0 { return text_path(f,text,x,y,size)? }
+    let path = Path.new()
+    let scale = size/f.units.to_f64()
+    let pen = canvas_pen(f,text,scale)?
+    let shape = Outline { points: [], flags: [], ends: [] }
+    let canonical = (4096.0*65536.0/f.units.to_f64()).round()/65536.0
+    let advance_scale = (scale*4194304.0).round()/64.0
+    let adjustment = 0.0
+    for code in text.chars() {
+        let .Some((id,origin)) = canvas_glyph(mut pen,f,code,scale)? else { continue }
+        let dx = (x.to_f32()+(origin+adjustment).to_f32()).to_f64()
+        let width = advance(f,id)
+        adjustment += (width*advance_scale).round()/65536.0-width*scale
+        svg_glyph(f,id,mut shape,mut path,dx,y,size,canonical)?
+    }
+    path
+}
+
+priv fn svg_glyph(f: Font, id: u64, mut shape: Outline, mut path: Path, x: f64, y: f64,
+                  size: f64, canonical: f64) fails { FontError } {
+    shape.points.clear()
+    shape.flags.clear()
+    shape.ends.clear()
+    shape.parts = 0
+    read_glyph(f,id,0,mut shape)?
+    for p in mut shape.points {
+        p.x = (p.x*canonical).round()
+        p.y = (p.y*canonical).round()
+    }
+    append_glyph(mut path,shape,x,y,size/4096.0,true)
+}
+
+priv fn svg_letter(f: Font, id: u64, size: f64, style: FontSynthesis) -> str fails { FontError } {
+    let shape = Outline { points: [], flags: [], ends: [] }
+    let path = Path.new()
+    if f.cff.table.end == 0 {
+        let canonical = (4096.0*65536.0/f.units.to_f64()).round()/65536.0
+        svg_glyph(f,id,mut shape,mut path,0.0,0.0,size,canonical)?
+    } else { place_outline(f,id,mut shape,mut path,0.0,0.0,size/f.units.to_f64())? }
+    if style.italic { path.transform(Matrix { c: -0.25 }) }
+    if style.bold {
+        let reverse = f.cff.table.end != 0
+        if reverse { path.transform(Matrix { a: -1.0 }) }
+        let rim = stroke_outline(path,Stroke { width:size/32.0,miter_limit:4.0 },flatness(Matrix {}),true)
+        rim.append_path(move path,Matrix {})
+        if reverse { rim.transform(Matrix { a: -1.0 }) }
+        return rim.to_svg()
+    }
+    path.to_svg()
+}

@@ -1,0 +1,113 @@
+namespace bediz
+
+// The SVG package handles linear gradients. For documents with radial
+// paints, reuse Bediz's two-circle shader and the Canvas path rasterizer.
+priv struct SvgRamp { key: str, paint: Paint, transform: svg.Transform }
+
+priv fn field(event: SvgEvent, key: str, fallback: str = "") -> str {
+    for i in 0..event.attrs.len()/2 {
+        if event.attrs[2*i] == key { return event.attrs[2*i+1].clone() }
+    }
+    fallback.clone()
+}
+
+priv fn ramp_number(event: SvgEvent, key: str, fallback: f64) -> f64 fails { InvalidSvg } {
+    let value = std.text.trim(field(event,key))
+    if value == "" { return fallback }
+    let i = 0u64
+    let .Some(n) = svg_number(value,mut i,false) else { fail InvalidSvg {} }
+    if i == value.len() { return n }
+    if i+1 == value.len() && value.byte(i) == '%' && (key == "offset" || key == "stop-opacity") { return n*0.01 }
+    fail InvalidSvg {}
+}
+
+priv fn read_ramp(event: SvgEvent) -> SvgRamp fails { InvalidSvg } {
+    if field(event,"gradientUnits") != "userSpaceOnUse" || field(event,"spreadMethod","pad") != "pad" { fail InvalidSvg {} }
+    let key = field(event,"id")
+    if key == "" || key.len() > 1024 { fail InvalidSvg {} }
+    let transform = field(event,"gradientTransform")
+    let matrix = svg.parse_transform(transform,svg.Span { start: 0, end: transform.len() })
+    let paint = if event.tag == "radialGradient" {
+        let x = ramp_number(event,"cx",0.0)?
+        let y = ramp_number(event,"cy",0.0)?
+        let fx = ramp_number(event,"fx",x)?
+        let fy = ramp_number(event,"fy",y)?
+        let r = ramp_number(event,"r",0.0)?
+        let fr = ramp_number(event,"fr",0.0)?
+        let .Ok(p) = try Paint.radial(fx,fy,fr,x,y,r) else { fail InvalidSvg {} }
+        move p
+    } else {
+        Paint.linear(ramp_number(event,"x1",0.0)?,ramp_number(event,"y1",0.0)?,
+                     ramp_number(event,"x2",0.0)?,ramp_number(event,"y2",0.0)?)
+    }
+    SvgRamp { key: "url(#$key)", paint: move paint, transform: matrix }
+}
+
+priv fn ramp_stop(event: SvgEvent, mut paint: Paint) fails { InvalidSvg } {
+    let value = field(event,"stop-color","black")
+    let .Some(c) = svg.parse_color(value,svg.Span { start: 0, end: value.len() }) else { fail InvalidSvg {} }
+    let alpha = std.num.clamp(ramp_number(event,"stop-opacity",1.0)?,0.0,1.0)
+    let rgba = (c.r.to_u32()<<24)|(c.g.to_u32()<<16)|(c.b.to_u32()<<8)|(c.a.to_f64()*alpha).round().to_u32()
+    let n = paint.stops.len()
+    let prev = if n == 0 { 0.0 } else { paint.stops[n-1].t }
+    let t = std.num.clamp(ramp_number(event,"offset",0.0)?,prev,1.0)
+    paint.stops.push(Stop { t, color: rgba })
+}
+
+priv fn ramp_matrix(t: svg.Transform) -> Matrix {
+    Matrix { a:t.a, b:t.b, c:t.c, d:t.d, e:t.e, f:t.f }
+}
+
+// Apply the inverse gradient transform to the geometry and compose the
+// forward transform into the canvas. Only the shader changes coordinates.
+priv fn ramp_path(event: SvgEvent, ramps: Vec<SvgRamp>, root: svg.Transform, mut c: Canvas) fails { InvalidSvg } {
+    let fill = field(event,"fill")
+    let style = std.text.trim(field(event,"style"))
+    for ramp in ramps {
+        if fill != ramp.key && style != "fill:${ramp.key}" && style != "fill:${ramp.key};" { continue }
+        if ramp.paint.stops.len() == 0 { fail InvalidSvg {} }
+        let .Some(inv) = ramp.transform.invert() else { fail InvalidSvg {} }
+        let path = Path.from_svg(field(event,"d"))
+        path.transform(ramp_matrix(inv))
+        c.set_transform(ramp_matrix(svg.tf_mul(root,ramp.transform)))
+        c.fill_paint(path,ramp.paint,if field(event,"fill-rule") == "evenodd" { .EvenOdd } else { .NonZero })
+        return
+    }
+    fail InvalidSvg {}
+}
+
+priv fn gradient_paths(bytes: [u8], vp: svg.Viewport, mut dst: svg.Canvas) fails { InvalidSvg } {
+    let events: Vec<SvgEvent> = []
+    let _ = svg_scan(bytes,true,mut events,.System)?
+    let ramps: Vec<SvgRamp> = []
+    let paths = 0u64
+    for e in events {
+        if e.tag == "" || e.tag == "title" || e.tag == "defs" { continue }
+        if e.tag == "radialGradient" || e.tag == "linearGradient" {
+            if ramps.len() >= 256 { fail InvalidSvg {} }
+            ramps.push(read_ramp(e)?)
+        } else if e.tag == "stop" {
+            let n = ramps.len()
+            if n == 0 || ramps[n-1].paint.stops.len() >= 1024 { fail InvalidSvg {} }
+            ramp_stop(e,mut ramps[n-1].paint)?
+        } else {
+            if e.tag != "svg" && e.tag != "g" && e.tag != "path" { fail InvalidSvg {} }
+            for i in 0..e.attrs.len()/2 {
+                let key = e.attrs[2*i]
+                if key == "id" || key == "data-name" || key == "xmlns" || key == "xmlns:xlink" { continue }
+                if e.tag == "svg" && (key == "width" || key == "height" || key == "viewBox" || key == "preserveAspectRatio") { continue }
+                if e.tag == "path" && (key == "d" || key == "fill" || key == "style" || key == "fill-rule") { continue }
+                fail InvalidSvg {}
+            }
+            if e.tag == "path" { paths += 1 }
+        }
+    }
+    if paths == 0 || paths*vp.width*vp.height > 67108864 { fail InvalidSvg {} }
+    let .Ok(c) = try Canvas.new(vp.width.to_u32(),vp.height.to_u32()) else { fail InvalidSvg {} }
+    for e in events {
+        if e.tag == "path" { ramp_path(e,ramps,vp.root_tf,mut c)? }
+    }
+    for i in 0..c.surface.pixels.len() {
+        std.bytes.store_u32_be_slice(mut dst.pixels,i*4,c.surface.pixels[i])
+    }
+}

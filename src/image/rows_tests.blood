@@ -1,0 +1,116 @@
+namespace bediz
+
+test "Canvas image rows match scalar RGBA on short, unaligned and partial blocks" {
+    let src = Surface.new(19,5)?
+    for i in 0..src.pixels.len() {
+        let j = i.to_u32()
+        src.pixels[i] = premul(((j*47 & 255)<<24) | ((j*53 & 255)<<16) |
+            ((j*61 & 255)<<8) | (j*71 & 255),255)
+    }
+    for width in [1u32,3,7,8,9,15,16,17,33,127,128,259] {
+        for height in [2u32,11] {
+            let dst = Canvas.new(width+2,height+1)?
+            let to = ImageRect { x: 1.0, y: 1.0, w: width.to_f64(), h: height.to_f64() }
+            dst.draw_sampled_rect(src,src.bounds(),to,.CanvasLow)
+            let cols = sample_columns(width.to_u64(),1.0,1.0f32/(width.to_f32()/19.0f32),-1.0f32/(width.to_f32()/19.0f32),19)
+            let sy = 1.0f32/(height.to_f32()/5.0f32)
+            for y in 0..height.to_u64() {
+                let v = sample_coord(((y.to_f32()+1.5f32)*sy-sy).to_f64(),5)
+                let ty = (v & 15).to_u32()
+                let iy = v >> 4
+                let line = (y+1)*(width.to_u64()+2)
+                assert dst.surface.pixels[line] == 0 && dst.surface.pixels[line+width.to_u64()+1] == 0
+                for x in 0..width.to_u64() {
+                    let u = cols[x]
+                    let tx = (u & 15).to_u32()
+                    let ix = u >> 4
+                    let pixel = 0u32
+                    for shift in [0u32,8,16,24] {
+                        let sum = 0u32
+                        for j in 0..2u64 {
+                            for i in 0..2u64 {
+                                let at = std.num.min(iy+j,4u64)*19+std.num.min(ix+i,18u64)
+                                let wx = if i == 0 { 16-tx } else { tx }
+                                let wy = if j == 0 { 16-ty } else { ty }
+                                sum += ((src.pixels[at] >> shift) & 255)*wx*wy
+                            }
+                        }
+                        pixel |= (sum >> 8) << shift
+                    }
+                    assert dst.surface.pixels[line+x+1] == pixel
+                }
+            }
+        }
+    }
+}
+
+test "image quads match scalar sampling on reversed, clipped and widely spaced taps" {
+    let src = Surface.new(39,7)?
+    for i in 0..src.pixels.len() {
+        let k = i.to_u32()
+        src.pixels[i] = premul(((k*19 & 255)<<24) | ((k*71 & 255)<<16) |
+            ((k*211 & 255)<<8) | (k*113 & 255),255)
+    }
+    for step in [-2.25f32,-1.75f32,-1.0f32,0.4f32,1.25f32,1.95f32,2.0f32,3.5f32] {
+        let offset = if step < 0.0f32 { 40.0f32 } else { -1.0f32 }
+        let coords = sample_columns(35,0.0,step,offset,39)
+        let groups = sample_quads(coords,39)
+        for t in 0..16u64 {
+            let actual = [0x3c271d7fu32;37]
+            let expected = [0x3c271d7fu32;37]
+            let v = (t%7)*16+t
+            sample_rows(src,coords,groups,v,mut actual[1..36],true)
+            sample_rows(src,coords,[],v,mut expected[1..36],true)
+            for x in 0..37u64 { assert actual[x] == expected[x] }
+        }
+    }
+}
+
+test "image block input and consumed RGBA words preserve premultiplied channels" {
+    for n in 1..26u32 {
+        let data = Vec.filled<u8>(n.to_u64()*4,0)
+        for i in 0..data.len() { data[i] = ((i*193+21)%256).to_u8() }
+        let src = Surface.read_rgba_blocks(n,1,{ at,size =>
+            let buf = [0u8;32]
+            for i in 0..size { buf[i] = data[at+i] }
+            buf
+        })?
+        let c = Canvas.new(n,1)?
+        for i in 0..n.to_u64() {
+            let p = std.bytes.load_u32_be(data,i*4)
+            assert src.pixels[i] == premul(p,255)
+            c.put_pixel(i.to_i64(),0,p)
+        }
+        let copy = c.data()
+        let words = c.into_rgba_le()
+        for i in 0..n.to_u64() { assert words[i] == std.bytes.load_u32_le(copy,i*4) }
+    }
+}
+
+test "image opacity rows match channel arithmetic for all source and global alphas" {
+    let src = [0u32;265]
+    for i in 0..263u64 {
+        let a = i.to_u32() & 255
+        src[i+1] = premul(0xcf2bff00 | a,255)
+    }
+    let bg = 0x1941a9cbu32
+    for alpha in 0..255u32 {
+        for filtered in [false,true] {
+            let dst = [bg;265]
+            opacity_row(src[1..264],mut dst[1..264],alpha,filtered)
+            assert dst[0] == bg && dst[264] == bg
+            for i in 1..264u64 {
+                let scale = alpha+1
+                let a = (src[i] & 255)*scale
+                let keep = (65535-a+((65535-a) >> 8)) >> 8
+                for shift in [0u32,8,16,24] {
+                    let s = ((src[i] >> shift) & 255)*scale
+                    let d = (bg >> shift) & 255
+                    let expected = if alpha == 0 { d } else if filtered { (s >> 8)+(d*(255-(a >> 8))+127)/255 }
+                        else { (s+d*keep) >> 8 }
+                    assert ((dst[i] >> shift) & 255) == expected
+                }
+            }
+        }
+    }
+}

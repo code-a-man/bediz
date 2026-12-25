@@ -1,0 +1,57 @@
+namespace example
+
+@derive(std.Json)
+pub struct Shape { color: u32, rings: Vec<Vec<f64>> }
+
+@derive(std.Json)
+pub struct Scene { backdrop: Vec<Shape>, avatar: Vec<Shape>, overlay: Vec<Shape> }
+
+pub struct Layer { color: u32, path: bediz.Path }
+
+pub fn append(mut layers: Vec<Layer>, shapes: Vec<Shape>) {
+    for shape in shapes {
+        let p = bediz.Path.new()
+        for ring in shape.rings {
+            if ring.len() < 6 { continue }
+            p.move_to(ring[0], ring[1])
+            for i in 1..(ring.len()/2) { p.line_to(ring[i*2], ring[i*2+1]) }
+        }
+        layers.push(Layer { color: (shape.color << 8) | 255, path: move p })
+    }
+}
+
+priv fn prepare(scene: Scene) -> Vec<Layer> {
+    let layers: Vec<Layer> = []
+    append(mut layers, scene.backdrop)
+    append(mut layers, scene.avatar)
+    append(mut layers, scene.overlay)
+    move layers
+}
+
+// Replay the same path fixture as the other CPU rasterizers. The fixture
+// includes text outlines, so these timings do not measure font layout.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, image.Error } {
+    provide { std.sys.Host } {
+        let scene = std.json.decode<Scene>(std.sys.Fs.read_text("out/scene.json")?)?
+        let args = std.os.args()
+        let rebuild = args.len() > 0 && args[0] == "--rebuild"
+        let layers = prepare(scene)
+        let draw: u64 = 0
+        let encode: u64 = 0
+        for i in 0..110u64 {
+            let t0 = std.perf.now_ns()
+            let c = bediz.Canvas.new(960, 320)?
+            if rebuild { layers = prepare(scene) }
+            for layer in layers { c.fill_path(layer.path, layer.color, .NonZero) }
+            let t1 = std.perf.now_ns()
+            let png = c.png()?
+            let t2 = std.perf.now_ns()
+            if i == 0 { std.sys.Fs.write("out/bediz.png", png)? }
+            if i >= 10 {
+                draw += t1-t0
+                encode += t2-t1
+            }
+        }
+        std.sys.Stdio.write_out("${layers.len()} paths, 100 frames, draw ${draw/100000} us, PNG ${encode/100000} us, ${100000000000/(draw+encode)} frames/s\n")?
+    }
+}

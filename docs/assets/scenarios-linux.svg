@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 486" width="1200" height="486" role="img" aria-labelledby="title desc">
+  <title id="title">CPU throughput on Hetzner Linux x64, in images per second</title>
+  <desc id="desc">Bars follow column order and scale independently per row. Report chart, Bediz 43.9 (2.67×), @napi-rs/canvas 16.5 (1×), canvas 17.2 (1.05×). Watermark, Bediz 45.5 (3.42×), @napi-rs/canvas 13.3 (1×), canvas 16.8 (1.26×). Thumbnail, Bediz 111.7 (2.99×), @napi-rs/canvas 37.4 (1×), canvas 31.5 (0.84×). Profile card · PNG 6, Bediz 103 (3.32×), @napi-rs/canvas 31 (1×), canvas 37 (1.19×). Profile card · PNG 1, Bediz 301 (2.57×), @napi-rs/canvas 117 (1×), canvas 99 (0.85×).</desc>
+  <defs>
+    <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse">
+      <path d="M-1 1L1-1M0 7L7 0M6 8L8 6" stroke="#eeeaea" stroke-width="2"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="486" fill="#090909"/>
+  <g font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="23" fill="#eae7e7">
+    <g font-size="20" fill="#b9b4b5">
+      <text x="36" y="51">IMAGES / SEC</text>
+      <text x="339" y="51">napi-rs = 1×</text>
+      <g text-anchor="end">
+        <text x="771" y="51" fill="#ff5268">bediz</text>
+        <text x="1005" y="51">@napi-rs/canvas</text>
+        <text x="1164" y="51">canvas</text>
+      </g>
+    </g>
+  <g transform="translate(0 111)">
+    <text x="36" y="7">Report chart</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="115.2" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="120.5" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">43.9</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.67×</text>
+      <text x="1005" y="-3" fill="#eae7e7">16.5</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">17.2</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.05×</text>
+    </g>
+  </g>
+  <g transform="translate(0 177)">
+    <text x="36" y="7">Watermark</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="89.8" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="113.3" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">45.5</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">3.42×</text>
+      <text x="1005" y="-3" fill="#eae7e7">13.3</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">16.8</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.26×</text>
+    </g>
+  </g>
+  <g transform="translate(0 243)">
+    <text x="36" y="7">Thumbnail</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="102.8" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="86.7" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">111.7</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.99×</text>
+      <text x="1005" y="-3" fill="#eae7e7">37.4</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">31.5</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.84×</text>
+    </g>
+  </g>
+  <g transform="translate(0 309)">
+    <text x="36" y="7">Profile card · PNG 6</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="92.4" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="110.3" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">103</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">3.32×</text>
+      <text x="1005" y="-3" fill="#eae7e7">31</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">37</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.19×</text>
+    </g>
+  </g>
+  <g transform="translate(0 375)">
+    <text x="36" y="7">Profile card · PNG 1</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="119.3" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="101.0" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">301</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.57×</text>
+      <text x="1005" y="-3" fill="#eae7e7">117</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">99</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.85×</text>
+    </g>
+  </g>
+    <g font-size="19" fill="#b9b4b5">
+      <text x="36" y="445">Hetzner Linux x64   /   Node 24.15.0   /   CPU</text>
+      <text x="1164" y="445" text-anchor="end">PNG level 6 unless marked PNG 1</text>
+    </g>
+  </g>
+</svg>

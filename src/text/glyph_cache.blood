@@ -1,0 +1,277 @@
+namespace bediz
+
+// A nonzero second is the following glyph id plus one. Both origins are
+// exact since a change in spacing also changes the combined coverage.
+priv struct GlyphMask {
+    id: u64, x: f64, y: f64, size: f64, second: u64, next_x: f64, mask: Mask
+}
+
+// Each cache owns one face. Absolute subpixel origins avoid quantization or
+// accidental reuse of coverage clipped at a different surface boundary.
+pub struct GlyphCache {
+    priv font: Font
+    priv entries: Vec<GlyphMask>
+    priv bands: Vec<GlyphBands>
+    priv band_budget: u64
+    priv band_used: u64 = 0
+    priv budget: u64
+    priv next_victim: u64 = 0
+    priv dirty: bool = false
+    priv used: u64 = 0
+    priv width: u32 = 0
+    priv height: u32 = 0
+}
+
+pub fn GlyphCache.new(move font: Font, mask_bytes: u64) -> GlyphCache {
+    let reserve = if mask_bytes >= 262144 { mask_bytes/4 } else { 0u64 }
+    GlyphCache { font: move font, entries: [], bands: [], band_budget: reserve, budget: mask_bytes-reserve }
+}
+
+pub fn GlyphCache.measure_text(cache: GlyphCache, text: str, size: f64) -> f64 fails { FontError } {
+    let scale = size/cache.font.units.to_f64()
+    let pen = canvas_pen(cache.font, text, scale)?
+    for code in text.chars() { let _ = canvas_glyph(mut pen, cache.font, code, scale)? }
+    pen_width(pen, cache.font, size)
+}
+
+priv fn reset_masks(mut cache: GlyphCache, c: Canvas) {
+    cache.entries.clear()
+    cache.bands.clear()
+    cache.band_used = 0
+    cache.used = 0
+    cache.next_victim = 0
+    cache.width = c.surface.width
+    cache.height = c.surface.height
+}
+
+priv fn lookup_mask(mut cache: GlyphCache, mut c: Canvas, id: u64, x: f64, y: f64, size: f64, pinned: u64,
+                    second: u64 = 0, next_x: f64 = 0.0) -> Option<u64> fails { FontError } {
+    // Keep fixed labels compact. Record geometry only after the same
+    // glyph actually moves horizontally at this size and baseline.
+    let moved = false
+    for i in 0..cache.entries.len() {
+        let g = cache.entries[i]
+        if g.id == id && g.y == y && g.size == size && g.second == second && g.next_x == next_x {
+            if g.x == x { return .Some(i) }
+            moved = true
+        }
+    }
+    let mask = Mask { bytes: [] }
+    let reused = false
+    let known = second != 0
+    for b in cache.bands {
+        if known { break }
+        if b.id == id && b.y == y && b.size == size {
+            known = true
+            reused = replay_bands(b,x,cache.width,cache.height,mut mask)
+            break
+        }
+    }
+    if !reused {
+        let shape = Outline { points: [], flags: [], ends: [] }
+        let path = Path.new()
+        let scale = size/cache.font.units.to_f64()
+        place_outline(cache.font,id,mut shape,mut path,x,y,scale)?
+        if second != 0 { place_outline(cache.font,second-1,mut shape,mut path,next_x,y,scale)? }
+        let data: Vec<u8> = []
+        mask = Mask { bytes: [] }
+        raster_bands(mut c,path,.NonZero,Matrix {},.Glyph,mut mask,moved && !known && cache.band_budget > 0,mut data)
+        if data.len() > 0 {
+            remember_bands(mut cache,GlyphBands { id,x,y,size,y0: mask.y0,y1: mask.y1,data: move data })
+        }
+        cache.dirty = true
+    }
+    let cost = mask.bytes.cap()
+    if cost > cache.budget { return .None }
+    // The prefix belongs to the current run. Evict only unused masks so
+    // an unrelated miss cannot force a second raster of the whole label.
+    while cache.entries.len() == 256 || cost > cache.budget-cache.used {
+        let n = cache.entries.len()
+        if n == pinned { return .None }
+        if cache.next_victim < pinned || cache.next_victim >= n { cache.next_victim = pinned }
+        cache.entries.swap(cache.next_victim, n-1)
+        cache.next_victim += 1
+        cache.used -= cache.entries[n-1].mask.bytes.cap()
+        cache.entries.truncate(n-1)
+    }
+    let i = cache.entries.len()
+    cache.used += cost
+    cache.entries.push(GlyphMask { id, x, y, size, second, next_x, mask: move mask })
+    .Some(i)
+}
+
+// Packed margins are conservative beyond 15 columns. When ink may touch,
+// a single nonzero fill is still required for the entire run.
+priv fn separated(a: Mask, b: Mask) -> bool {
+    if a.x1 <= b.x0 || b.x1 <= a.x0 { return true }
+    for y in std.num.max(a.y0, b.y0)..std.num.min(a.y1, b.y1) {
+        let p = a.bytes[a.bytes.len()-(a.y1-y)].to_u64()
+        let q = b.bytes[b.bytes.len()-(b.y1-y)].to_u64()
+        if a.x1 > b.x0+(p & 15)+(q >> 4) && b.x1 > a.x0+(q & 15)+(p >> 4) { return false }
+    }
+    true
+}
+
+priv fn blit_mask(mut s: Surface, mask: Mask, color: u32) {
+    let pixels = s.pixels.view_of_mut()
+    let width = mask.x1-mask.x0
+    for y in mask.y0..mask.y1 {
+        let src = (y-mask.y0)*width
+        let dst = y*s.width.to_u64()+mask.x0
+        blit_alpha(mut pixels[dst..dst+width], mask.bytes.view_of()[src..src+width], color,mask.grid_blend)
+    }
+}
+
+priv fn masked_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: f64, size: f64, color: u32) -> bool fails { FontError } {
+    let m = c.state.matrix
+    let clip = c.state.clip
+    if cache.budget == 0 || !direct(c, false) || c.planes.len() != 0 ||
+        m.a != 1.0 || m.d != 1.0 || m.b != 0.0 || m.c != 0.0 || m.e != 0.0 || m.f != 0.0 ||
+        clip.left != 0.0 || clip.top != 0.0 || clip.right != c.surface.width.to_f64() || clip.bottom != c.surface.height.to_f64() {
+        return false
+    }
+    if cache.width != c.surface.width || cache.height != c.surface.height { reset_masks(mut cache, c) }
+    let scale = size/cache.font.units.to_f64()
+    let pen = canvas_pen(cache.font, text, scale)?
+    let right = 0u64
+    let tie = false
+    let boundary = false
+    let pinned = 0u64
+    for code in text.chars() {
+        let .Some((id, origin)) = canvas_glyph(mut pen, cache.font, code, scale)? else { continue }
+        if cache.font.cff.table.end == 0 {
+            let range = glyph_range(cache.font,id)?
+            if range.start == range.end { continue }
+        }
+        let .Some(i) = lookup_mask(mut cache, mut c, id, x+origin, y, size, pinned)? else { return false }
+        if i < pinned { return false }
+        let mask = cache.entries[i].mask
+        if mask.bytes.len() == 0 { continue }
+        // Clipping or overlapping boxes can split the same contour into
+        // different bands. Keep half-byte ties on the single-path renderer.
+        tie = tie || mask.tie
+        boundary = boundary || mask.x0 < right || mask.x0 == 0 || mask.y0 == 0 ||
+            mask.x1 == cache.width.to_u64() || mask.y1 == cache.height.to_u64()
+        if tie && boundary { return false }
+        let merge = false
+        if mask.x0 < right {
+            for k in 0..pinned {
+                if separated(cache.entries[k].mask, mask) { continue }
+                if k+1 != pinned || cache.entries[k].second != 0 { return false }
+                merge = true
+            }
+        }
+        right = std.num.max(right, mask.x1)
+        if merge {
+            // Rasterize touching letters together so shared pixels are
+            // blended once. A third touching glyph needs the full path.
+            let first = cache.entries[pinned-1].id
+            let start = cache.entries[pinned-1].x
+            let .Some(pair) = lookup_mask(mut cache,mut c,first,start,y,size,pinned,id+1,x+origin)? else { return false }
+            if pair < pinned || cache.entries[pair].mask.tie { return false }
+            cache.entries.swap(pair,pinned-1)
+        } else {
+            cache.entries.swap(i,pinned)
+            pinned += 1
+        }
+    }
+    for i in 0..pinned { blit_mask(mut c.surface, cache.entries[i].mask, color) }
+    true
+}
+
+pub fn GlyphCache.fill_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: f64, size: f64, color: u32) fails { FontError } {
+    if text.len() == 0 || size <= 0.0 || !size.is_finite() || !x.is_finite() || !y.is_finite() { return }
+    if !masked_text(mut cache, mut c, text, x, y, size, color)? {
+        c.fill_text(cache.font, text, x, y, size, color)?
+    }
+}
+
+// Transient A8 masks for hosts that cannot retain Blood objects between calls.
+// The caller must keep each snapshot paired with the identical font bytes.
+pub fn GlyphCache.masks_changed(cache: GlyphCache) -> bool { cache.dirty }
+
+pub fn GlyphCache.save_masks(cache: GlyphCache) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16+cache.entries.len()*48+cache.used+cache.bands.len()*40+cache.band_used)
+    out.push_u32_be(cache.width)
+    out.push_u32_be(cache.height)
+    out.push_u16_be(cache.next_victim.to_u16())
+    out.push_u16_be(cache.entries.len().to_u16())
+    for g in cache.entries {
+        out.push_u32_be(g.id.to_u32())
+        out.push_u32_be((g.second.to_u32() << 1) | (if g.mask.tie { 1u32 } else { 0u32 }))
+        out.push_u64_be(g.x.to_bits())
+        out.push_u64_be(g.y.to_bits())
+        out.push_u64_be(g.size.to_bits())
+        out.push_u32_be(g.mask.x0.to_u32())
+        out.push_u32_be(g.mask.y0.to_u32())
+        out.push_u32_be(g.mask.x1.to_u32())
+        out.push_u32_be(g.mask.y1.to_u32())
+        if g.second != 0 { out.push_u64_be(g.next_x.to_bits()) }
+        out.append_copy(g.mask.bytes)
+    }
+    save_bands(cache,mut out)
+    out
+}
+
+pub fn GlyphCache.load_masks(mut cache: GlyphCache, c: Canvas, src: [u8]) {
+    reset_masks(mut cache, c)
+    cache.dirty = false
+    if src.len() < 12 || std.bytes.load_u32_be(src, 0) != cache.width
+        || std.bytes.load_u32_be(src, 4) != cache.height { return }
+    let count = std.bytes.load_u16_be(src, 10).to_u64()
+    if count > 256 { return }
+    cache.next_victim = std.bytes.load_u16_be(src, 8).to_u64()
+    let i = 12u64
+    while i+48 <= src.len() && cache.entries.len() < count {
+        let x0 = std.bytes.load_u32_be(src, i+32).to_u64()
+        let y0 = std.bytes.load_u32_be(src, i+36).to_u64()
+        let x1 = std.bytes.load_u32_be(src, i+40).to_u64()
+        let y1 = std.bytes.load_u32_be(src, i+44).to_u64()
+        if x1 < x0 || y1 < y0 || x1 > cache.width.to_u64() || y1 > cache.height.to_u64() { return }
+        let flags = std.bytes.load_u32_be(src,i+4)
+        let second = (flags >> 1).to_u64()
+        if second > cache.font.glyphs { return }
+        let data = if second == 0 { i+48 } else { i+56 }
+        let end = data+(x1-x0+1)*(y1-y0)
+        if end > src.len() || end-data > cache.budget-cache.used { return }
+        let next_x = if second == 0 { 0.0 } else { std.f64.from_bits(std.bytes.load_u64_be(src,i+48)) }
+        let bytes = src[data..end].to_vec()
+        if bytes.cap() > cache.budget-cache.used { return }
+        cache.used += bytes.cap()
+        let tie = (flags & 1) != 0
+        let mask = Mask { x0, y0, x1, y1, tie, bytes: move bytes }
+        cache.entries.push(GlyphMask {
+            id: std.bytes.load_u32_be(src, i).to_u64(), second, next_x,
+            x: std.f64.from_bits(std.bytes.load_u64_be(src, i+8)),
+            y: std.f64.from_bits(std.bytes.load_u64_be(src, i+16)),
+            size: std.f64.from_bits(std.bytes.load_u64_be(src, i+24)),
+            mask: move mask
+        })
+        i = end
+    }
+    if cache.entries.len() == count { load_bands(mut cache,src[i..src.len()]) }
+}
+
+pub fn GlyphCache.text_outline(cache: GlyphCache, text: str, x: f64, y: f64, size: f64) -> Path fails { FontError } {
+    text_path(cache.font, text, x, y, size)?
+}
+
+@derive(Copy)
+pub struct FontSynthesis { italic: bool, bold: bool }
+
+// Synthesize missing styles on the outline, leaving advances unchanged.
+// TrueType and CFF have opposite exterior winding. Reflect the latter
+// while making the stroke so the added ink has matching winding.
+pub fn GlyphCache.styled_outline(cache: GlyphCache, text: str, x: f64, y: f64, size: f64,
+                                style: FontSynthesis) -> Path fails { FontError } {
+    let path = cache.text_outline(text,x,y,size)?
+    if style.italic { path.transform(Matrix { c: -0.25, e: y*0.25 }) }
+    if style.bold {
+        let reverse = cache.font.cff.table.end != 0
+        if reverse { path.transform(Matrix { a: -1.0 }) }
+        let rim = stroke_outline(path, Stroke { width: size/32.0, miter_limit: 4.0 }, flatness(Matrix {}))
+        path.append_path(move rim, Matrix {})
+        if reverse { path.transform(Matrix { a: -1.0 }) }
+    }
+    move path
+}

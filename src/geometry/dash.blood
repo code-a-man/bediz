@@ -1,0 +1,100 @@
+namespace bediz
+
+@derive(Copy)
+pub enum DashError { InvalidPattern, TooManySegments }
+
+// Split in local coordinates. Each run stays connected across vertices so that
+// the stroker adds joins there and caps only at the ends of the dash.
+priv fn dash_contour(mut stroke: Path, pts: Vec<Point>, closed: bool, style: Stroke,
+                     pattern: [f64], period: f64, phase: f64, mut budget: u64) fails { DashError } {
+    let count = pattern.len()
+    let index: u64 = 0
+    let skip = phase
+    while skip > 0.0 && skip >= pattern[index%count] {
+        skip -= pattern[index%count]
+        index += 1
+    }
+    let left = pattern[index%count]-skip
+    let runs: Vec<Vec<Point>> = []
+    let current: Vec<Point> = []
+    let edges = if closed { pts.len() } else { pts.len()-1 }
+    for i in 0..edges {
+        let a = pts[i]
+        let b = pts[(i+1)%pts.len()]
+        let length = (b.x-a.x).hypot(b.y-a.y)
+        if !length.is_finite() || length/period > budget.to_f64() { fail DashError.TooManySegments }
+        let tangent = if length > 0.0 { direction(a, b) } else { Point { x: 0.0, y: 0.0 } }
+        let start = a
+        let pos = 0.0
+        loop {
+            let step = std.num.min(left, length-pos)
+            let end = if step == length-pos { b } else { offset(a, tangent, pos+step) }
+            if index%2 == 0 {
+                if current.len() == 0 { current.push(start) }
+                current.push(end)
+            } else if step > 0.0 && current.len() > 0 {
+                runs.push(move current)
+                current = []
+            }
+            left -= step
+            if left == 0.0 {
+                if budget == 0 { fail DashError.TooManySegments }
+                budget -= 1
+                index += 1
+                left = pattern[index%count]
+            }
+            if step == length-pos { break }
+            if step > 0.0 && pos+step == pos { fail DashError.TooManySegments }
+            pos += step
+            start = end
+        }
+    }
+    if current.len() > 0 { runs.push(move current) }
+    if closed && runs.len() > 0 && same(runs[0][0], pts[0]) {
+        let last = runs.len()-1
+        if same(runs[last][runs[last].len()-1], pts[0]) {
+            if last == 0 {
+                outline(mut stroke, mut runs[0], true, style)
+                return
+            }
+            let tail = runs.pop() ?? []
+            tail.append_copy(runs[0])
+            runs[0] = move tail
+        }
+    }
+    for run in mut runs { outline(mut stroke, mut run, false, style) }
+}
+
+pub fn Canvas.stroke_dashed(mut c: Canvas, path: Path, color: u32, style: Stroke,
+                            pattern: [f64], phase: f64) fails { DashError } {
+    c.stroke_dashed_paint(path, Paint.solid(color), style, pattern, phase)?
+}
+
+pub fn Canvas.stroke_dashed_paint(mut c: Canvas, path: Path, paint: Paint, style: Stroke,
+                                  pattern: [f64], phase: f64) fails { DashError } {
+    let stroke = dashed_outline(c, path, style, pattern, phase)?
+    if !style.width.is_finite() || style.width <= 0.0 || determinant(c.state.matrix) == 0.0 { return }
+    c.fill_paint(stroke, paint, .NonZero)
+}
+
+priv fn dashed_outline(c: Canvas, path: Path, style: Stroke, pattern: [f64], phase: f64) -> Path fails { DashError } {
+    let period = 0.0
+    for size in pattern {
+        if size < 0.0 { fail DashError.InvalidPattern }
+        period += size
+    }
+    if pattern.len()%2 == 1 { period *= 2.0 }
+    if !phase.is_finite() || !period.is_finite() { fail DashError.InvalidPattern }
+    if !style.width.is_finite() || style.width <= 0.0 || determinant(c.state.matrix) == 0.0 { return Path.new() }
+    let tolerance = flatness(c.state.matrix)
+    if period == 0.0 { return stroke_outline(path, style, tolerance) }
+    let stroke = Path.new()
+    let points: Vec<Point> = []
+    let budget: u64 = 65536
+    for part in path.contours {
+        points.clear()
+        flatten(part, tolerance, mut points, std.u64.MAX, true)
+        dash_contour(mut stroke, points, part.closed, style, pattern, period, phase.rem_euclid(period), mut budget)?
+    }
+    stroke
+}

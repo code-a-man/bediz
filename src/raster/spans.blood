@@ -1,0 +1,135 @@
+namespace bediz
+
+// Until the next vertex two opposite edges can enclose a single solid run.
+// Return the first row that still needs the general sweep. Reuse intersections
+// at shared row boundaries without accumulating a slope increment.
+priv fn direct_rows(mut surface: Surface, mut mask: Mask, target: Target, edges: [Edge], r: Rect,
+                    start_y: u64, next: f64) -> u64 {
+    let a = edges[0]
+    let b = edges[1]
+    let top = start_y.to_f64()
+    if top < r.top || a.winding == b.winding || a.a.y > top || b.a.y > top { return start_y }
+    let stop = std.num.min(next, std.num.min(a.b.y, b.b.y))
+    if stop < top+1.0 { return start_y }
+    let stop_y = stop.to_u64()
+    let u = edge_x(a, top)
+    let v = edge_x(b, top)
+    if v < u {
+        std.mem.swap(mut a, mut b)
+        std.mem.swap(mut u, mut v)
+    }
+    let y = start_y
+    while y < stop_y {
+        let end = (y+1).to_f64()
+        let left = Hit { top: u, bottom: edge_x(a, end), winding: a.winding }
+        let right = Hit { top: v, bottom: edge_x(b, end), winding: b.winding }
+        let (first, limit) = band_limits(r, left, right)
+        if limit >= first {
+            paint_band(mut surface, mut mask, target, r, y, left, right, first.to_u64(), limit.to_u64())
+        } else {
+            // Thin strokes may cover the same pixel with both slopes.
+            // Integrate their difference once, before rounding and blending.
+            if left.bottom > right.bottom { break }
+            let lo = std.num.max(r.left,std.num.min(left.top,left.bottom))
+            let hi = std.num.min(r.right,std.num.max(right.top,right.bottom))
+            if hi-lo > 4.0 { break }
+            if hi > lo {
+                for x in lo.to_u64()..hi.ceil().to_u64() {
+                    let a = std.num.max(r.left,x.to_f64())
+                    let b = std.num.min(r.right,(x+1).to_f64())
+                    let alpha = weight(area(right,a,b)-area(left,a,b))
+                    edge_pixel(mut surface,mut mask,target,x,y,alpha)
+                }
+            }
+        }
+        u = left.bottom
+        v = right.bottom
+        y += 1
+    }
+    y
+}
+
+// Interior pixels are fully covered. Equal bounds mean the slopes meet
+// at a pixel boundary, so even that case needs no shared coverage buffer.
+@inline
+priv fn band_limits(r: Rect, left: Hit, right: Hit) -> (f64, f64) {
+    let first = std.num.max(r.left, std.num.max(left.top, left.bottom)).ceil()
+    let limit = std.num.min(r.right, std.num.min(right.top, right.bottom)).floor()
+    (first, limit)
+}
+
+@inline(always)
+priv fn edge_pixel(mut surface: Surface, mut mask: Mask, target: Target, x: u64, y: u64, alpha: u32) {
+    if target is .Surface { color, clear } {
+        let pos = y*surface.width.to_u64()+x
+        let opacity = if clear || (color&255) == 255 { alpha } else { scale_byte(color&255, alpha) }
+        let src = if clear { 0u32 } else { scale_pixel(color|255, opacity) }
+        let keep = 255-opacity
+        surface.pixels[pos] = src+scale_pixel(surface.pixels[pos], keep)
+    } else {
+        mask.bytes[(y-mask.y0)*(mask.x1-mask.x0)+x-mask.x0] = alpha.to_u8()
+    }
+}
+
+priv fn paint_band(mut surface: Surface, mut mask: Mask, target: Target, r: Rect, y: u64,
+                   left: Hit, right: Hit, first: u64, limit: u64) {
+    let start = std.num.max(r.left, std.num.min(left.top, left.bottom)).to_u64()
+    let stop = std.num.min(r.right, std.num.max(right.top, right.bottom)).ceil().to_u64()
+    if target is .Surface { color, clear } {
+        if !clear && (color&255) == 255 {
+            let pos = y*surface.width.to_u64()
+            let run = surface.pixels.slice_mut(pos+first, pos+limit)
+            for pixel in mut run { pixel = color }
+        } else {
+            span(mut surface, y, first, limit, color, 255, clear)
+        }
+    } else {
+        let base = (y-mask.y0)*(mask.x1-mask.x0)
+        let bytes = mask.bytes.view_of_mut()
+        for i in base+first-mask.x0..base+limit-mask.x0 { bytes[i] = 255 }
+    }
+    // The opposite edge lies entirely outside each sloped run. Its
+    // contribution is the full pixel width on the left and zero on the right.
+    for leading in [true, false] {
+        let x0 = if leading { start } else { limit }
+        let x1 = if leading { first } else { stop }
+        for x in x0..x1 {
+            let lo = std.num.max(r.left, x.to_f64())
+            let hi = std.num.min(r.right, (x+1).to_f64())
+            let alpha = weight(if leading { hi-lo-area(left, lo, hi) } else { area(right, lo, hi) })
+            edge_pixel(mut surface,mut mask,target,x,y,alpha)
+        }
+    }
+}
+
+// Only emit multiple runs directly when their slopes cannot share a pixel.
+// Validate every pair before writing, since fallback must see the original row.
+priv fn direct_spans(mut surface: Surface, target: Target, r: Rect, y: u64, edges: [Edge],
+                     mut hits: Vec<Hit>, rule: FillRule, mut mask: Mask) -> bool {
+    let top = y.to_f64()
+    let end = top+1.0
+    if top < r.top || end > r.bottom || edges.len()%2 != 0 { return false }
+    hits.clear()
+    for e in edges {
+        if e.b.y < end { return false }
+        hits.push(Hit { top: edge_x(e, top), bottom: edge_x(e, end), winding: e.winding })
+    }
+    sort_hits(mut hits)
+    let last = r.left.floor()
+    for i in 0..hits.len()/2 {
+        let a = hits[2*i]
+        let b = hits[2*i+1]
+        if rule is .NonZero && a.winding == b.winding { return false }
+        if i != 0 && std.num.min(a.top, a.bottom) < last { return false }
+        let (first, limit) = band_limits(r, a, b)
+        if limit < first { return false }
+        last = std.num.max(b.top, b.bottom).ceil()
+    }
+    for i in 0..hits.len()/2 {
+        let a = hits[2*i]
+        let b = hits[2*i+1]
+        let (first, limit) = band_limits(r, a, b)
+        paint_band(mut surface, mut mask, target, r, y, a, b, first.to_u64(), limit.to_u64())
+    }
+    true
+}

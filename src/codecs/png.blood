@@ -1,0 +1,296 @@
+namespace bediz
+
+// libpng row masks: None 8, Sub 16, Up 32, Average 64, Paeth 128.
+@derive(Copy)
+pub struct PngOptions { compression_level: u8 = 6, filters: u8 = 248, display_p3: bool = false }
+
+pub struct PngEncoder {
+    priv raw: Vec<u8>
+    priv row: Vec<u8>
+    priv above: Vec<u8>
+    priv scratch: std.compress.deflate.CompressScratch
+}
+
+pub fn PngEncoder.new() -> PngEncoder {
+    PngEncoder { raw: [], row: [], above: [], scratch: std.compress.deflate.CompressScratch.new() }
+}
+
+priv fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let da = (b-c).abs()
+    let db = (a-c).abs()
+    let dc = (a+b-2*c).abs()
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+priv fn residual(row: [u8], above: [u8], i: u64, tag: u8) -> u8 {
+    let a = if i >= 4 { row[i-4].to_i64() } else { 0i64 }
+    let b = if above.len() > 0 { above[i].to_i64() } else { 0i64 }
+    let pred = if tag == 0 { 0i64 } else if tag == 1 { a } else if tag == 2 { b }
+        else if tag == 3 { (a+b)/2 } else {
+            let diag = if above.len() > 0 && i >= 4 { above[i-4].to_i64() } else { 0i64 }
+            paeth(a, b, diag)
+        }
+    row[i].wrapping_sub(pred.to_u8())
+}
+
+// Four RGBA pixels. The first pixel and any tail use the scalar predictor.
+@inline
+priv fn residual16(row: [u8], above: [u8], i: u64, tag: u8) -> simd<u8, 16> {
+    let x = std.simd.u8x16.load(row, i)
+    if tag == 0 { return x }
+    let left = std.simd.u8x16.load(row, i-4)
+    if tag == 1 { return std.simd.u8x16.wrapping_sub(x, left) }
+    let zero = std.simd.u8x16.splat(0)
+    let up = if above.len() == 0 { zero } else { std.simd.u8x16.load(above, i) }
+    let pred = if tag == 2 { up } else if tag == 3 { image.png.average16(left, up) }
+        else if above.len() == 0 { left } else { image.png.paeth16(left, up, std.simd.u8x16.load(above, i-4)) }
+    std.simd.u8x16.wrapping_sub(x, pred)
+}
+
+// Score candidates up to the current best, then emit just the winning row.
+@inline(always)
+priv fn filter_pass(row: [u8], above: [u8], tag: u8, limit: u64, emit: bool, mut dst: [u8]) -> u64 {
+    let cost = 0u64
+    let i = 0u64
+    while i < row.len() && cost < limit {
+        if i >= 4 && i+16 <= row.len() {
+            let d = residual16(row, above, i, tag)
+            if emit {
+                std.simd.u8x16.store(d, mut dst, i+1)
+            } else {
+                let mag = std.simd.u8x16.min(d, std.simd.u8x16.wrapping_sub(std.simd.u8x16.splat(0), d))
+                cost += std.simd.i16x16.reduce_add(std.simd.i16x16.widen_u8(mag)).to_u64()
+            }
+            i += 16
+        } else {
+            let d = residual(row, above, i, tag)
+            if emit { dst[i+1] = d } else { cost += std.num.min(d.to_u64(), 256-d.to_u64()) }
+            i += 1
+        }
+    }
+    cost
+}
+
+// Pick the allowed filter with the smallest sum of absolute signed residuals.
+priv fn filter_subset(row: [u8], above: [u8], mask: u8, mut dst: [u8]) {
+    let best = std.u64.MAX
+    let winner = 0u8
+    for tag in 0..5u8 {
+        if (mask & (8u8 << tag)) == 0 { continue }
+        if mask == (8u8 << tag) { winner = tag; break }
+        let cost = filter_pass(row, above, tag, best, false, mut dst)
+        if cost < best { best = cost; winner = tag }
+    }
+    dst[0] = winner
+    let _ = filter_pass(row, above, winner, std.u64.MAX, true, mut dst)
+}
+
+// Two residuals per lane, each at most 128. Reduce after 255 blocks.
+@inline
+@overflow(wrap)
+priv fn score32(total: simd<u16, 16>, d: simd<u8, 32>) -> simd<u16, 16> {
+    let mag = std.simd.u8x32.min(d,std.simd.u8x32.splat(0)-d)
+    let bytes = [0u8;32]
+    std.simd.u8x32.store(mag,mut bytes,0)
+    let pairs = std.simd.u16x16.load(bytes,0)
+    total+(pairs & std.simd.u16x16.splat(255))+(pairs >> std.simd.u16x16.splat(8))
+}
+
+// Sub and Up are both enabled. Speculatively emit the previous winner.
+// The four leading zeros are the left and diagonal neighbours at x=0.
+// If both neighbours match, all four predictors are exact, including Paeth.
+@overflow(wrap)
+priv fn adaptive_row(current: [u8], previous: [u8], mask: u8, hint: u8, mut dst: [u8]) -> u8 {
+    let row = current[4..current.len()]
+    let above = previous[4..previous.len()]
+    let same = image.png.try_same_or_zero_row(row,above,false,mut dst)
+    if same != 255 {
+        if same == 0 && (mask & 8) == 0 { dst[0] = 1 }
+        return dst[0]
+    }
+    let scores = [0u64;5]
+    let i = 0u64
+    while i+32 <= row.len() {
+        let end = std.num.min(i+255*32,row.len())
+        let t0 = std.simd.u16x16.splat(0)
+        let t1 = t0; let t2 = t0; let t3 = t0; let t4 = t0
+        while i+32 <= end {
+            let x = std.simd.u8x32.load(row,i)
+            let left = std.simd.u8x32.load(current,i)
+            let up = std.simd.u8x32.load(above,i)
+            if (mask & 8) != 0 { t0 = score32(t0,x) }
+            let emit = std.simd.u8x32.splat(0)
+            if (((x^left)|(x^up)) != 0u8).bitmask() != 0 {
+                let sub = x-left
+                let vertical = x-up
+                t1 = score32(t1,sub)
+                t2 = score32(t2,vertical)
+                emit = if hint == 1 { sub } else { vertical }
+                if (mask & 64) != 0 {
+                    let avg = x-((left & up)+((left^up) >> std.simd.u8x32.splat(1)))
+                    t3 = score32(t3,avg)
+                    if hint == 3 { emit = avg }
+                }
+                if (mask & 128) != 0 {
+                    let pa = x-image.png.paeth32(left,up,std.simd.u8x32.load(previous,i))
+                    t4 = score32(t4,pa)
+                    if hint == 4 { emit = pa }
+                }
+            }
+            std.simd.u8x32.store(if hint == 0 { x } else { emit },mut dst,i+1)
+            i += 32
+        }
+        scores[0] += image.png.sum_u16x16(t0).to_u64()
+        scores[1] += image.png.sum_u16x16(t1).to_u64()
+        scores[2] += image.png.sum_u16x16(t2).to_u64()
+        scores[3] += image.png.sum_u16x16(t3).to_u64()
+        scores[4] += image.png.sum_u16x16(t4).to_u64()
+    }
+    let winner = 0u8
+    let best = std.u64.MAX
+    for tag in 0..5u8 {
+        if (mask & (8u8 << tag)) == 0 { continue }
+        let cost = scores[tag.to_u64()]
+        for j in i..row.len() {
+            let d = residual(row,above,j,tag)
+            cost += std.num.min(d.to_u64(),256-d.to_u64())
+            if tag == hint { dst[j+1] = d }
+        }
+        if cost < best { best = cost; winner = tag }
+    }
+    dst[0] = winner
+    if winner != hint { let _ = filter_pass(row,above,winner,std.u64.MAX,true,mut dst) }
+    winner
+}
+
+priv fn emit_row(current: [u8], previous: [u8], y: u64, mask: u8, hint: u8, mut dst: [u8]) -> u8 {
+    let row = current[4..current.len()]
+    let prev = previous[4..if y == 0 { 4u64 } else { previous.len() }]
+    if (mask & 48) == 48 && y != 0 && row.len() >= 128 {
+        return adaptive_row(current,previous,mask,hint,mut dst)
+    }
+    if mask == 248 { return image.png.filter_row_hint(row,prev,false,hint,mut dst) }
+    filter_subset(row,prev,mask,mut dst)
+    hint
+}
+
+priv fn png_rows(mut enc: PngEncoder, s: Surface, mask: u8, opaque: bool = false) {
+    let target = if opaque { RgbaTarget.Stored } else { RgbaTarget.Png }
+    let width = s.width.to_u64()
+    let pitch = width*4+1
+    enc.raw.resize_u8(pitch*s.height.to_u64(), 0)
+    if mask != 8 {
+        enc.row.resize_u8(pitch+3, 0)
+        enc.above.resize_u8(pitch+3, 0)
+    }
+    let pixels = s.pixels.view_of()
+    let hint = 2u8
+    for y in 0..s.height.to_u64() {
+        let src = pixels[width*y..width*(y+1)]
+        let dst = enc.raw.slice_mut(pitch*y, pitch*(y+1))
+        if mask == 8 {
+            dst[0] = 0
+            write_rgba(src, mut dst[1..pitch], target)
+            continue
+        }
+        let row = enc.row.slice_mut(4,pitch+3)
+        write_rgba(src, mut row, target)
+        hint = emit_row(enc.row,enc.above,y,mask,hint,mut dst)
+        std.mem.swap(mut enc.row, mut enc.above)
+    }
+}
+
+// Explicit RGBA8 output, including fully opaque surfaces. The returned PNG
+// owns its bytes so the encoder can be reused as soon as this call returns.
+pub fn PngEncoder.encode(mut enc: PngEncoder, c: Canvas, options: PngOptions) -> Vec<u8> {
+    let mask = if options.filters == 0 || (options.filters & 7) != 0 { 248u8 } else { options.filters }
+    png_rows(mut enc, c.surface, mask, c.opaque)
+    finish_png(mut enc,c.surface.width,c.surface.height,options)
+}
+
+// A packed source can feed the PNG filters directly, without expanding
+// to a Surface. Reject translucent blocks so the caller can use the
+// normal premultiplied round trip.
+@inline(always)
+pub fn PngEncoder.opaque_blocks(mut enc: PngEncoder, w: u32, h: u32, options: PngOptions,
+                                read: (u64,u64) -> [u8;32]) -> Option<Vec<u8>> {
+    enc.rgba_blocks(w,h,options,{ at,n => read(at,n) },true)
+}
+
+// Round-trip mixed blocks locally, as putImageData followed by encode
+// would do. The common opaque case needs only a copy.
+@inline(always)
+pub fn PngEncoder.rgba_blocks(mut enc: PngEncoder, w: u32, h: u32, options: PngOptions,
+                              read: (u64,u64) -> [u8;32], opaque_only: bool = false) -> Option<Vec<u8>> {
+    let mask = options.filters
+    if w == 0 || h == 0 || w.to_u64()*h.to_u64() > 32000000 || mask == 0 || (mask&7) != 0 { return .None }
+    let n = w.to_u64()*4
+    enc.raw.resize_u8((n+1)*h.to_u64(),0)
+    if mask != 8 {
+        enc.row.resize_u8(n+4,0)
+        enc.above.resize_u8(n+4,0)
+    }
+    let hint = 2u8
+    let alpha = std.simd.u32x4.splat(0xff000000)
+    for y in 0..h.to_u64() {
+        let base = y*(n+1)
+        let row = if mask == 8 { enc.raw.slice_mut(base+1,base+n+1) } else { enc.row.slice_mut(4,n+4) }
+        let i = 0u64
+        while i < n {
+            let count = std.num.min(n-i,32u64)
+            let bytes = read(y*n+i,count)
+            if count < 32 {
+                for j in 0..count/4 {
+                    let pixel = std.bytes.load_u32_be(bytes,j*4)
+                    if opaque_only && pixel&255 != 255 { return .None }
+                    std.bytes.store_u32_be_slice(mut row,i+j*4,straight(premul(pixel,255)))
+                }
+                break
+            }
+            let v = std.simd.u32x4.load(bytes,0) & std.simd.u32x4.load(bytes,16)
+            if ((v & alpha) != alpha).bitmask() == 0 {
+                std.simd.u8x32.store(std.simd.u8x32.from_array(bytes),mut row,i)
+            } else {
+                if opaque_only { return .None }
+                let pixels = [0u32;8]
+                read_rgba8(bytes,0,mut pixels,0)
+                let (a,b) = rgba8(pixels,0,.Png)
+                store_rgba(a,mut row,i)
+                store_rgba(b,mut row,i+16)
+            }
+            i += 32
+        }
+        if mask == 8 { enc.raw[base] = 0; continue }
+        hint = emit_row(enc.row,enc.above,y,mask,hint,mut enc.raw.slice_mut(base,base+n+1))
+        std.mem.swap(mut enc.row,mut enc.above)
+    }
+    .Some(finish_png(mut enc,w,h,options))
+}
+
+priv fn finish_png(mut enc: PngEncoder,w: u32,h: u32,options: PngOptions) -> Vec<u8> {
+    let level = if options.compression_level <= 9 { options.compression_level } else { 6u8 }
+    let out = Vec.with_capacity_u8(std.num.min(enc.raw.len()+128, 65536))
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_u32_be(13)
+    out.push_bytes(b"IHDR")
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push_bytes([8,6,0,0,0])
+    let header_crc = std.hash.crc32(out.view_of()[12..29])
+    out.push_u32_be(header_crc)
+    if options.display_p3 { write_p3_profile(mut out) }
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_bytes(b"IDAT")
+    let n = std.compress.deflate.deflate_zlib_level_with_scratch_into(enc.raw, level, mut enc.scratch, mut out)
+    let dst = out.view_of_mut()
+    std.bytes.store_u32_le_slice(mut dst, at, n.to_u32().swap_bytes())
+    let crc = std.hash.crc32(out.view_of()[at+4..out.len()])
+    out.push_u32_be(crc)
+    out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    if enc.raw.cap()+enc.row.cap()+enc.above.cap() > 8388608 {
+        // A long-lived encoder should also release the compression workspace.
+        enc = PngEncoder.new()
+    }
+    move out
+}

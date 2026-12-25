@@ -1,0 +1,136 @@
+namespace bediz
+
+// ICC v4 matrix profile. Colorants and the parametric sRGB transfer curve
+// are signed 16.16 values. All three channels use the same curve.
+priv fn p3_xyz(index: u64) -> [u32;3] {
+    match index {
+        0 => [0x83de,0x3dbe,0xffffffbb],
+        1 => [0x4abe,0xb136,0x0ab9],
+        2 => [0x283b,0x110c,0xc8cd],
+        _ => [0xf6d6,0x10000,0xd32d]
+    }
+}
+
+priv fn p3_curve() -> [u32;7] { [0x26666,0xf2a7,0x0d59,0x13d0,0x0a5b,0,0] }
+
+priv fn icc_text(mut out: Vec<u8>, ascii: [u8]) {
+    out.push_bytes(b"mluc")
+    for word in [0u32,1,12] { out.push_u32_be(word) }
+    out.push_bytes(b"enUS")
+    out.push_u32_be(ascii.len().to_u32()*2)
+    out.push_u32_be(28)
+    for byte in ascii { out.push_u16_be(byte.to_u16()) }
+}
+
+priv fn p3_profile() -> Vec<u8> { rgb_profile(false) }
+
+priv fn rgb_profile(srgb: bool) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(460)
+    out.push_u32_be(460)
+    out.push_u32_be(0)
+    out.push_u32_be(0x04300000)
+    out.push_bytes(b"mntrRGB XYZ ")
+    for v in [2026u16,1,1,0,0,0] { out.push_u16_be(v) }
+    out.push_bytes(b"acsp")
+    out.resize_u8(64,0)
+    out.push_u32_be(1)
+    for v in p3_xyz(3) { out.push_u32_be(v) }
+    out.resize_u8(128,0)
+    out.push_u32_be(9)
+    let tags = [b"rXYZ",b"gXYZ",b"bXYZ",b"wtpt",b"rTRC",b"gTRC",b"bTRC",b"desc",b"cprt"]
+    let offsets = [240u32,260,280,300,320,320,320,360,420]
+    let sizes = [20u32,20,20,20,40,40,40,60,40]
+    for i in 0..9u64 {
+        out.push_bytes(tags[i])
+        out.push_u32_be(offsets[i])
+        out.push_u32_be(sizes[i])
+    }
+    for i in 0..4u64 {
+        out.push_bytes(b"XYZ ")
+        out.push_u32_be(0)
+        // D50-adapted sRGB colorants in ICC 16.16 notation.
+        let xyz = if srgb { match i {
+            0 => [0x6fa2u32,0x38f5,0x0390],
+            1 => [0x6299u32,0xb785,0x18da],
+            2 => [0x24a0u32,0x0f84,0xb6cf],
+            _ => p3_xyz(3)
+        } } else { p3_xyz(i) }
+        for v in xyz { out.push_u32_be(v) }
+    }
+    out.push_bytes(b"para")
+    out.push_u32_be(0)
+    out.push_u32_be(0x40000)
+    for v in p3_curve() { out.push_u32_be(v) }
+    icc_text(mut out,if srgb { b"Bediz sRGB D50  " } else { b"Bediz Display P3" })
+    icc_text(mut out,b"Bediz ")
+    move out
+}
+
+priv fn write_p3_profile(mut out: Vec<u8>) {
+    let data = std.compress.deflate.deflate_zlib(p3_profile())
+    out.push_u32_be(data.len().to_u32()+12)
+    let at = out.len()
+    out.push_bytes(b"iCCPDisplay P3\x00\x00")
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[at..out.len()])
+    out.push_u32_be(crc)
+}
+
+// Only accept matching colorants and transfer curves, regardless of profile
+// name or tag order. This is not a general ICC interpreter.
+pub fn is_p3_profile(p: [u8]) -> bool {
+    if p.len() < 132 || std.bytes.load_u32_be(p,0).to_u64() != p.len() ||
+        !std.bytes.eq(p[16..24],b"RGB XYZ ") || !std.bytes.eq(p[36..40],b"acsp") { return false }
+    let count = std.bytes.load_u32_be(p,128).to_u64()
+    if count > (p.len()-132)/12 { return false }
+    let tags = [b"rXYZ",b"gXYZ",b"bXYZ",b"rTRC",b"gTRC",b"bTRC"]
+    let found = [false;6]
+    for i in 0..count {
+        let pos = 132+i*12
+        let off = std.bytes.load_u32_be(p,pos+4).to_u64()
+        let size = std.bytes.load_u32_be(p,pos+8).to_u64()
+        if off+size > p.len() { return false }
+        for j in 0..6u64 {
+            if !std.bytes.eq(p[pos..pos+4],tags[j]) { continue }
+            if j < 3 {
+                if size != 20 || !std.bytes.eq(p[off..off+4],b"XYZ ") { return false }
+                for k in 0..3u64 {
+                    if std.bytes.load_u32_be(p,off+8+4*k) != p3_xyz(j)[k] { return false }
+                }
+            } else {
+                if size != 40 || !std.bytes.eq(p[off..off+4],b"para") ||
+                    std.bytes.load_u32_be(p,off+8) != 0x40000 { return false }
+                for k in 0..7u64 {
+                    if std.bytes.load_u32_be(p,off+12+4*k) != p3_curve()[k] { return false }
+                }
+            }
+            found[j] = true
+        }
+    }
+    for ok in found { if !ok { return false } }
+    true
+}
+
+pub fn png_color_space(bytes: [u8]) -> ColorSpace {
+    if bytes.len() < 33 || !std.bytes.eq(bytes[0..8],b"\x89PNG\r\n\x1a\n") { return .SRGB }
+    let at = 33u64
+    while at+12 <= bytes.len() {
+        let n = std.bytes.load_u32_be(bytes,at).to_u64()
+        let end = at+8+n
+        if end+4 > bytes.len() { break }
+        let tag = bytes[at+4..at+8]
+        if std.bytes.eq(tag,b"IDAT") || std.bytes.eq(tag,b"IEND") { break }
+        let data = bytes[at+8..end]
+        if std.bytes.eq(tag,b"iCCP") && n <= 65536 {
+            let i = 0u64
+            while i < n && i < 80 && data[i] != 0 { i += 1 }
+            if i == 0 || i >= 80 || i+2 >= n || data[i+1] != 0 { break }
+            let .Ok(profile) = try std.compress.deflate.inflate_zlib(data[i+2..n],
+                std.compress.deflate.Options { max_out: 65536 }) else { break }
+            if is_p3_profile(profile) { return .DisplayP3ICC }
+        }
+        if std.bytes.eq(tag,b"cICP") && std.bytes.eq(data,[12,13,0,1]) { return .DisplayP3 }
+        at = end+4
+    }
+    .SRGB
+}

@@ -1,0 +1,56 @@
+namespace bediz
+
+// A host-supplied A8 run has already been positioned in device space.
+pub fn Canvas.accepts_glyph_mask(c: Canvas) -> bool {
+    let m = c.state.matrix
+    m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 &&
+        c.planes.len() == 0 && c.state.filters.len() == 0 && !casts_shadow(c) &&
+        c.state.clip.left == 0.0 && c.state.clip.top == 0.0 &&
+        c.state.clip.right == c.surface.width.to_f64() && c.state.clip.bottom == c.surface.height.to_f64()
+}
+
+pub fn Canvas.fill_glyph_mask(mut c: Canvas, move bytes: Vec<u8>, x0: u64, y0: u64, x1: u64, y1: u64,
+                             ink: [f64;4], color: u32) {
+    if !c.accepts_glyph_mask() || x1 <= x0 || y1 <= y0 || x1 > c.surface.width.to_u64() ||
+        y1 > c.surface.height.to_u64() || (x1-x0)*(y1-y0) != bytes.len() { return }
+    let mask = Mask { x0,y0,x1,y1,bytes: move bytes }
+    let bounds = Path.new()
+    bounds.rect(ink[0],ink[1],ink[2]-ink[0],ink[3]-ink[1])
+    composite_mask(mut c,bounds,.Glyphs,mask,{ _,_,a,_,_ => premul(color,a) })
+}
+
+// Synthetic weight is an outline operation. Sample four times horizontally
+// and low-pass the coverage before collapsing it to a single grayscale mask.
+pub fn Canvas.fill_bold_text(mut c: Canvas, path: Path, color: u32) {
+    let (box,_) = path.bounds()
+    let w = c.surface.width.to_f64()
+    let h = c.surface.height.to_f64()
+    let l = std.num.clamp(box[0].floor()-1.0,0.0,w)
+    let r = std.num.clamp(box[2].ceil()+1.0,0.0,w)
+    let t = std.num.clamp(box[1].floor(),0.0,h)
+    let b = std.num.clamp(box[3].ceil(),0.0,h)
+    if !c.accepts_glyph_mask() || !(r > l && b > t && (r-l)*(b-t) <= 1048576.0) {
+        c.fill_path(path,color,.NonZero)
+        return
+    }
+    let high = Mask { bytes: [] }
+    let bounds = Rect { left: 0.0,top: 0.0,right: (r-l)*4.0,bottom: b-t }
+    let m = Matrix { a:4.0,e:-4.0*l,f:-t }
+    if !grid_polygon_at(mut c.surface,path,0,.NonZero,true,mut high,m,bounds) || high.bytes.len() == 0 {
+        raster(mut c,path,.NonZero,m,.LayerMask { bounds },mut high)
+    }
+    let alpha = Vec.with_capacity_u8(((r-l)*(b-t)).to_u64())
+    let kernel = [1u32,4,12,26,41,44,44,41,26,12,4,1]
+    for y in 0..(b-t).to_u64() {
+        for x in 0..(r-l).to_u64() {
+            let sum = 0u32
+            for j in 0..12u64 {
+                if 4*x+j >= 4 { sum += kernel[j]*coverage(high,4*x+j-4,y) }
+            }
+            let linear = (sum/256).to_f64()/255.0
+            let gray = if linear < 0.9968692 { 1.055*(1.0-(1.0-linear).pow(1.0/2.4)) } else { 1.0-12.92*(1.0-linear) }
+            alpha.push((gray*255.0).round().to_u8())
+        }
+    }
+    c.fill_glyph_mask(move alpha,l.to_u64(),t.to_u64(),r.to_u64(),b.to_u64(),box,color)
+}

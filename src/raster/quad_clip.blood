@@ -1,0 +1,66 @@
+namespace bediz
+
+// Only called for a monotone component whose endpoints bracket the cut.
+priv fn quad_cut(a: f64, p: f64, b: f64, limit: f64) -> f64 {
+    let lo = 0.0
+    let hi = 1.0
+    for _ in 0..32 {
+        let t = (lo+hi)*0.5
+        let x = a+t*(p-a)
+        let y = p+t*(b-p)
+        if (x+t*(y-x) < limit) == (a < limit) { lo = t } else { hi = t }
+    }
+    hi
+}
+
+priv fn quad_strip(mut edges: Vec<GridEdge>, a: Point, p: Point, b: Point, continuous: bool, clip: Rect) -> bool {
+    if std.num.max(a.y,b.y) <= clip.top || std.num.min(a.y,b.y) >= clip.bottom { return true }
+    if (p.x-a.x)*(p.x-b.x) > 0.0 && (std.num.min(a.y,b.y) < clip.top || std.num.max(a.y,b.y) > clip.bottom ||
+        std.num.min(a.x,std.num.min(p.x,b.x)) < clip.left || std.num.max(a.x,std.num.max(p.x,b.x)) > clip.right) {
+        let t = (a.x-p.x)/(a.x-2.0*p.x+b.x)
+        let left = mix_point(a,p,t)
+        let right = mix_point(p,b,t)
+        let peak = mix_point(left,right,t)
+        left.x = peak.x
+        right.x = peak.x
+        return quad_strip(mut edges,a,left,peak,continuous,clip) && quad_strip(mut edges,peak,right,b,continuous,clip)
+    }
+    let from = a
+    let to = b
+    let q = p
+    if a.y < clip.top || a.y > clip.bottom || b.y < clip.top || b.y > clip.bottom {
+        let top = std.num.clamp(a.y,clip.top,clip.bottom)
+        let bottom = std.num.clamp(b.y,clip.top,clip.bottom)
+        let u = if top == a.y { 0.0 } else { quad_cut(a.y,p.y,b.y,top) }
+        let v = if bottom == b.y { 1.0 } else { quad_cut(a.y,p.y,b.y,bottom) }
+        from = quad_at(a,p,b,u,u)
+        to = quad_at(a,p,b,v,v)
+        q = quad_at(a,p,b,u,v)
+        from.y = top
+        to.y = bottom
+    }
+    if std.num.min(from.x,std.num.min(q.x,to.x)) >= clip.left &&
+        std.num.max(from.x,std.num.max(q.x,to.x)) <= clip.right {
+        return grid_curve(mut edges,from,to,q,q,false,continuous)
+    }
+    clip_quad_x(mut edges,from,q,to,continuous,clip)
+}
+
+// Preserve the winding of the discarded parts along each clip boundary.
+priv fn clip_quad_x(mut edges: Vec<GridEdge>, a: Point, p: Point, b: Point, continuous: bool, clip: Rect) -> bool {
+    let x0 = std.num.clamp(a.x,clip.left,clip.right)
+    let x1 = std.num.clamp(b.x,clip.left,clip.right)
+    let from = Point { x: x0,y: a.y }
+    let to = Point { x: x1,y: b.y }
+    if x0 == x1 { grid_edge(mut edges,from,to); return true }
+    let u = if x0 == a.x { 0.0 } else { quad_cut(a.x,p.x,b.x,x0) }
+    let v = if x1 == b.x { 1.0 } else { quad_cut(a.x,p.x,b.x,x1) }
+    let start = quad_at(a,p,b,u,u)
+    let stop = quad_at(a,p,b,v,v)
+    let q = quad_at(a,p,b,u,v)
+    start.x = x0
+    stop.x = x1
+    grid_edge(mut edges,from,start)
+    grid_edge(mut edges,stop,to)
+    grid_curve(mut edges,start,stop,q,q,false,continuous)
+}

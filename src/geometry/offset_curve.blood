@@ -1,0 +1,111 @@
+namespace bediz
+
+// A parallel curve is generally not a Bezier. Fit a chain of quadratics
+// whose control points preserve the tangents at both ends of each piece.
+@derive(Copy)
+priv struct OffsetRay { p: Point, tangent: Point }
+
+priv struct ParallelSegment { a: Point, b: Point, control: Option<Point> = .None, pivot: Option<Point> = .None }
+
+@inline
+priv fn single_point(x: f64, y: f64) -> Point {
+    Point { x: x.to_f32().to_f64(), y: y.to_f32().to_f64() }
+}
+
+// Evaluate position and derivative in the same single-precision basis.
+// Drop the positive degree factor from the derivative before normalizing.
+priv fn offset_axis(a: f32, b: f32, c: f32, d: f32, t: f32, cubic: bool) -> (f32,f32) {
+    let u = b-a
+    if !cubic {
+        let v = d-2.0f32*b+a
+        return ((v*t+2.0f32*u)*t+a,v*t+u)
+    }
+    let v = c-2.0f32*b+a
+    let w = d+3.0f32*(b-c)-a
+    (((w*t+3.0f32*v)*t+3.0f32*u)*t+a,(w*t+2.0f32*v)*t+u)
+}
+
+priv struct OffsetSource { a: Point, d: Point, bend: Bend, svg: bool }
+
+priv fn offset_ray(src: OffsetSource, t: f32, radius: f64) -> Option<OffsetRay> {
+    let a = src.a
+    let d = src.d
+    let (point,v) = if src.bend is .Arc { center,rx,ry,rotation,start,sweep } {
+        let (sin,cos) = rotation.sin_cos()
+        let sectors = (sweep.abs()/(if src.svg { 2.0*std.f64.PI/3.0 } else { 0.5*std.f64.PI })).ceil()
+        let angle = start+arc_offset(sweep,src.svg,t.to_f64()*sectors)
+        let p = if t == 0.0 { a } else if t == 1.0 { d } else { polar(center,rx,ry,angle,sin,cos) }
+        let zero = Point { x: 0.0,y: 0.0 }
+        (p,arc_handle(zero,rx,ry,angle,sin,cos,sweep))
+    } else {
+        let (b,c,cubic) = match src.bend {
+            .Quad { control } => (control,control,false),
+            .Cubic { first,second } => (first,second,true),
+            _ => { return .None }
+        }
+        let (x,dx) = offset_axis(a.x.to_f32(),b.x.to_f32(),c.x.to_f32(),d.x.to_f32(),t,cubic)
+        let (y,dy) = offset_axis(a.y.to_f32(),b.y.to_f32(),c.y.to_f32(),d.y.to_f32(),t,cubic)
+        let dir = Point { x: dx.to_f64(),y: dy.to_f64() }
+        if t == 0.0 && same(a,b) { dir = delta_point(c,a) }
+        if t == 1.0 && same(c,d) { dir = delta_point(d,b) }
+        (Point { x: x.to_f64(),y: y.to_f64() },dir)
+    }
+    let length = v.x.hypot(v.y)
+    if !(length > 0.0 && length.is_finite()) { return .None }
+    let k = radius/length
+    let tangent = single_point(v.x*k,v.y*k)
+    let p = single_point(point.x+tangent.y,point.y-tangent.x)
+    if !drawable_point(p) { return .None }
+    .Some(OffsetRay { p,tangent })
+}
+
+priv fn cross32(a: Point, b: Point) -> f32 {
+    a.x.to_f32()*b.y.to_f32()-a.y.to_f32()*b.x.to_f32()
+}
+
+priv fn fit_offset(a: OffsetRay, mid: OffsetRay, b: OffsetRay, tolerance: f64) -> Option<Point> {
+    let s = a.tangent
+    let e = b.tangent
+    let det = cross32(s,e)
+    if det == 0.0 || s.x*e.x+s.y*e.y < 0.0 { return .None }
+    let gap = single_point(a.p.x-b.p.x,a.p.y-b.p.y)
+    let distance = cross32(e,gap)/det
+    let q = single_point(a.p.x+(s.x.to_f32()*distance).to_f64(),a.p.y+(s.y.to_f32()*distance).to_f64())
+    if !drawable_point(q) { return .None }
+    let left = delta_point(q,a.p)
+    let right = delta_point(b.p,q)
+    if left.x*right.x+left.y*right.y < 0.0 { return .None }
+    // The quadratic can traverse the same arc at a different speed.
+    // Match the midpoint along its normal, tightening the error at the ends.
+    let lo = 0.0
+    let hi = 1.0
+    for _ in 0..16 {
+        let t = (lo+hi)*0.5
+        let delta = delta_point(quad_at(a.p,q,b.p,t,t),mid.p)
+        if delta.x.hypot(delta.y) <= tolerance*(1.0-(2.0*t-1.0).abs()) { return .Some(q) }
+        if delta.x*(b.p.x-a.p.x)+delta.y*(b.p.y-a.p.y) < 0.0 { lo = t } else { hi = t }
+    }
+    .None
+}
+
+priv fn parallel_curve(mut pieces: Vec<ParallelSegment>, src: OffsetSource, radius: f64,
+                       tolerance: f64, start: f32, end: f32, a: OffsetRay, b: OffsetRay) -> bool {
+    if pieces.len() >= 65536 { return false }
+    let t = (start+end)*0.5f32
+    let .Some(mid) = offset_ray(src,t,radius) else { return false }
+    if fit_offset(a,mid,b,tolerance) is .Some(control) {
+        pieces.push(ParallelSegment { a: a.p,b: b.p,control: .Some(control) })
+        return true
+    }
+    let center = midpoint(a.p,b.p)
+    // A cubic inflection can hide at the chord midpoint. Its middle
+    // tangent must also be parallel before collapsing it to a line.
+    if (mid.p.x-center.x).hypot(mid.p.y-center.y) <= tolerance && cross32(a.tangent,b.tangent) == 0.0 &&
+        cross32(a.tangent,mid.tangent) == 0.0 && dot32(a.tangent,mid.tangent) > 0.0 {
+        pieces.push(ParallelSegment { a: a.p,b: b.p })
+        return true
+    }
+    if end-start <= 1.0f32/1024.0f32 { return false }
+    parallel_curve(mut pieces,src,radius,tolerance,start,t,a,mid) &&
+        parallel_curve(mut pieces,src,radius,tolerance,t,end,mid,b)
+}

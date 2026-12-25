@@ -1,0 +1,419 @@
+namespace bediz
+
+// Skia AAClip_setPath_PathHasHole_MaskIsCorrect.
+test "path clip keeps gaps and follows the matrix at clip time" {
+    let c = Canvas.new(8, 8)?
+    let p = Path.new()
+    p.rect(0.0, 0.0, 4.0, 2.0)
+    p.rect(0.0, 4.0, 4.0, 2.0)
+    c.translate(1.0, 1.0)
+    c.clip_path(p, .NonZero)
+    c.reset_transform()
+    c.fill_rect(0.0, 0.0, 8.0, 8.0, 0xffffffff)
+    for y in 0..8i64 {
+        for x in 0..8i64 {
+            let filled = x >= 1 && x < 5 && ((y >= 1 && y < 3) || (y >= 5 && y < 7))
+            assert (c.pixel(x, y) != 0) == filled
+        }
+    }
+}
+
+test "nested even odd clips restore without changing the existing pixels" {
+    let c = Canvas.new(20, 20)?
+    let p = Path.new()
+    p.circle(10.0, 10.0, 9.0)?
+    p.circle(10.0, 10.0, 3.0)?
+    c.clip_path(p, .EvenOdd)
+    c.save()
+    let left = Path.new()
+    left.rect(0.0, 0.0, 10.0, 20.0)
+    c.clip_path(left, .NonZero)
+    c.fill_rect(0.0, 0.0, 20.0, 20.0, 0xff0000ff)
+    assert c.pixel(3, 10) == 0xff0000ff && c.pixel(16, 10) == 0
+    c.restore()
+    c.fill_rect(10.0, 0.0, 10.0, 20.0, 0x00ff00ff)
+    assert c.pixel(16, 10) == 0x00ff00ff && c.pixel(10, 10) == 0
+    c.clip_path(Path.new(), .NonZero)
+    c.clear_rect(0.0, 0.0, 20.0, 20.0)
+    assert c.pixel(3, 10) == 0xff0000ff
+}
+
+test "unbounded operations affect transparent source inside clip only" {
+    for mode in [Composite.Copy, Composite.SourceIn, Composite.SourceOut, Composite.DestinationIn, Composite.DestinationAtop] {
+        let c = Canvas.new(8, 6)?
+        c.fill_rect(0.0, 0.0, 8.0, 6.0, 0x112233ff)
+        c.clip_rect(2.0, 1.0, 4.0, 4.0)
+        c.set_composite(mode)
+        c.fill_rect(3.0, 2.0, 1.0, 1.0, 0xff0000ff)
+        assert c.pixel(0, 0) == 0x112233ff
+        assert c.pixel(2, 1) == 0 && c.pixel(5, 4) == 0
+        if mode == .Copy { assert c.pixel(3, 2) == 0xff0000ff }
+    }
+}
+
+test "global alpha and composite restore, clear ignores both" {
+    let c = Canvas.new(4, 2)?
+    c.fill_rect(0.0, 0.0, 4.0, 2.0, 0x0000ffff)
+    c.save()
+    c.set_composite(.DestinationOut)
+    c.set_global_alpha(0.5)
+    c.fill_rect(0.0, 0.0, 1.0, 1.0, 0xffffffff)
+    c.clear_rect(1.0, 0.0, 1.0, 1.0)
+    c.restore()
+    c.fill_rect(2.0, 0.0, 1.0, 1.0, 0xff0000ff)
+    assert c.pixel(0, 0) == 0x0000ff7f && c.pixel(1, 0) == 0
+    assert c.pixel(2, 0) == 0xff0000ff
+}
+
+test "fractional clip mixes result with old destination after copy" {
+    let c = Canvas.new(3, 1)?
+    c.fill_rect(0.0, 0.0, 3.0, 1.0, 0x0000ffff)
+    let p = Path.new()
+    p.rect(0.5, 0.0, 1.0, 1.0)
+    c.clip_path(p, .NonZero)
+    c.set_composite(.Copy)
+    c.fill_rect(0.0, 0.0, 1.0, 1.0, 0xff0000ff)
+    assert c.pixel(0, 0) == 0x80007fff
+    assert c.pixel(1, 0) == 0x0000ff7f && c.pixel(2, 0) == 0x0000ffff
+}
+
+test "linear gradient sorts stops, clamps ends and samples in transformed coordinates" {
+    let c = Canvas.new(9, 1)?
+    let g = Paint.linear(0.0, 0.0, 2.0, 0.0)
+    g.add_stop(1.0, 0xffffffff)?
+    g.add_stop(0.0, 0x000000ff)?
+    let p = Path.new()
+    p.rect(-1.0, 0.0, 5.0, 1.0)
+    c.translate(1.5, 0.0)
+    c.scale(2.0, 1.0)
+    c.fill_paint(p, g, .NonZero)
+    assert c.pixel(0, 0) == 0x000000ff && c.pixel(3, 0) == 0x808080ff
+    assert c.pixel(5, 0) == 0xffffffff && c.pixel(7, 0) == 0xffffffff
+}
+
+test "equal stops keep insertion order and invalid offsets leave paint unchanged" {
+    let c = Canvas.new(4, 1)?
+    let p = Path.new()
+    p.rect(0.0, 0.0, 4.0, 1.0)
+    let g = Paint.linear(0.0, 0.0, 4.0, 0.0)
+    g.add_stop(0.5, 0xff0000ff)?
+    g.add_stop(0.5, 0x0000ffff)?
+    assert (try g.add_stop(std.f64.NAN, 0xffffffff)).is_err()
+    assert (try g.add_stop(1.1, 0xffffffff)).is_err()
+    c.fill_paint(p, g, .NonZero)
+    assert c.pixel(1, 0) == 0xff0000ff && c.pixel(2, 0) == 0x0000ffff
+}
+
+test "radial gradients use the valid expanding circle root" {
+    let c = Canvas.new(11, 3)?
+    let g = Paint.radial(2.5, 1.5, 0.0, 4.5, 1.5, 6.0)?
+    g.add_stop(0.0, 0xffffffff)?
+    g.add_stop(1.0, 0x000000ff)?
+    let p = Path.new()
+    p.rect(0.0, 0.0, 11.0, 3.0)
+    c.fill_paint(p, g, .NonZero)
+    assert c.pixel(2, 1) == 0xffffffff
+    assert c.pixel(6, 1) == 0x808080ff
+    assert c.pixel(10, 1) == 0x000000ff
+    assert (try Paint.radial(0.0, 0.0, -1.0, 0.0, 0.0, 1.0)).is_err()
+}
+
+test "conic ramp starts at the positive x axis and turns clockwise" {
+    let c = Canvas.new(9, 9)?
+    let g = Paint.conic(0.0, 4.5, 4.5)
+    g.add_stop(0.0, 0x000000ff)?
+    g.add_stop(1.0, 0xffffffff)?
+    let p = Path.new()
+    p.circle(4.5, 4.5, 3.0)?
+    c.stroke_paint(p, g, Stroke { width: 2.0 })
+    assert c.pixel(7, 4) == 0x000000ff && c.pixel(4, 7) == 0x404040ff
+    assert c.pixel(1, 4) == 0x808080ff && c.pixel(4, 1) == 0xbfbfbfff
+    assert c.pixel(4, 4) == 0
+}
+
+test "opaque primaries obey all Porter Duff factors and blend formulas" {
+    let red: u32 = 0xff0000ff
+    let blue: u32 = 0x0000ffff
+    for op in [Composite.SourceOver, Composite.SourceIn, Composite.SourceAtop, Composite.Copy] {
+        assert composite(red, blue, op) == red
+    }
+    for op in [Composite.DestinationOver, Composite.DestinationIn, Composite.DestinationAtop] {
+        assert composite(red, blue, op) == blue
+    }
+    for op in [Composite.SourceOut, Composite.DestinationOut, Composite.Xor] {
+        assert composite(red, blue, op) == 0
+    }
+    assert composite(red, blue, .Multiply) == 0x000000ff
+    assert composite(red, blue, .Screen) == 0xff00ffff
+    assert composite(0xff8080ff, 0xff9090ff, .Lighter) == 0xffffffff
+}
+
+test "blend results remain premultiplied at fractional opacity" {
+    for op in [Composite.SourceOver, Composite.SourceIn, Composite.SourceOut, Composite.SourceAtop,
+               Composite.DestinationOver, Composite.DestinationIn, Composite.DestinationOut,
+               Composite.DestinationAtop, Composite.Xor, Composite.Lighter, Composite.Multiply, Composite.Screen] {
+        for a in [0u32, 1, 95, 127, 128, 254, 255] {
+            for b in [0u32, 1, 63, 127, 128, 254, 255] {
+                let p = composite(premul(0xff44ffff, a), premul(0xffee55ff, b), op)
+                assert (p >> 24) == (p & 255)
+                assert ((p >> 16) & 255) <= (p & 255)
+                assert ((p >> 8) & 255) <= (p & 255)
+            }
+        }
+    }
+}
+
+test "copy outside the canvas respects a transformed clip and ignores the old source bounds" {
+    let c = Canvas.new(16, 16)?
+    c.fill_rect(0.0, 0.0, 16.0, 16.0, 0xffffffff)
+    c.translate(8.0, 8.0)
+    c.rotate(std.f64.PI/4.0)
+    c.clip_rect(-4.0, -4.0, 8.0, 8.0)
+    c.reset_transform()
+    c.set_composite(.Copy)
+    c.fill_rect(-3.0, -3.0, 1.0, 1.0, 0xff0000ff)
+    assert c.pixel(8, 8) == 0 && c.pixel(4, 4) == 0xffffffff
+}
+
+test "gradient alpha is independent of color interpolation" {
+    let c = Canvas.new(1, 1)?
+    let p = Path.new()
+    p.rect(0.0, 0.0, 1.0, 1.0)
+    let g = Paint.linear(0.0, 0.0, 1.0, 0.0)
+    g.add_stop(0.0, 0xff000000)?
+    g.add_stop(1.0, 0x0000ffff)?
+    c.fill_paint(p, g, .NonZero)
+    assert c.pixel(0, 0) == 0x80008080
+}
+
+test "copy ignores invalid and zero area fill rectangles" {
+    let c = Canvas.new(4, 4)?
+    c.fill_rect(0.0, 0.0, 4.0, 4.0, 0x123456ff)
+    c.set_composite(.Copy)
+    c.fill_rect(2.0, 0.0, 0.0, 4.0, 0xffffffff)
+    c.fill_rect(0.0, std.f64.NAN, 4.0, 4.0, 0xffffffff)
+    assert c.pixel(2, 2) == 0x123456ff
+}
+
+// GradientTest.cpp exercises coincident endpoints and nearly vertical ramps.
+test "coincident linear endpoints give no color and vertical ramps vary only by row" {
+    let c = Canvas.new(3, 3)?
+    let p = Path.new()
+    p.rect(0.0, 0.0, 3.0, 3.0)
+    let g = Paint.linear(1.5, 0.5, 1.5, 0.5)
+    g.add_stop(0.0, 0xffffffff)?
+    c.fill_paint(p, g, .NonZero)
+    assert c.pixel(1, 0) == 0
+    let v = Paint.linear(1.5, 0.5, 1.5, 2.5)
+    v.add_stop(0.0, 0x000000ff)?
+    v.add_stop(1.0, 0xffffffff)?
+    c.fill_paint(p, v, .NonZero)
+    for x in 0..3i64 {
+        assert c.pixel(x, 0) == 0x000000ff
+        assert c.pixel(x, 1) == 0x808080ff
+        assert c.pixel(x, 2) == 0xffffffff
+    }
+}
+
+test "gradient rectangles match the general path for scaled, clipped and short rows" {
+    for width in [1u32, 3, 7, 8, 17, 97] {
+        let a = Canvas.new(width, 11)?
+        let b = Canvas.new(width, 11)?
+        a.fill_rect(0.0, 0.0, 97.0, 11.0, 0xff00ff80)
+        b.fill_rect(0.0, 0.0, 97.0, 11.0, 0xff00ff80)
+        let rect = Path.new()
+        rect.rect(0.0, 0.0, 40.0, 10.0)
+        for direction in 0..5u64 {
+            let g = match direction {
+                0 => Paint.linear(0.0, 0.0, 32.0, 0.0),
+                1 => Paint.linear(0.0, 9.0, 0.0, 1.0),
+                2 => Paint.linear(32.0, 9.0, 1.0, 3.0),
+                3 => Paint.radial(5.5, 2.5, 0.0, 5.5, 2.5, 30.0)?,
+                _ => Paint.conic(0.1, 5.5, 4.5)
+            }
+            g.add_stop(0.0, 0x12cc34ff)?
+            g.add_stop(0.5, 0x584a31ff)?
+            g.add_stop(1.0, 0x999973ff)?
+            for i in 0..4u64 {
+                g.set_dither(i != 0)
+                if i == 1 { g.add_stop(0.5, 0xff006681)? }
+                if i == 2 { a.set_global_alpha(0.7); b.set_global_alpha(0.7) }
+                let m = Matrix { a: 2.0, e: if i == 3 { 0.25 } else { 1.0 }, f: 1.0 }
+                a.set_transform(m)
+                b.set_transform(m)
+                a.fill_paint_rect(0.0, 0.0, 40.0, 10.0, g)
+                b.fill_paint(rect, g, .NonZero)
+                assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+            }
+            a.set_global_alpha(1.0)
+            b.set_global_alpha(1.0)
+        }
+    }
+}
+
+test "ordered gradient dithering has no alpha noise, repeats at eight and averages to the exact midpoint" {
+    let g = Paint.linear(0.0, 0.0, 1.0, 0.0)
+    g.add_stop(0.0, 0x000000ff)?
+    g.add_stop(1.0, 0xffffffff)?
+    g.set_dither(true)
+    let c = Canvas.new(1, 16)?
+    c.fill_paint_rect(0.0, 0.0, 1.0, 16.0, g)
+    let sum = 0u32
+    for y in 0..8i64 {
+        let px = c.pixel(0, y)
+        assert px == c.pixel(0, y+8)
+        assert px == 0x7f7f7fff || px == 0x808080ff
+        sum += px >> 24
+    }
+    assert sum == 1020
+}
+
+test "concentric radial gradients clamp both outside radii in either direction" {
+    for reverse in [false, true] {
+        let r0 = if reverse { 6.0 } else { 2.0 }
+        let g = Paint.radial(0.5, 0.5, r0, 0.5, 0.5, 8.0-r0)?
+        g.add_stop(0.0, if reverse { 0xffffffff } else { 0x000000ff })?
+        g.add_stop(1.0, if reverse { 0x000000ff } else { 0xffffffff })?
+        let c = Canvas.new(9, 1)?
+        c.fill_paint_rect(0.0, 0.0, 9.0, 1.0, g)
+        assert c.pixel(0, 0) == 0x000000ff
+        assert c.pixel(4, 0) == 0x808080ff
+        assert c.pixel(8, 0) == 0xffffffff
+    }
+}
+
+test "near-tangent circles use the visible half plane, including shrinking gradients" {
+    for reverse in [false, true] {
+        let g = if reverse { Paint.radial(120.0, 80.0, 28.29, 100.0, 100.0, 0.0)? }
+            else { Paint.radial(100.0, 100.0, 0.0, 120.0, 80.0, 28.29)? }
+        g.add_stop(0.0, 0xffffffff)?
+        g.add_stop(1.0, 0xffffffff)?
+        let c = Canvas.new(4, 4)?
+        c.fill_paint_rect(0.0, 0.0, 4.0, 4.0, g)
+        for y in 0..4i64 {
+            for x in 0..4i64 { assert (c.pixel(x, y) != 0) == (x > y) }
+        }
+    }
+}
+
+test "gradient mask rows match scalar compositing through gaps and partial coverage" {
+    let path = Path.new()
+    path.rect(1.25, 0.5, 145.0, 9.0)
+    path.rect(21.0, 2.0, 12.0, 4.0)
+    for width in [2u32, 4, 5, 8, 9, 17, 151] {
+        let a = Canvas.new(width, 12)?
+        let b = Canvas.new(width, 12)?
+        a.fill_rect(0.0, 0.0, 151.0, 12.0, 0x40506080)
+        b.fill_rect(0.0, 0.0, 151.0, 12.0, 0x40506080)
+        for kind in 0..5u32 {
+            let g = match kind {
+                0 => Paint.linear(4.5, 1.0, 121.5, 1.0),
+                1 => Paint.linear(130.5, 4.0, 0.5, 0.0),
+                2 => Paint.linear(0.0, 3.0, 0.0, 9.0),
+                3 => Paint.radial(1.0, 1.0, 0.0, 1.0, 1.0, 110.0)?,
+                _ => Paint.conic(1.0, 80.0, 4.0)
+            }
+            g.add_stop(0.0, 0x7700ffff)?
+            g.add_stop(0.5, 0x327701ff)?
+            g.add_stop(0.5, 0xffffffff)?
+            g.add_stop(1.0, 0xff404aff)?
+            for step in 0..4u32 {
+                g.set_dither(step != 0)
+                if step == 2 { g.add_stop(0.9, 0x80706640)? }
+                let alpha = if step == 3 { 0.6 } else { 1.0 }
+                a.set_global_alpha(alpha)
+                b.set_global_alpha(alpha)
+                a.fill_paint(path, g, .EvenOdd)
+                composite_path(mut b, path, .EvenOdd, g, false)
+                assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+            }
+        }
+    }
+}
+
+test "conic angle wrapping agrees with euclidean remainder at seams and after many turns" {
+    let turn = 2.0*std.f64.PI
+    for angle in [0.0f64, 0.02, -0.02, turn, -turn, 15.125*turn, -27.75*turn] {
+        for x in [-1.0f64, 0.0, 1.0] {
+            for y in [-1.0f64, -0.0, 0.0, 1.0] {
+                assert sweep_t(y, x, angle) == (y.atan2(x)-angle).rem_euclid(turn)/turn
+            }
+        }
+    }
+}
+
+test "gradient channel conversion keeps the scalar result at integer boundaries" {
+    for first in [0u32, 1, 129, 254, 255] {
+        for last in [0u32, 1, 128, 254, 255] {
+            for n in 0..256u64 {
+                let t = n.to_f64()/256.0
+                let fractions = [t, t+1.0e-15, std.num.max(0.0, t-1.0e-15), 1.0]
+                for b in [0.5f64, threshold(n, n/8)] {
+                    let rgb = channel4(first, last, std.simd.f64x4.from_array(fractions), std.simd.f64x4.splat(b))
+                    for i in 0..4u64 {
+                        assert std.simd.u32x4.lane(rgb, i) == channel(first, last, fractions[i], b)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "conic vector positions match scalar angles across seams and octants" {
+    for dy in [-65536.0f64, -17.25, -0.1, -0.0, 0.0, 1.0e-15, 0.125, 3.0, 15.0, 1.0e25] {
+        for angle in [-16.0f64, -8.0, -std.f64.PI, -2.0, 0.0, 0.5, std.f64.PI, 8.0, 16.0] {
+            for center in [32.5f64, 32.0, 3.125] {
+                let g = Paint.conic(angle, center, 0.0)
+                for i in 0..64u64 {
+                    let t = gradient_positions(g.shader, i, 0.0, dy)
+                    for j in 0..4u64 {
+                        assert std.simd.f64x4.lane(t, j) == sweep_t(dy, (i+j).to_f64()+0.5-center, angle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "opposite conic rows keep scalar coverage, stops and dither on clipped tails" {
+    for width in [3u32, 8, 19, 67, 128] {
+        for cy in [3.5f64, 4.0, 5.75] {
+            let g = Paint.conic(-0.4, 17.5, cy)
+            g.add_stop(0.0, 0x07123aff)?
+            g.add_stop(0.4, 0x96f721ff)?
+            g.add_stop(0.4, 0x830c31ff)?
+            g.add_stop(1.0, 0xff647bff)?
+            g.set_dither(true)
+            let c = Canvas.new(width, 10)?
+            c.fill_paint_rect(1.0, 1.0, width.to_f64()-1.0, 8.0, g)
+            for y in 1..9u64 {
+                for x in 1..width.to_u64() {
+                    assert c.surface.pixels[y*width.to_u64()+x] == sample(g,x.to_f64()+0.5,y.to_f64()+0.5,x,y)
+                }
+            }
+        }
+    }
+}
+
+test "conic symmetry preserves per-pixel dither, hard stops and partial blocks" {
+    for width in [8u32,9,15,16,17,65,255,512,1037] {
+        for angle in [0.0f64,-std.f64.PI,0.71,17.5] {
+            let g = Paint.conic(angle,1.0+width.to_f64()*0.5,4.5)
+            g.add_stop(0.12,0x041d23ff)?
+            g.add_stop(0.5,0x6165eaff)?
+            g.add_stop(0.5,0xfc7615ff)?
+            g.add_stop(0.94,0x292948ff)?
+            g.set_dither(angle != 0.0)
+            let c = Canvas.new(width+2,9)?
+            c.fill_paint_rect(1.0,0.0,width.to_f64(),9.0,g)
+            for y in 0..9u64 {
+                for x in 0..width.to_u64()+2 {
+                    let expected = if x == 0 || x > width.to_u64() { 0u32 } else {
+                        sample(g,x.to_f64()+0.5,y.to_f64()+0.5,x,y)
+                    }
+                    assert c.surface.pixels[y*(width.to_u64()+2)+x] == expected
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,302 @@
+namespace bediz
+
+@derive(Copy, Eq)
+pub enum ImageDataError { IndexSize, InvalidState, Range }
+
+// Row-major, unassociated RGBA8. Resizing data invalidates the buffer.
+pub struct ImageData { priv w: u32, priv h: u32, data: Vec<u8> }
+
+pub fn ImageData.width(d: ImageData) -> u32 { d.w }
+pub fn ImageData.height(d: ImageData) -> u32 { d.h }
+
+priv fn data_length(w: u32, h: u32) -> u64 fails { ImageDataError } {
+    let n = w.to_u64()*h.to_u64()
+    if n > image.DEFAULT_MAX_PIXELS { fail ImageDataError.Range }
+    n*4
+}
+
+pub fn ImageData.from_rgba(w: u32, h: u32, move data: Vec<u8>) -> ImageData fails { ImageDataError } {
+    if w == 0 || h == 0 { fail ImageDataError.IndexSize }
+    if data.len() == 0 || data.len()%4 != 0 { fail ImageDataError.InvalidState }
+    if data.len() != data_length(w, h)? { fail ImageDataError.IndexSize }
+    ImageData { w, h, data: move data }
+}
+
+pub fn Canvas.create_image_data(_c: Canvas, width: i32, height: i32) -> ImageData fails { ImageDataError } {
+    let w = width.to_i64().abs().to_u32()
+    let h = height.to_i64().abs().to_u32()
+    let n = data_length(w, h)?
+    ImageData { w, h, data: Vec.filled<u8>(n, 0) }
+}
+
+@inline
+priv fn rgba_order() -> simd<u8, 16> {
+    std.simd.u8x16.from_array([3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12])
+}
+
+@inline
+priv fn load_rgba(src: [u8], at: u64) -> simd<u32, 4> {
+    let bytes = [0u8; 16]
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at), rgba_order()), mut bytes, 0)
+    std.simd.u32x4.load(bytes, 0)
+}
+
+@inline(always)
+priv fn read_rgba8(src: [u8], at: u64, mut dst: [u32], i: u64) {
+    let a = load_rgba(src, at)
+    let b = load_rgba(src, at+16)
+    if !opaque4(a & b) {
+        a = scale4(a | word4(255), a & word4(255))
+        b = scale4(b | word4(255), b & word4(255))
+    }
+    std.simd.u32x4.store_slice(a, mut dst, i)
+    std.simd.u32x4.store_slice(b, mut dst, i+4)
+}
+
+priv fn read_rgba(src: [u8], mut dst: [u32]) {
+    let i = 0u64
+    while i+8 <= dst.len() {
+        read_rgba8(src,i*4,mut dst,i)
+        i += 8
+    }
+    while i < dst.len() {
+        dst[i] = premul(std.bytes.load_u32_be(src, i*4), 255)
+        i += 1
+    }
+}
+
+@inline
+priv fn unscale4(channel: simd<u32, 4>, scale: simd<f32, 4>) -> simd<u32, 4> {
+    let v = std.simd.u32x4.to_f32(channel & word4(255))*std.simd.f32x4.splat(1.0f32/255.0f32)
+    // At 2^23 the float32 spacing is one. Adding this bias rounds to
+    // nearest even and leaves the integer result in the low mantissa bits.
+    let rounded = v*scale*std.simd.f32x4.splat(255.0f32)+std.simd.f32x4.splat(8388608.0f32)
+    let bytes = [0u8; 16]
+    std.simd.f32x4.store(rounded, mut bytes, 0)
+    std.simd.u32x4.load(bytes, 0) & word4(255)
+}
+
+@inline
+priv fn readback4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = v & word4(255)
+    let safe = std.simd.u32x4.max(a, word4(1))
+    let scale = std.simd.f32x4.splat(1.0f32)/(std.simd.u32x4.to_f32(safe)*std.simd.f32x4.splat(1.0f32/255.0f32))
+    a | (unscale4(v >> word4(8), scale) << word4(8))
+      | (unscale4(v >> word4(16), scale) << word4(16))
+      | (unscale4(v >> word4(24), scale) << word4(24))
+}
+
+// Adding 1/4 to the integer numerator cannot change the quotient after
+// truncation. It keeps the product at least 1/(4*255) away from an integer,
+// well above float32 reciprocal and multiply error for channels in 0..255.
+@inline
+priv fn png_channel4(channel: simd<u32, 4>, half: simd<u32, 4>, scale: simd<f32, 4>) -> simd<u32, 4> {
+    let n = (channel & word4(255))*word4(255)+half
+    let v = (std.simd.u32x4.to_f32(n)+std.simd.f32x4.splat(0.25f32))*scale
+    // The quarter-unit guard above keeps v off integer boundaries. Shift
+    // truncation to nearest rounding and read the byte from the mantissa.
+    let bytes = [0u8;16]
+    std.simd.f32x4.store((v-0.5f32)+8388608.0f32,mut bytes,0)
+    std.simd.u32x4.load(bytes,0) & word4(255)
+}
+
+@inline
+priv fn straight4(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = v & word4(255)
+    let half = a >> word4(1)
+    let scale = std.simd.f32x4.splat(1.0f32)/std.simd.u32x4.to_f32(std.simd.u32x4.max(a, word4(1)))
+    a | (png_channel4(v >> word4(8), half, scale) << word4(8))
+      | (png_channel4(v >> word4(16), half, scale) << word4(16))
+      | (png_channel4(v >> word4(24), half, scale) << word4(24))
+}
+
+@derive(Copy)
+priv enum RgbaTarget { Canvas, Png, Stored }
+
+@inline
+priv fn store_rgba(v: simd<u32, 4>, mut dst: [u8], at: u64) {
+    let bytes = [0u8; 16]
+    std.simd.u32x4.store(v, mut bytes, 0)
+    let rgba = std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), rgba_order())
+    std.simd.u8x16.store(rgba, mut dst, at)
+}
+
+@inline(always)
+priv fn rgba8(pixels: [u32], i: u64, target: RgbaTarget) -> (simd<u32,4>,simd<u32,4>) {
+    let a = std.simd.u32x4.load_slice(pixels, i)
+    let b = std.simd.u32x4.load_slice(pixels, i+4)
+    // Alpha-only groups already contain straight RGBA, regardless of opacity.
+    if !opaque4(a & b) && (((a | b) & word4(0xffffff00)) != 0u32).bitmask() != 0 {
+        if target is .Png {
+            a = straight4(a)
+            b = straight4(b)
+        } else {
+            a = readback4(a)
+            b = readback4(b)
+        }
+    }
+    (a,b)
+}
+
+priv fn write_rgba(pixels: [u32], mut dst: [u8], target: RgbaTarget) {
+    if target is .Stored {
+        for i in 0..pixels.len() { std.bytes.store_u32_be_slice(mut dst,4*i,pixels[i]) }
+        return
+    }
+    let i = 0u64
+    while i+8 <= pixels.len() {
+        let (a,b) = rgba8(pixels,i,target)
+        store_rgba(a, mut dst, i*4)
+        store_rgba(b, mut dst, i*4+16)
+        i += 8
+    }
+    while i < pixels.len() {
+        if i+4 <= pixels.len() {
+            let v = std.simd.u32x4.load_slice(pixels, i)
+            if opaque4(v) {
+                store_rgba(v, mut dst, i*4)
+                i += 4
+                continue
+            }
+        }
+        let value = if target is .Canvas { readback(pixels[i]) } else { straight(pixels[i]) }
+        std.bytes.store_u32_le_slice(mut dst, i*4, value.swap_bytes())
+        i += 1
+    }
+}
+
+// Canvas readback converts through normalized float32 and rounds ties to
+// even. PNG uses integer half-up rounding.
+priv fn readback(p: u32) -> u32 {
+    let a = p & 255
+    if a == 0 || a == 255 { return p }
+    let unit = 1.0f32/255.0f32
+    let scale = 1.0f32/(a.to_f32()*unit)
+    let color = a
+    for shift in [8u32,16,24] {
+        let v = ((p >> shift) & 255).to_f32()*unit
+        color |= (v*scale*255.0f32).round_ties_even().to_u32() << shift
+    }
+    color
+}
+
+// Reuse the finished surface as straight RGBA for little-endian consumers.
+// Opaque contexts already store the channels returned by getImageData.
+pub fn Canvas.into_readback_le(move c: Canvas) -> Vec<u32> {
+    if c.opaque { return c.into_rgba_le() }
+    let pixels = c.surface.pixels.view_of_mut()
+    let i = 0u64
+    while i+8 <= pixels.len() {
+        let (a,b) = rgba8(pixels,i,.Canvas)
+        let bytes = [0u8;32]
+        store_rgba(a,mut bytes,0)
+        store_rgba(b,mut bytes,16)
+        std.simd.u32x4.store_slice(std.simd.u32x4.load(bytes,0),mut pixels,i)
+        std.simd.u32x4.store_slice(std.simd.u32x4.load(bytes,16),mut pixels,i+4)
+        i += 8
+    }
+    while i < pixels.len() {
+        pixels[i] = readback(pixels[i]).swap_bytes()
+        i += 1
+    }
+    move c.surface.pixels
+}
+
+pub fn Canvas.get_image_data(c: Canvas, x: i32, y: i32, width: i32, height: i32) -> ImageData fails { ImageDataError } {
+    if width == 0 || height == 0 { fail ImageDataError.IndexSize }
+    let x2 = x.to_i64()+width.to_i64()
+    let y2 = y.to_i64()+height.to_i64()
+    if x2 < std.i32.MIN.to_i64() || x2 > std.i32.MAX.to_i64()
+        || y2 < std.i32.MIN.to_i64() || y2 > std.i32.MAX.to_i64() { fail ImageDataError.Range }
+    let ox = std.num.min(x.to_i64(), x2)
+    let oy = std.num.min(y.to_i64(), y2)
+    let left = std.num.max(0i64, ox)
+    let top = std.num.max(0i64, oy)
+    let right = std.num.min(c.surface.width.to_i64(), std.num.max(x.to_i64(), x2))
+    let bottom = std.num.min(c.surface.height.to_i64(), std.num.max(y.to_i64(), y2))
+    let out = c.create_image_data(width, height)?
+    if left >= right || top >= bottom { return out }
+    let src = c.surface.pixels.view_of()
+    let target = if c.opaque { RgbaTarget.Stored } else { RgbaTarget.Canvas }
+    let n = (right-left).to_u64()
+    if n == c.surface.width.to_u64() && n == out.w.to_u64() {
+        let at = (top-oy).to_u64()*n*4
+        let dst = out.data.slice_mut(at, at+(bottom-top).to_u64()*n*4)
+        write_rgba(src[top.to_u64()*n..bottom.to_u64()*n], mut dst, target)
+        return move out
+    }
+    for row in top..bottom {
+        let from = row.to_u64()*c.surface.width.to_u64()+left.to_u64()
+        let at = ((row-oy).to_u64()*out.w.to_u64()+(left-ox).to_u64())*4
+        let dst = out.data.slice_mut(at, at+n*4)
+        write_rgba(src[from..from+n], mut dst, target)
+    }
+    out
+}
+
+pub fn Canvas.put_image_data(mut c: Canvas, d: ImageData, dx: i32, dy: i32) fails { ImageDataError } {
+    c.put_image_data_rect(d, dx, dy, 0, 0, d.w.to_i32(), d.h.to_i32())?
+}
+
+// Dirty coordinates belong to the source. Offsets do not change when either
+// rectangle is clipped, and the current transform and paint state never apply.
+pub fn Canvas.put_image_data_rect(mut c: Canvas, d: ImageData, dx: i32, dy: i32, x: i32, y: i32,
+                                  width: i32, height: i32) fails { ImageDataError } {
+    let area = width.to_i64()*height.to_i64()
+    if area < std.i32.MIN.to_i64() || area > std.i32.MAX.to_i64() { return }
+    if d.data.len() != data_length(d.w, d.h)? { fail ImageDataError.InvalidState }
+    let x2 = x.to_i64()+width.to_i64()
+    let y2 = y.to_i64()+height.to_i64()
+    let left = std.num.max(std.num.max(0i64, -dx.to_i64()), std.num.min(x.to_i64(), x2))
+    let top = std.num.max(std.num.max(0i64, -dy.to_i64()), std.num.min(y.to_i64(), y2))
+    let right = std.num.min(std.num.min(d.w.to_i64(), c.surface.width.to_i64()-dx.to_i64()), std.num.max(x.to_i64(), x2))
+    let bottom = std.num.min(std.num.min(d.h.to_i64(), c.surface.height.to_i64()-dy.to_i64()), std.num.max(y.to_i64(), y2))
+    if left >= right || top >= bottom { return }
+    let bytes = d.data.view_of()
+    let dst = c.surface.pixels.view_of_mut()
+    for row in top..bottom {
+        let from = (row.to_u64()*d.w.to_u64()+left.to_u64())*4
+        let to = (row+dy.to_i64()).to_u64()*c.surface.width.to_u64()+(left+dx.to_i64()).to_u64()
+        let n = (right-left).to_u64()
+        if c.opaque {
+            for j in 0..n { dst[to+j] = std.bytes.load_u32_be(bytes,from+j*4) }
+        } else { read_rgba(bytes[from..from+n*4], mut dst[to..to+n]) }
+    }
+}
+
+pub fn Surface.from_image_data(d: ImageData) -> Surface fails { ImageDataError, image.Error } {
+    if d.data.len() != data_length(d.w, d.h)? { fail ImageDataError.InvalidState }
+    let src = Surface.new(d.w, d.h)?
+    read_rgba(d.data, mut src.pixels)
+    src
+}
+
+// The reader supplies one block of straight RGBA bytes at a time. For
+// the last partial block it must only read the requested byte count.
+@inline(always)
+pub fn Surface.read_rgba_blocks(w: u32, h: u32, read: (u64,u64) -> [u8;32]) -> Surface fails { image.Error } {
+    let surface = Surface.new(w,h)?
+    fill_rgba_blocks(mut surface,{ offset,count => read(offset,count) })
+    move surface
+}
+
+@inline(always)
+pub fn Canvas.replace_rgba_blocks(mut c: Canvas, read: (u64,u64) -> [u8;32]) {
+    fill_rgba_blocks(mut c.surface,{ offset,count => read(offset,count) })
+}
+
+@inline(always)
+priv fn fill_rgba_blocks(mut surface: Surface, read: (u64,u64) -> [u8;32]) {
+    let dst = surface.pixels.view_of_mut()
+    let i = 0u64
+    while i < dst.len() {
+        let n = std.num.min(dst.len()-i,8u64)
+        let bytes = read(i*4,n*4)
+        if n < 8 {
+            for j in 0..n { dst[i+j] = premul(std.bytes.load_u32_be(bytes,j*4),255) }
+            break
+        }
+        read_rgba8(bytes,0,mut dst,i)
+        i += 8
+    }
+}

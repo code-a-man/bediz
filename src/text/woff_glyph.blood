@@ -1,0 +1,189 @@
+namespace bediz
+
+// Each of the seven WOFF2 streams has its own bounded cursor.
+priv fn web_take(mut stream: Table, n: u64) -> u64 fails { FontError } {
+    let pos = stream.start
+    if pos+n > stream.end { fail FontError.Malformed }
+    stream.start += n
+    pos
+}
+
+priv fn uint255(b: [u8], mut stream: Table) -> u64 fails { FontError } {
+    let code = b[web_take(mut stream,1)?].to_u64()
+    if code < 253 { return code }
+    if code == 253 { return word(b,web_take(mut stream,2)?)? }
+    let low = b[web_take(mut stream,1)?].to_u64()
+    if code == 254 { 506+low } else { 253+low }
+}
+
+// WOFF2 section 5.2. The low seven flag bits select the delta packing
+// and signs. The high bit is an off-curve point.
+priv fn triplet(b: [u8], mut stream: Table, flag: u8) -> (i64,i64) fails { FontError } {
+    let f = (flag & 127).to_i64()
+    let n = if f < 84 { 1u64 } else if f < 120 { 2u64 } else if f < 124 { 3u64 } else { 4u64 }
+    let pos = web_take(mut stream,n)?
+    let a = b[pos].to_i64()
+    let dx = 0i64
+    let dy = 0i64
+    if f < 10 {
+        dy = (f & 14)*128+a
+    } else if f < 20 {
+        dx = ((f-10) & 14)*128+a
+    } else if f < 84 {
+        let t = f-20
+        dx = 1+(t & 48)+(a >> 4)
+        dy = 1+4*(t & 12)+(a & 15)
+    } else if f < 120 {
+        let t = f-84
+        dx = 1+256*(t/12)+a
+        dy = 1+256*((t%12) >> 2)+b[pos+1].to_i64()
+    } else if f < 124 {
+        let mid = b[pos+1].to_i64()
+        dx = a*16+(mid >> 4)
+        dy = (mid & 15)*256+b[pos+2].to_i64()
+    } else {
+        dx = word(b,pos)?.to_i64()
+        dy = word(b,pos+2)?.to_i64()
+    }
+    if (f & 1) == 0 { dx = -dx }
+    if (if f < 10 { f & 1 } else { f & 2 }) == 0 { dy = -dy }
+    (dx,dy)
+}
+
+priv fn web_delta(mut bytes: Vec<u8>, delta: i64) -> u8 {
+    if delta == 0 { return 16 }
+    if delta >= -255 && delta <= 255 {
+        if delta > 0 { bytes.push(delta.to_u8()); return 18 }
+        bytes.push((-delta).to_u8())
+        return 2
+    }
+    bytes.push_u16_be((delta & 65535).to_u16())
+    0
+}
+
+priv fn web_instructions(b: [u8], mut s: [Table;7], mut out: Vec<u8>) fails { FontError } {
+    let n = uint255(b,mut s[3])?
+    let pos = web_take(mut s[6],n)?
+    out.push_u16_be(n.to_u16())
+    out.push_bytes(b[pos..pos+n])
+}
+
+priv fn web_composite(b: [u8], mut s: [Table;7], glyphs: u64, mut out: Vec<u8>) fails { FontError } {
+    let start = s[4].start
+    let instructions = false
+    loop {
+        let at = web_take(mut s[4],4)?
+        let flags = word(b,at)?
+        if word(b,at+2)? >= glyphs { fail FontError.Malformed }
+        let _ = web_take(mut s[4],component_size(flags)?)?
+        instructions = instructions || (flags & 256) != 0
+        if (flags & 32) == 0 { break }
+    }
+    out.push_bytes(b[start..s[4].start])
+    if instructions { web_instructions(b,mut s,mut out)? }
+}
+
+priv fn web_simple(b: [u8], mut s: [Table;7], count: u64, explicit: bool, overlap: bool,
+                   mut out: Vec<u8>, mut codes: Vec<u8>, mut xs: Vec<u8>, mut ys: Vec<u8>) fails { FontError } {
+    let box = out.len()-8
+    let points = 0u64
+    for i in 0..count {
+        let n = uint255(b,mut s[1])?
+        points += n
+        if n == 0 || points > 65536 { fail FontError.Malformed }
+        out.push_u16_be((points-1).to_u16())
+    }
+    let flags = web_take(mut s[2],points)?
+    xs.clear()
+    ys.clear()
+    let x = 0i64
+    let y = 0i64
+    let xmin = 32767i64
+    let ymin = 32767i64
+    let xmax = -32768i64
+    let ymax = -32768i64
+    // The instruction count follows the point deltas in the input, but
+    // precedes the flags in TrueType. Stage the flags until it is known.
+    codes.clear()
+    for i in 0..points {
+        let f = b[flags+i]
+        let (dx,dy) = triplet(b,mut s[3],f)?
+        if dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767 { fail FontError.Malformed }
+        x += dx
+        y += dy
+        if x < -32768 || x > 32767 || y < -32768 || y > 32767 { fail FontError.Malformed }
+        xmin = std.num.min(xmin,x)
+        xmax = std.num.max(xmax,x)
+        ymin = std.num.min(ymin,y)
+        ymax = std.num.max(ymax,y)
+        let code = (1u8-(f >> 7)) | web_delta(mut xs,dx) | (web_delta(mut ys,dy) << 1)
+        if i == 0 && overlap { code |= 64 }
+        codes.push(code)
+    }
+    if !explicit {
+        let values = [xmin,ymin,xmax,ymax]
+        for i in 0..4u64 { std.bytes.store_u16_be_slice(mut out,box+i*2,(values[i] & 65535).to_u16()) }
+    }
+    web_instructions(b,mut s,mut out)?
+    let i = 0u64
+    while i < points {
+        let flag = codes[i]
+        let j = i+1
+        while j < points && j-i < 256 && codes[j] == flag { j += 1 }
+        if j-i > 1 { out.push(flag | 8); out.push((j-i-1).to_u8()) }
+        else { out.push(flag) }
+        i = j
+    }
+    out.push_bytes(xs.view_of())
+    out.push_bytes(ys.view_of())
+}
+
+priv fn web_bit(b: [u8], start: u64, i: u64) -> bool {
+    (b[start+i/8] & (128u8 >> (i%8).to_u8())) != 0
+}
+
+priv fn web_outlines(b: [u8], glyphs: u64, long: bool, mut glyf: Vec<u8>, mut loca: Vec<u8>) fails { FontError } {
+    if word(b,0)? != 0 || word(b,2)? > 1 || word(b,4)? != glyphs || word(b,6)? != (if long { 1u64 } else { 0u64 }) {
+        fail FontError.Malformed
+    }
+    let overlap = word(b,2)? == 1
+    let pos = 36u64
+    let s = [Table {};7]
+    for i in 0..7u64 {
+        let end = pos+dword(b,8+i*4)?
+        if end > b.len() { fail FontError.Malformed }
+        s[i] = Table { start: pos, end }
+        pos = end
+    }
+    if pos+(if overlap { (glyphs+7)/8 } else { 0u64 }) != b.len() { fail FontError.Malformed }
+    let boxes = web_take(mut s[5],(glyphs+31)/32*4)?
+    let codes: Vec<u8> = []
+    let xs: Vec<u8> = []
+    let ys: Vec<u8> = []
+    for i in 0..glyphs+1 {
+        if glyf.len() > 67108864 { fail FontError.Limit }
+        if long { loca.push_u32_be(glyf.len().to_u32()) }
+        else {
+            if glyf.len() > 131070 { fail FontError.Limit }
+            loca.push_u16_be((glyf.len()/2).to_u16())
+        }
+        if i == glyphs { break }
+        let count = word(b,web_take(mut s[0],2)?)?
+        let explicit = web_bit(b,boxes,i)
+        if count == 0 {
+            if explicit { fail FontError.Malformed }
+            continue
+        }
+        glyf.push_u16_be(count.to_u16())
+        if explicit {
+            let at = web_take(mut s[5],8)?
+            glyf.push_bytes(b[at..at+8])
+        } else { glyf.push_u64_be(0) }
+        if count == 65535 && explicit { web_composite(b,mut s,glyphs,mut glyf)? }
+        else if count < 32768 {
+            web_simple(b,mut s,count,explicit,overlap && web_bit(b,pos,i),mut glyf,mut codes,mut xs,mut ys)?
+        } else { fail FontError.Malformed }
+        if glyf.len()%2 != 0 { glyf.push(0) }
+    }
+    for stream in s { if stream.start != stream.end { fail FontError.Malformed } }
+}

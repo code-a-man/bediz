@@ -1,0 +1,94 @@
+namespace bediz
+
+@derive(Copy)
+priv struct PdfGlyph { code: u32, stream: u64, width: f64, bounds: [f64;4] }
+
+priv fn pdf_box(r: [f64;4]) -> str {
+    "${pdf_n(r[0])} ${pdf_n(r[1])} ${pdf_n(r[2])} ${pdf_n(r[3])}"
+}
+
+// Type 3 glyphs use the same outlines and positions as Canvas. A byte code
+// indexes the page's subset, and ToUnicode preserves the original scalar.
+priv fn pdf_glyph(mut doc: PdfDocument, f: Font, face: u32, code: u32, id: u64) -> u64 fails { FontError } {
+    let key = (face,code)
+    if doc.page.codes.lookup(key) is .Some(index) { return index }
+    let index = doc.page.glyphs.len()
+    if index%255 == 0 {
+        let font = pdf_object(mut doc,"")
+        doc.page.fonts.push(font)
+    }
+    let path = Path.new()
+    let shape = Outline { points: [], flags: [], ends: [] }
+    let scale = 1000.0/f.units.to_f64()
+    place_outline(f,id,mut shape,mut path,0.0,0.0,scale)?
+    let width = advance(f,id)*scale
+    let (bounds,_) = path.bounds()
+    let data = pdf_bytes("${pdf_n(width)} 0 ${pdf_box(bounds)} d1\n${pdf_path(path,Matrix {})}f\n")
+    let stream = pdf_stream(mut doc,"",move data)
+    doc.page.glyphs.push(PdfGlyph { code,stream,width,bounds })
+    doc.page.codes.insert(key,index)
+    index
+}
+
+priv fn pdf_fonts(mut doc: PdfDocument) {
+    for i in 0..doc.page.fonts.len() {
+        let n = std.num.min(255u64,doc.page.glyphs.len()-255*i)
+        let widths = std.text.Builder.new()
+        let procs = std.text.Builder.new()
+        let names = std.text.Builder.new()
+        let map = std.text.Builder.new()
+        map.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /BedizUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n")
+        let box = [0.0f64;4]
+        for j in 0..n {
+            let g = doc.page.glyphs[255*i+j]
+            for k in 0..2u64 {
+                box[k] = std.num.min(box[k],g.bounds[k])
+                box[k+2] = std.num.max(box[k+2],g.bounds[k+2])
+            }
+            widths.push_str("${pdf_n(g.width)} ")
+            procs.push_str("/g$j ${g.stream} 0 R ")
+            names.push_str("/g$j ")
+            if j%100 == 0 { map.push_str("${std.num.min(n-j,100u64)} beginbfchar\n") }
+            map.push_str("<")
+            map.push_hex(j+1,2,.Upper)
+            map.push_str("> <")
+            pdf_unicode(mut map,g.code)
+            map.push_str(">\n")
+            if j%100 == 99 || j+1 == n { map.push_str("endbfchar\n") }
+        }
+        map.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+        let cmap = pdf_stream(mut doc,"",pdf_bytes(map.finish()))
+        let font = doc.page.fonts[i]
+        doc.objects[font-1] = pdf_bytes("<< /Type /Font /Subtype /Type3 /FontBBox [${pdf_box(box)}] /FontMatrix [0.001 0 0 -0.001 0 0] /FirstChar 1 /LastChar $n /Widths [${widths.finish()}] /Encoding << /Type /Encoding /Differences [1 ${names.finish()}] >> /CharProcs << ${procs.finish()} >> /Resources << >> /ToUnicode $cmap 0 R >>")
+    }
+}
+
+pub fn PdfDocument.text(mut doc: PdfDocument, c: Canvas, cache: GlyphCache, face: u32, text: str,
+                         x: f64, y: f64, size: f64, p: Paint, style: SvgStyle) fails { FontError, image.Error } {
+    if style.stroke is .Some(_) {
+        doc.path(c,cache.text_outline(text,x,y,size)?,p,.NonZero,style)?
+        return
+    }
+    let f = cache.font
+    let scale = size/f.units.to_f64()
+    let pen = canvas_pen(f,text,scale)?
+    let b = std.text.Builder.new()
+    b.push_str("BT\n")
+    let last = 0u64
+    for code in text.chars() {
+        let .Some((id,origin)) = canvas_glyph(mut pen,f,code,scale)? else { continue }
+        let index = pdf_glyph(mut doc,f,face,code,id)?
+        let font = doc.page.fonts[index/255]
+        if font != last {
+            b.push_str("/F$font ${pdf_n(size)} Tf\n")
+            last = font
+        }
+        b.push_str("1 0 0 -1 ${pdf_n(x+origin)} ${pdf_n(y)} Tm <")
+        b.push_hex(index%255+1,2,.Upper)
+        b.push_str("> Tj\n")
+    }
+    b.push_str("ET\n")
+    // A shadow is geometry, not another selectable copy of the text.
+    let shadow = if casts_shadow(c) { "${pdf_path(cache.text_outline(text,x,y,size)?,Matrix {})}f\n" } else { "" }
+    pdf_paint(mut doc,c,p,style,b.finish(),shadow)?
+}

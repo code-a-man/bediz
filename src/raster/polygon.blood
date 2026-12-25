@@ -1,0 +1,329 @@
+namespace bediz
+
+@derive(Copy)
+priv struct GridEdge { x: i64, top: i64, end: i64, slope: i64, rise: i64, winding: i64, chain: u64 = 0, dy: i64 = 0 }
+
+// The browser edge grid divides 26.6 deltas using a truncated reciprocal
+// for short edges. The order of rounding affects long diagonals.
+priv fn grid_ratio(a: i64, b: i64) -> i64 {
+    if b.abs() >= 8 && b.abs() < 1024 && a.abs() < 4096 {
+        return (a*(4194304/b)) >> 6
+    }
+    a*UNIT_X/b
+}
+
+priv fn grid_edge(mut edges: Vec<GridEdge>, a: Point, b: Point) {
+    let up = a.y > b.y
+    let p = if up { b } else { a }
+    let q = if up { a } else { b }
+    let top = (p.y*4.0+0.5).floor().to_i64()
+    let end = (q.y*4.0+0.5).floor().to_i64()
+    if top == end { return }
+    let x = (p.x*256.0).floor().to_i64()
+    let dx = ((q.x*256.0).floor().to_i64()-x) >> 2
+    let dy = (end-top)*16
+    let slope = grid_ratio(dx,dy)
+    let rise = if dx == 0 || slope == 0 { 0i64 } else if slope.abs() < 1024 { 4194304/slope.abs() } else { grid_ratio(dy,dx).abs() }
+    edges.push(GridEdge { x: x*256, top, end, slope, rise, winding: if up { -1i64 } else { 1i64 } })
+}
+
+priv fn grid_x(x: i64, convex: bool) -> i64 {
+    if convex { ((x+2048) >> 12)*4096 } else { x }
+}
+
+priv fn grid_band(mut row: Vec<u16>, origin: i64, active: [GridEdge], rule: FillRule,
+                  step: i64, convex: bool) {
+    let height = (255*step+2)/4
+    let winding = 0i64
+    let first = 0u64
+    let previous = 0i64
+    for i in 0..active.len() {
+        let r = active[i]
+        if winding == 0 { first = i }
+        winding = match rule { .NonZero => winding+r.winding, .EvenOdd => 1-winding }
+        if winding != 0 { continue }
+        let l = active[first]
+        let a = grid_x(l.x,convex)
+        let b = grid_x(r.x,convex)
+        let c = grid_x(l.x+((l.slope*step) >> 2),convex)
+        let d = grid_x(r.x+((r.slope*step) >> 2),convex)
+        if c > d {
+            // Fold an intersection inside this band into one shared endpoint.
+            c = (std.num.max(std.num.min(a,c),std.num.min(b,d))+
+                 std.num.min(std.num.max(a,c),std.num.max(b,d))) >> 1
+            d = c
+        }
+        if a == b && c == d { continue }
+        let left = Ramp { lo: std.num.min(a,c), hi: std.num.max(a,c), rise: l.rise }
+        let right = Ramp { lo: std.num.min(b,d), hi: std.num.max(b,d), rise: r.rise }
+        let near = i+1 < active.len() && d+UNIT_X >= active[i+1].x-active[i+1].slope.abs()
+        let shared = height < 255 || previous > (left.lo >> 16) || near
+        coverage_span(mut row,origin,left,right,height,shared)
+        previous = (right.hi+UNIT_X-1) >> 16
+    }
+}
+
+priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge>, bounds: Rect,
+                   color: u32, rule: FillRule, convex: bool, force_runs: bool = false, interpolate_pairs: bool = false) {
+    edges.sort_by { a,b =>
+        if a.top == b.top { std.Ord.cmp(a.x,b.x) } else { std.Ord.cmp(a.top,b.top) }
+    }
+    let origin = bounds.left.floor().to_i64()
+    let width = bounds.right.ceil().to_i64()-origin
+    let rows = bounds.bottom.ceil().to_i64()-bounds.top.floor().to_i64()
+    let compact = !force_runs && width <= 32 && ((width+3)/4)*4*rows <= 1024
+    let interpolate = interpolate_pairs && !compact && color&255 == 255 && color != 255
+    mask.grid_blend = !compact
+    let row = Vec.filled<u16>(width.to_u64(),0)
+    let active: Vec<GridEdge> = []
+    let ends: Vec<i64> = []
+    for e in edges {
+        if e.chain != 0 { ends = Vec.filled<i64>(edges.len(),0); break }
+    }
+    let cursor = 0u64
+    let y = edges[0].top
+    while cursor < edges.len() || active.len() > 0 {
+        let count = 0u64
+        for i in 0..active.len() {
+            let e = active[i]
+            if e.end > y { active[count] = e; count += 1 }
+            else if e.chain > 0 { ends[e.chain-1] = e.x }
+        }
+        active.truncate(count)
+        if count == 0 && cursor == edges.len() {
+            if y%4 != 0 { coverage_row(mut surface,mut mask,mut row,origin,y/4,color,compact,interpolate) }
+            break
+        }
+        if count == 0 && y%4 == 0 { y = edges[cursor].top }
+        while cursor < edges.len() && edges[cursor].top <= y {
+            let e = edges[cursor]
+            if e.dy != 0 {
+                let x = ends[e.chain-1]
+                if e.dy > 0 {
+                    let dx = (e.x-x) >> 10
+                    e.slope = grid_ratio(dx,e.dy)
+                    e.rise = curve_rise(e.slope,dx,e.dy)
+                }
+                e.x = x
+            }
+            active.push(e)
+            cursor += 1
+        }
+        // At a crossing on the grid, preserve incoming order for the
+        // first subrow. Edges starting here use their outgoing direction.
+        let ordered = for i in 1..active.len() {
+            if active[i-1].x >= active[i].x { break false }
+        } else { true }
+        if !ordered {
+            let band = y
+            active.sort_by { a,b =>
+                if a.x != b.x { std.Ord.cmp(a.x,b.x) }
+                else if a.top == band && b.top == band { std.Ord.cmp(a.slope,b.slope) }
+                else if a.top == band || b.top == band { std.Ord.cmp(a.top,b.top) }
+                else { std.Ord.cmp(b.slope,a.slope) }
+            }
+        }
+        // Between two vertical pixel boundaries every complete row has
+        // identical coverage. Stop at the next edge event, even for holes.
+        if active.len() == 2 && y%4 == 0 && active[0].slope == 0 && active[1].slope == 0 &&
+            active[0].x%UNIT_X == 0 && active[1].x%UNIT_X == 0 &&
+            (rule is .EvenOdd || active[0].winding != active[1].winding) {
+            let last = std.num.min(active[0].end,active[1].end)
+            if cursor < edges.len() { last = std.num.min(last,edges[cursor].top) }
+            let start = std.num.max(origin,active[0].x >> 16)
+            let stop = std.num.min(origin+width,active[1].x >> 16)
+            let rows = (last-y)/4
+            if rows > 0 && stop > start {
+                if mask.bytes.len() == 0 {
+                    span(mut surface,(y/4).to_u64(),start.to_u64(),stop.to_u64(),color,255,false,rows.to_u64())
+                } else {
+                    for line in y/4..y/4+rows {
+                        let base = (line.to_u64()-mask.y0)*row.len()
+                        let run = mask.bytes.slice_mut(base+(start-origin).to_u64(),base+(stop-origin).to_u64())
+                        for byte in mut run { byte = 255 }
+                    }
+                }
+                y += 4*rows
+                continue
+            }
+        }
+        let step = 4-y%4
+        // A batch straddling the active edges can also cross the next
+        // incoming edge. Resolve that transition on the quarter grid.
+        if !convex && count > 0 && active.len() > count && cursor < edges.len() {
+            let last = active[active.len()-1]
+            let next = edges[cursor]
+            if active[0].top == y && active[0].dy == 0 && last.top == y && last.dy == 0 &&
+                next.dy == 0 && last.x+last.slope > next.x+next.slope { step = 1 }
+        }
+        if cursor < edges.len() { step = std.num.min(step,edges[cursor].top-y) }
+        for i in 0..active.len() {
+            let e = active[i]
+            step = std.num.min(step,e.end-y)
+            if !convex && i > 0 && active[i-1].x+active[i-1].slope > e.x+e.slope { step = 1 }
+        }
+        if step == 3 && !convex { step = 1 }
+        grid_band(mut row,origin,active.view_of(),rule,step,convex)
+        for e in mut active { e.x += (e.slope*step) >> 2 }
+        y += step
+        if y%4 == 0 {
+            coverage_row(mut surface,mut mask,mut row,origin,(y-1)/4,color,compact,interpolate)
+        }
+    }
+}
+
+// Clip in device space before snapping. Keep the continuous integrator
+// for non-monotone curves, fractional clips and out-of-range coordinates.
+priv fn grid_polygon(mut c: Canvas, path: Path, color: u32, rule: FillRule, capture: bool, mut mask: Mask) -> bool {
+    if c.planes.len() != 0 { return false }
+    grid_polygon_at(mut c.surface,path,color,rule,capture,mut mask,c.state.matrix,c.state.clip)
+}
+
+priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: FillRule, capture: bool,
+                        mut mask: Mask, matrix: Matrix, clip: Rect) -> bool {
+    if clip.left >= clip.right || clip.top >= clip.bottom ||
+        clip.left.floor() != clip.left || clip.top.floor() != clip.top ||
+        clip.right.floor() != clip.right || clip.bottom.floor() != clip.bottom { return false }
+
+    let edges: Vec<GridEdge> = []
+    let points: Vec<Point> = []
+    let tmp: Vec<Point> = []
+    let left = clip.right
+    let top = clip.bottom
+    let right = clip.left
+    let bottom = clip.top
+    let convex = true
+    let diagonal = false
+    let conic = false
+    let contained = true
+    let horizontal_clip = false
+    let turn = 0.0
+    for part in path.contours {
+        if part.points.len() < 3 && part.curves.len() == 0 {
+            continue
+        }
+        if edges.len() != 0 { convex = false }
+        points.clear()
+        let outside = false
+        for p in part.points {
+            let q = browser_point(matrix,p)
+            if !drawable_point(q) || q.x.abs() > 32767.0 || q.y.abs() > 32767.0 { return false }
+            if q.x < clip.left || q.x > clip.right { horizontal_clip = true; outside = true }
+            if q.y < clip.top || q.y > clip.bottom { outside = true }
+            points.push(q)
+        }
+        if outside { contained = false }
+        if part.curves.len() != 0 { outside = false }
+        if outside {
+            let corners = [Point { x: clip.left,y: clip.top },Point { x: clip.right,y: clip.top },
+                           Point { x: clip.right,y: clip.bottom },Point { x: clip.left,y: clip.bottom }]
+            for i in 0..4 { cut_polygon(mut points,mut tmp,Plane { a: corners[i],b: corners[(i+1)%4] }) }
+        }
+        // A clipped intersection can round a few ulps outside the surface.
+        if outside {
+            for q in mut points {
+                q.x = std.num.clamp(q.x,clip.left,clip.right)
+                q.y = std.num.clamp(q.y,clip.top,clip.bottom)
+            }
+        }
+        if points.len() < 3 && part.curves.len() == 0 { continue }
+        if part.curves.len() != 0 {
+            diagonal = true
+            if path.contours.len() > 1 || !convex_controls(part) { convex = false }
+        }
+        let a = points[points.len()-1]
+        let curve = 0u64
+        let reversals = 0u64
+        let direction = 0.0
+        for i in 0..points.len() {
+            if edges.len() >= 1048576 { return false }
+            let b = points[i]
+            let next = points[(i+1)%points.len()]
+            let det = (b.x-a.x)*(next.y-b.y)-(b.y-a.y)*(next.x-b.x)
+            if det*turn < 0.0 { convex = false }
+            if det != 0.0 { turn = det }
+            if a.y != b.y {
+                if direction*(b.y-a.y) < 0.0 { reversals += 1 }
+                direction = b.y-a.y
+                if a.x != b.x { diagonal = true }
+            }
+            left = std.num.min(left,b.x)
+            top = std.num.min(top,b.y)
+            right = std.num.max(right,b.x)
+            bottom = std.num.max(bottom,b.y)
+            if curve < part.curves.len() && part.curves[curve].index == i {
+                let m = matrix
+                let bend = part.curves[curve].bend
+                if part.curves[curve].svg_arc { bend = browser_arc(part.points[i-1],part.points[i],bend) }
+                let box = [left,top,right,bottom]
+                match bend {
+                    .Arc { center,rx,ry,rotation,start,sweep } => {
+                        conic = true
+                        let svg = part.curves[curve].svg_arc
+                        if !svg && sweep.abs() > std.f64.PI*0.5 { return false }
+                        let count = std.num.clamp((sweep.abs()/(2.0*std.f64.PI/3.0)).ceil().to_u64(),1u64,3u64)
+                        let step = sweep/count.to_f64()
+                        let (sin,cos) = rotation.sin_cos()
+                        let w = (step*0.5).cos()
+                        let from = a
+                        for k in 0..count {
+                            let angle = start+step*k.to_f64()
+                            let p = browser_point(m,polar(center,rx/w,ry/w,angle+step*0.5,sin,cos))
+                            let to = if k+1 == count { b } else { browser_point(m,polar(center,rx,ry,angle+step,sin,cos)) }
+                            if !drawable_point(to) || !drawable_point(p) { return false }
+                            extend_box(mut box,p)
+                            extend_box(mut box,to)
+                            let dev = (from.x-2.0*p.x+to.x).hypot(from.y-2.0*p.y+to.y)
+                            if !ellipse_quads(mut edges,from,p,to,w.to_f32(),conic_depth(dev,w),!convex,clip) { return false }
+                            from = to
+                        }
+                    },
+                    .Quad { control } => {
+                        let q = browser_point(m,control)
+                        if !drawable_point(q) { return false }
+                        extend_box(mut box,q)
+                        if !grid_quad(mut edges,a,q,b,!convex,clip) { return false }
+                    },
+                    .Cubic { first,second } => {
+                        let p = browser_point(m,first)
+                        let q = browser_point(m,second)
+                        for v in [p,q] {
+                            if !drawable_point(v) || v.x.abs() > 32767.0 || v.y.abs() > 32767.0 { return false }
+                        }
+                        cubic_extrema(mut box,0,a.x,p.x,q.x,b.x)
+                        cubic_extrema(mut box,1,a.y,p.y,q.y,b.y)
+                        if box[0] < clip.left || box[1] < clip.top || box[2] > clip.right || box[3] > clip.bottom { return false }
+                        if !grid_cubic(mut edges,a,p,q,b,!convex) { return false }
+                    }
+                }
+                if box[0] < -32767.0 || box[1] < -32767.0 || box[2] > 32767.0 || box[3] > 32767.0 { return false }
+                left = box[0]
+                top = box[1]
+                right = box[2]
+                bottom = box[3]
+                curve += 1
+            } else if !same(a,b) {
+                for p in [a,b] {
+                    if p.x < clip.left || p.x > clip.right || p.y < clip.top || p.y > clip.bottom { return false }
+                }
+                grid_edge(mut edges,a,b)
+            }
+            a = b
+        }
+        if reversals > 2 { convex = false }
+    }
+    horizontal_clip = horizontal_clip || left < clip.left || right > clip.right
+    left = std.num.max(left,clip.left)
+    top = std.num.max(top,clip.top)
+    right = std.num.min(right,clip.right)
+    bottom = std.num.min(bottom,clip.bottom)
+    if bottom <= top || !diagonal || edges.len() < 2 || right <= left { return false }
+    if convex && (conic || !contained) { smooth_grid_joins(mut edges) }
+    let bounds = Rect { left,top,right,bottom }
+    if capture {
+        if (right.ceil()-left.floor())*(bottom.ceil()-top.floor()) > 131072.0 { return true }
+        mask = new_mask(bounds,false)
+    }
+    grid_sweep(mut surface,mut mask,mut edges,bounds,color,rule,convex,false,!horizontal_clip)
+    true
+}

@@ -1,0 +1,57 @@
+namespace bediz
+
+pub fn Path.arc_to(mut p: Path, x1: f64, y1: f64, x2: f64, y2: f64, radius: f64) fails { InvalidRadius } {
+    if radius < 0.0 { fail InvalidRadius {} }
+    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() || !radius.is_finite() { return }
+    if p.contours.len() == 0 { p.move_to(x1, y1); return }
+    let a = current(p)
+    let b = Point { x: x1, y: y1 }
+    let d = Point { x: x2, y: y2 }
+    if radius == 0.0 || same(a, b) || same(b, d) { p.line_to(x1, y1); return }
+    let u = direction(b, a)
+    let v = direction(b, d)
+    let cross = u.x*v.y-u.y*v.x
+    if cross == 0.0 { p.line_to(x1, y1); return }
+    // Use the stable half-angle identity on either side of a right angle.
+    let dot = u.x*v.x+u.y*v.y
+    let dist = radius*(if dot < 0.0 { cross.abs()/(1.0-dot) } else { (1.0+dot)/cross.abs() })
+    let t0 = offset(b, u, dist)
+    let t1 = offset(b, v, dist)
+    let center = offset(t0, normal(u), if cross < 0.0 { -radius } else { radius })
+    if !center.x.is_finite() || !center.y.is_finite() || !t1.x.is_finite() || !t1.y.is_finite() { return }
+    let start = (t0.y-center.y).atan2(t0.x-center.x)
+    let sweep = (-cross).atan2(-dot)
+    if !same(a, t0) { p.line_to(t0.x, t0.y) }
+    segment(mut p, t1, .Arc { center, rx: radius, ry: radius, rotation: 0.0, start, sweep })
+}
+
+@derive(Copy)
+pub struct Corner { x: f64, y: f64 }
+
+pub fn Path.round_rect(mut p: Path, x: f64, y: f64, w: f64, h: f64, radii: [Corner]) fails { InvalidRadius } {
+    let n = radii.len()
+    if n == 0 || n > 4 { fail InvalidRadius {} }
+    if !(x+w).is_finite() || !(y+h).is_finite() { return }
+    for r in radii {
+        if r.x < 0.0 || r.y < 0.0 { fail InvalidRadius {} }
+        if !r.x.is_finite() || !r.y.is_finite() { return }
+    }
+    let a = radii[0]
+    let b = radii[1%n]
+    let d = radii[2%n]
+    let e = if n == 4 { radii[3] } else { b }
+    let wide = std.num.max(a.x+b.x, e.x+d.x)
+    let tall = std.num.max(a.y+e.y, b.y+d.y)
+    let scale = 1.0
+    if wide > w.abs() { scale = w.abs()/wide }
+    if tall > h.abs() { scale = std.num.min(scale, h.abs()/tall) }
+    let sx = if w < 0.0 { -scale } else { scale }
+    let sy = if h < 0.0 { -scale } else { scale }
+    let half = std.f64.PI*0.5
+    p.move_to(x+sx*a.x, y)
+    append_ellipse(mut p, x+w-sx*b.x, y+sy*b.y, sx*b.x, sy*b.y, 0.0, -half, 0.0, false)
+    append_ellipse(mut p, x+w-sx*d.x, y+h-sy*d.y, sx*d.x, sy*d.y, 0.0, 0.0, half, false)
+    append_ellipse(mut p, x+sx*e.x, y+h-sy*e.y, sx*e.x, sy*e.y, 0.0, half, 2.0*half, false)
+    append_ellipse(mut p, x+sx*a.x, y+sy*a.y, sx*a.x, sy*a.y, 0.0, 2.0*half, 3.0*half, false)
+    p.close()
+}

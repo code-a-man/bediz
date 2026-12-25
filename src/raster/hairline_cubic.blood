@@ -1,0 +1,70 @@
+namespace bediz
+
+priv fn dot32(a: Point, b: Point) -> f32 {
+    a.x.to_f32()*b.x.to_f32()+a.y.to_f32()*b.y.to_f32()
+}
+
+// Split backtracking cubics where the squared speed is stationary.
+// For a derivative proportional to u + 2vt + wt², solve its dot
+// product with v + wt. The ordinary monotone case needs no cuts.
+priv fn hairline_cuts(a: Point, b: Point, c: Point, d: Point) -> [f32;3] {
+    let chord = delta_point(d,a)
+    let cuts = [1.0f32;3]
+    if dot32(delta_point(b,a),chord) >= 0.0 && dot32(delta_point(c,a),chord) >= 0.0 &&
+        dot32(delta_point(d,b),chord) >= 0.0 && dot32(delta_point(d,c),chord) >= 0.0 { return cuts }
+    let u = delta_point(b,a)
+    let v = delta_point(delta_point(c,b),u)
+    let w = delta_point(delta_point(delta_point(d,c),delta_point(c,b)),v)
+    let lead = dot32(w,w)
+    if lead == 0.0 {
+        let den = 2.0f32*dot32(v,v)
+        if den > 0.0 { cuts[0] = -dot32(u,v)/den }
+        return cuts
+    }
+    let inv = 1.0f32/lead
+    let x = 3.0f32*dot32(v,w)*inv
+    let y = (2.0f32*dot32(v,v)+dot32(u,w))*inv
+    let z = dot32(u,v)*inv
+    let q = (x*x-3.0f32*y)/9.0f32
+    let r = (2.0f32*x*x*x-9.0f32*x*y+27.0f32*z)/54.0f32
+    let disc = r*r-q*q*q
+    if disc < 0.0 {
+        let angle = std.f32.acos(std.num.clamp(r/(q*q*q).sqrt(),-1.0f32,1.0f32))
+        let step = 2.0f32*std.f32.PI
+        let angles = [angle,angle-step,angle+step]
+        for i in 0..3u64 { cuts[i] = -2.0f32*q.sqrt()*(angles[i]/3.0f32).cos()-x/3.0f32 }
+    } else {
+        let u0 = -(r.abs()+disc.sqrt()).to_f64().pow(1.0/3.0).to_f32().copysign(r)
+        cuts[0] = if u0 == 0.0 { -x/3.0f32 } else { u0+q/u0-x/3.0f32 }
+    }
+    cuts
+}
+
+priv fn hairline_cubic(mut surface: Surface, a: Point, b: Point, c: Point, d: Point, color: u32, mut budget: u64) fails { InvalidSvg } {
+    if !drawable_point(a) || !drawable_point(b) || !drawable_point(c) || !drawable_point(d) { fail InvalidSvg {} }
+    let cuts = hairline_cuts(a,b,c,d)
+    let start = 0.0
+    let from = a
+    for end in [cuts[0].to_f64(),cuts[1].to_f64(),cuts[2].to_f64(),1.0] {
+        if !(end > start && end <= 1.0) { continue }
+        let left = cubic_at(a,b,c,d,start,start,end)
+        let right = cubic_at(a,b,c,d,start,end,end)
+        let to = cubic_at(a,b,c,d,end,end,end)
+        let l = delta_point(left,mix_point(from,to,1.0/3.0))
+        let r = delta_point(right,mix_point(from,to,2.0/3.0))
+        let error = std.num.max(std.num.max(l.x.abs(),l.y.abs()),std.num.max(r.x.abs(),r.y.abs()))
+        let n = 1u64
+        while error >= 0.125 && n < 512 { n *= 2; error *= 0.25 }
+        if n > budget { fail InvalidSvg {} }
+        budget -= n
+        let prev = from
+        for k in 1..n+1 {
+            let t = k.to_f64()/n.to_f64()
+            let p = cubic_at(from,left,right,to,t,t,t)
+            grid_hairline(mut surface,prev,p,color)
+            prev = p
+        }
+        from = to
+        start = end
+    }
+}

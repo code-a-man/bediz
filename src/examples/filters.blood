@@ -1,0 +1,28 @@
+namespace filters
+
+// Isolate RGBA8 encoding. Decode and paint once, outside the timed loop.
+pub fn main() fails { std.sys.IoError, image.Error } {
+    provide { std.sys.Host } {
+        let enc = bediz.PngEncoder.new()
+        for file in std.os.args() {
+            let s = bediz.Surface.decode(std.sys.Fs.read(file)?)?
+            let c = bediz.Canvas.new(s.width(), s.height())?
+            c.draw_image(s, 0.0, 0.0)
+            for mask in [8u8, 16, 32, 64, 128, 48, 240, 248] {
+                let options = bediz.PngOptions { compression_level: 1, filters: mask }
+                let ns = 0u64
+                let bytes = 0u64
+                for i in 0..44 {
+                    let start = std.perf.now_ns()
+                    let png = enc.encode(c, options)
+                    let elapsed = std.perf.now_ns()-start
+                    if i >= 4 {
+                        ns += elapsed
+                        bytes += png.len()
+                    }
+                }
+                std.sys.Stdio.write_out("$file $mask ${ns/40} ${bytes/40}\n")?
+            }
+        }
+    }
+}

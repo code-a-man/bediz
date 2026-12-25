@@ -1,0 +1,60 @@
+namespace bediz
+
+test "odd dash lists repeat, offset wraps and restarts for each contour" {
+    let c = Canvas.new(16, 6)?
+    let p = Path.new()
+    for y in [1.0f64, 4.0] {
+        p.move_to(0.0, y)
+        p.line_to(15.0, y)
+    }
+    c.stroke_dashed(p, 0xffffffff, Stroke { width: 2.0 }, [3.0], -5.0)?
+    for y in [1i64, 4] {
+        for x in 0..15i64 {
+            assert (c.pixel(x, y) != 0) == ((x+1)%6 < 3)
+        }
+    }
+}
+
+test "a closed dash spanning the seam keeps its miter" {
+    let c = Canvas.new(18, 18)?
+    let p = Path.new()
+    p.rect(4.0, 4.0, 10.0, 10.0)
+    c.stroke_dashed(p, 0xffffff80, Stroke { width: 4.0 }, [8.0, 2.0], 4.0)?
+    assert c.pixel(2, 2) == 0xffffff80
+    assert c.pixel(8, 4) == 0 && c.pixel(10, 4) == 0xffffff80
+}
+
+test "zero dash lengths produce dots with round caps" {
+    let c = Canvas.new(16, 6)?
+    let p = Path.new()
+    p.move_to(2.0, 3.0)
+    p.line_to(15.0, 3.0)
+    c.stroke_dashed(p, 0xffffffff, Stroke { width: 3.0, cap: .Round }, [0.0, 6.0], 0.0)?
+    assert c.pixel(2, 3) != 0 && c.pixel(8, 3) != 0 && c.pixel(5, 3) == 0
+}
+
+// Skia DashPathEffectTest_crbug_348821 and DashPathEffectTest_asPoints_limit.
+test "invalid dashes and excessive subdivision never partially paint" {
+    let c = Canvas.new(10, 4)?
+    let p = Path.new()
+    p.move_to(0.0, 2.0)
+    p.line_to(5.0e10, 2.0)
+    assert (try c.stroke_dashed(p, 0xffffffff, Stroke {}, [1.0, -1.0], 0.0)).is_err()
+    assert (try c.stroke_dashed(p, 0xffffffff, Stroke {}, [1.0, 2.0], std.f64.INFINITY)).is_err()
+    assert (try c.stroke_dashed(p, 0xffffffff, Stroke {}, [1.0, 1.0], 0.0)).is_err()
+    assert c.pixel(0, 2) == 0
+}
+
+// tiny-skia tests/integration/skia_dash.rs, crbug_124652 and crbug_140642.
+test "a small negative phase survives long dash intervals" {
+    let p = Path.new()
+    p.move_to(0.0, 1.0)
+    p.line_to(30.0, 1.0)
+    let c = Canvas.new(30, 2)?
+    let style = Stroke { width: 2.0 }
+    c.stroke_dashed(p, 0xffffffff, style, [837099584.0, 33450.0], -10.0)?
+    assert c.pixel(9, 0) == 0 && c.pixel(10, 0) == 0xffffffff
+    c.clear_rect(0.0, 0.0, 30.0, 2.0)
+    c.stroke_dashed(p, 0xffffffff, style, [27734.0, 35660.0, 2157846850.0, 247.0], -248.135982067)?
+    assert c.pixel(0, 0) == 0xffffffff && c.pixel(2, 0) == 0
+}

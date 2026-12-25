@@ -1,0 +1,50 @@
+namespace bediz
+
+// Canvas-created arcs are rational quadratics in the reference path API.
+// Subdivide in single precision so that adjacent SVG commands share the
+// same rounded endpoint. Imported SVG arcs retain their original A verb.
+priv fn quadratic_chain(mut out: std.text.Builder, a: Point, control: Point, b: Point,
+                        weight: f32, level: u32, relative: bool) {
+    if level == 0 {
+        let ref = if relative { a } else { Point { x:0.0,y:0.0 } }
+        out.push_str(if relative { "q" } else { "Q" })
+        svg_point(mut out,delta_point(control,ref))
+        out.push_str(" ")
+        svg_point(mut out,delta_point(b,ref))
+        return
+    }
+    let (lx,mx,rx) = split_axis(a.x.to_f32(),control.x.to_f32(),b.x.to_f32(),weight)
+    let (ly,my,ry) = split_axis(a.y.to_f32(),control.y.to_f32(),b.y.to_f32(),weight)
+    // A monotone arc must stay monotone after rounding.
+    if (control.y.to_f32()-a.y.to_f32())*(control.y.to_f32()-b.y.to_f32()) <= 0.0 {
+        my = std.num.clamp(my,std.num.min(a.y,b.y),std.num.max(a.y,b.y))
+        if (ly-a.y)*(ly-my) > 0.0 { ly = a.y }
+        if (ry-my)*(ry-b.y) > 0.0 { ry = b.y }
+    }
+    let next = (0.5f32+0.5f32*weight).sqrt()
+    let mid = Point { x:mx,y:my }
+    quadratic_chain(mut out,a,Point { x:lx,y:ly },mid,next,level-1,relative)
+    quadratic_chain(mut out,mid,Point { x:rx,y:ry },b,next,level-1,relative)
+}
+
+priv fn canvas_arc_svg(mut out: std.text.Builder, first: Point, last: Point, arc: Bend, relative: bool) {
+    let .Arc { center,rx,ry,rotation,start,sweep } = arc else { return }
+    let count = std.num.clamp((sweep.abs()/(std.f64.PI*0.5)).ceil().to_u64(),1u64,4u64)
+    let angle = sweep/count.to_f64()
+    let w = (angle*0.5).cos()
+    let (sin,cos) = rotation.sin_cos()
+    let a = first
+    for i in 0..count {
+        let t = start+i.to_f64()*angle
+        let b = if i+1 == count { last } else { polar(center,rx,ry,t+angle,sin,cos) }
+        let p = polar(center,rx/w,ry/w,t+angle*0.5,sin,cos)
+        let dx = a.x-2.0*p.x+b.x
+        let dy = a.y-2.0*p.y+b.y
+        // Floater's quadratic approximation bound shrinks fourfold per split.
+        let error = (dx*dx+dy*dy).sqrt()*(1.0-w)/(4.0*(1.0+w))
+        let level = 0u32
+        while error > 1.0/1024.0 && level < 5 { level += 1; error *= 0.25 }
+        quadratic_chain(mut out,a,p,b,w.to_f32(),level,relative)
+        a = b
+    }
+}

@@ -1,0 +1,54 @@
+namespace dashes
+
+// Separate the geometry and RGBA8 encoding costs of bench/paint.mjs strokeonly and paths.
+pub fn main() fails { std.sys.IoError, bediz.DashError, bediz.InvalidRadius, bediz.InvalidStop, image.Error } {
+    provide { std.sys.Host } {
+        let enc = bediz.PngEncoder.new()
+        let options = bediz.PngOptions { compression_level: 1, filters: 8 }
+        let args = std.os.args()
+        let gradient = args.len() > 0 && args[0] == "--fill"
+        let fill = 0u64
+        let setup = 0u64
+        let stroke = 0u64
+        let encode = 0u64
+        let bytes = 0u64
+        let count = 1020u64
+        for i in 0..count+34 {
+            let n = (i%17).to_f64()
+            let t0 = std.perf.now_ns()
+            let c = bediz.Canvas.new(640, 256)?
+            c.fill_rect(0.0, 0.0, 640.0, 256.0, 0x131c41ff)
+            c.translate(320.0, 128.0)
+            c.rotate(0.05+n/100.0)
+            let path = bediz.Path.new()
+            path.round_rect(-240.0, -80.0, 480.0, 160.0, [
+                bediz.Corner { x: 12.0, y: 12.0 }, bediz.Corner { x: 36.0, y: 36.0 }
+            ])?
+            path.rebase(c.get_transform(), bediz.Matrix {})
+            c.reset_transform()
+            let t1 = std.perf.now_ns()
+            if gradient {
+                let g = bediz.Paint.linear(0.0, 0.0, 640.0+n, 256.0+n)
+                g.set_dither(true)
+                g.add_stop(0.0, 0x131c41ff)?
+                g.add_stop(0.35, 0x833658ff)?
+                g.add_stop(0.72, 0xef6c3fff)?
+                g.add_stop(1.0, 0xffd985ff)?
+                c.fill_paint(path, g, .NonZero)
+            }
+            let t_fill = if gradient { std.perf.now_ns() } else { t1 }
+            c.stroke_dashed(path, 0xffd985ff, bediz.Stroke { width: 3.0 }, [10.0, 5.0], n)?
+            let t2 = std.perf.now_ns()
+            let png = enc.encode(c, options)
+            let t3 = std.perf.now_ns()
+            if i >= 34 {
+                setup += t1-t0
+                fill += t_fill-t1
+                stroke += t2-t_fill
+                encode += t3-t2
+                bytes += png.len()
+            }
+        }
+        std.sys.Stdio.write_out("mean ns: setup ${setup/count} fill ${fill/count} stroke ${stroke/count} PNG ${encode/count} bytes ${bytes/count}\n")?
+    }
+}

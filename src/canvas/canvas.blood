@@ -1,0 +1,159 @@
+namespace bediz
+
+@derive(Copy)
+priv struct Rect { left: f64, top: f64, right: f64, bottom: f64 }
+
+priv struct State { matrix: Matrix, clip: Rect, planes: u64, masks: u64, op: Composite, alpha: u32, opacity: f32 = 1.0, smooth: bool = true, shadow: Shadow = Shadow {}, filters: Vec<Filter> }
+
+@derive(Copy, Eq)
+pub enum CoverageMode { Continuous, Browser }
+
+pub struct Canvas {
+    priv surface: Surface
+    priv opaque: bool = false
+    priv browser_coverage: bool = false
+    priv stroke_bounds: Option<Rect> = .None
+    priv state: State
+    priv stack: Vec<State>
+    priv planes: Vec<Plane>
+    priv masks: Vec<Mask>
+}
+
+pub fn Canvas.new(width: u32, height: u32, background: u32 = 0, opaque: bool = false, coverage_mode: CoverageMode = .Continuous) -> Canvas fails { image.Error } {
+    let clip = Rect { left: 0.0, top: 0.0, right: width.to_f64(), bottom: height.to_f64() }
+    Canvas { opaque, browser_coverage: coverage_mode == .Browser, surface: Surface.new(width, height, if opaque { premul(background,255) | 255 } else { background })?, state: State { matrix: Matrix {}, clip, planes: 0, masks: 0, op: .SourceOver, alpha: 255, filters: [] }, stack: [], planes: [], masks: [] }
+}
+
+pub fn Canvas.pixel(c: Canvas, x: i64, y: i64) -> u32 {
+    if c.opaque && inside(c.surface,x,y) { return c.surface.pixels[y.to_u64()*c.surface.width.to_u64()+x.to_u64()] }
+    c.surface.pixel(x, y)
+}
+pub fn Canvas.put_pixel(mut c: Canvas, x: i64, y: i64, color: u32) {
+    if c.opaque && inside(c.surface,x,y) { c.surface.pixels[y.to_u64()*c.surface.width.to_u64()+x.to_u64()] = color }
+    else { c.surface.put_pixel(x, y, color) }
+}
+pub fn Canvas.png(c: Canvas) -> Vec<u8> fails { image.Error } {
+    if c.opaque {
+        let enc = PngEncoder.new()
+        return enc.encode(c,PngOptions {})
+    }
+    c.surface.png()?
+}
+
+pub fn Canvas.save(mut c: Canvas) {
+    c.stack.push(State { matrix: c.state.matrix, clip: c.state.clip, planes: c.state.planes, masks: c.state.masks, op: c.state.op, alpha: c.state.alpha, opacity: c.state.opacity, smooth: c.state.smooth, shadow: c.state.shadow, filters: c.state.filters.clone() })
+}
+pub fn Canvas.restore(mut c: Canvas) {
+    let .Ok(saved) = try c.stack.pop() else { return }
+    c.state = move saved
+    c.planes.truncate(c.state.planes)
+    c.masks.truncate(c.state.masks)
+}
+
+priv fn axis_aligned(m: Matrix) -> bool {
+    (m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0)
+}
+
+priv fn clipped(st: State, x: f64, y: f64, w: f64, h: f64) -> Rect {
+    let first = map_point(st.matrix, Point { x, y })
+    let last = map_point(st.matrix, Point { x: x+w, y: y+h })
+    let x0 = first.x
+    let y0 = first.y
+    let x1 = last.x
+    let y1 = last.y
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return Rect { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    }
+    Rect {
+        left: std.num.max(st.clip.left, std.num.min(x0, x1)),
+        top: std.num.max(st.clip.top, std.num.min(y0, y1)),
+        right: std.num.min(st.clip.right, std.num.max(x0, x1)),
+        bottom: std.num.min(st.clip.bottom, std.num.max(y0, y1))
+    }
+}
+
+pub fn Canvas.clip_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) {
+    let m = c.state.matrix
+    if axis_aligned(m) {
+        c.state.clip = clipped(c.state, x, y, w, h)
+        return
+    }
+    if determinant(m) == 0.0 || w == 0.0 || h == 0.0 {
+        c.state.clip = Rect { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        return
+    }
+    let corners = [
+        map_point(m, Point { x, y }), map_point(m, Point { x: x+w, y }),
+        map_point(m, Point { x: x+w, y: y+h }), map_point(m, Point { x, y: y+h })
+    ]
+    for p in corners { if !p.x.is_finite() || !p.y.is_finite() { return } }
+    let flip = (determinant(m) < 0.0) != ((w < 0.0) != (h < 0.0))
+    for i in 0..4u64 {
+        let a = corners[i]
+        let b = corners[(i+1)%4]
+        c.planes.push(if flip { Plane { a: b, b: a } } else { Plane { a, b } })
+    }
+    c.state.planes = c.planes.len()
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, color: u32) {
+    paint_rect(mut c, x, y, w, h, color, false)
+}
+
+pub fn Canvas.clear_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) {
+    if c.opaque {
+        clear_opaque(mut c,x,y,w,h)
+        return
+    }
+    paint_rect(mut c, x, y, w, h, 0, true)
+}
+
+priv fn paint_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, color: u32, clear: bool) {
+    if !(x+w).is_finite() || !(y+h).is_finite() { return }
+    if w == 0.0 || h == 0.0 {
+        if c.opaque && !clear && c.state.filters.len() != 0 { restore_opaque(mut c,Path.new(),.Solid(color)) }
+        return
+    }
+    if direct(c, clear) && axis_aligned(c.state.matrix) && c.planes.len() == 0 {
+        draw_rect(mut c.surface, clipped(c.state, x, y, w, h), color, clear, c.browser_coverage)
+        return
+    }
+    if !clear && float_mode(c.state.op) && axis_aligned(c.state.matrix) && c.planes.len() == 0 &&
+        c.masks.len() == 0 && c.state.filters.len() == 0 && !casts_shadow(c) {
+        let r = clipped(c.state,x,y,w,h)
+        if r.left >= r.right || r.top >= r.bottom { return }
+        if r.left == r.left.floor() && r.right == r.right.floor() &&
+            r.top == r.top.floor() && r.bottom == r.bottom.floor() {
+            solid_float_rect(mut c.surface,r,color,c.state.opacity,c.state.op)
+            return
+        }
+    }
+    let path = Path.new()
+    path.rect(x, y, w, h)
+    paint_path(mut c, path, color, .NonZero, clear)
+}
+
+priv fn weight(area: f64) -> u32 { (std.num.clamp(area, 0.0, 1.0)*255.0 + 0.5).to_u32() }
+
+// Integrate the two boundary pixels separately. The interior needs one span per row.
+priv fn draw_rect(mut s: Surface, r: Rect, color: u32, clear: bool, browser: bool = false) {
+    if r.right <= r.left || r.bottom <= r.top { return }
+    let x0 = r.left.to_u64()
+    let x1 = r.right.to_u64()
+    let first = r.left.ceil().to_u64()
+    // Full-height rows share the same three coverage values.
+    let y = r.top.to_u64()
+    let bottom = r.bottom.to_u64()
+    while y < r.bottom.ceil().to_u64() {
+        let dy = std.num.min(r.bottom, (y+1).to_f64()) - std.num.max(r.top, y.to_f64())
+        let rows = if dy == 1.0 { bottom-y } else { 1u64 }
+        if x0 == x1 {
+            span(mut s, y, x0, x0+1, color, weight(dy*(r.right-r.left)), clear, rows)
+        } else {
+            if first > x0 { span(mut s, y, x0, first, color, weight(dy*(first.to_f64()-r.left)), clear, rows) }
+            span(mut s, y, first, x1, color, weight(dy), clear, rows, browser && dy == 1.0 && !clear)
+            if r.right > x1.to_f64() { span(mut s, y, x1, x1+1, color, weight(dy*(r.right-x1.to_f64())), clear, rows) }
+        }
+        y += rows
+    }
+}

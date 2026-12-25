@@ -1,0 +1,4 @@
+Workspace {
+    members: ["src", "src/examples", "bindings/node"]
+    toolchain: "0.0.22"
+}

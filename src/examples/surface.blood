@@ -1,0 +1,27 @@
+namespace swatch
+
+// Render the top half with vector commands and mirror it through the pixel API.
+pub fn main() fails { std.sys.IoError, image.Error } {
+    provide { std.sys.Host } {
+        let c = bediz.Canvas.new(256, 256)?
+        c.save()
+        c.translate(16.0, 16.0)
+        c.clip_rect(0.0, 0.0, 224.0, 112.0)
+        c.fill_rect(0.0, 0.0, 152.0, 160.0, 0x172439ff)
+        c.fill_rect(72.5, 32.0, 152.0, 160.0, 0xea512d80)
+        c.clear_rect(96.0, 96.0, 32.0, 32.0)
+        c.restore()
+
+        let frame = bediz.Path.new()
+        frame.rect(44.0, 60.0, 168.0, 68.0)
+        frame.rect(52.0, 68.0, 152.0, 60.0)
+        c.fill_path(frame, 0xffb442ff, .EvenOdd)
+        for y in 0..128i64 {
+            for x in 0..256i64 {
+                let color = c.pixel(x, y)
+                c.put_pixel(x, 255-y, color)
+            }
+        }
+        std.sys.Fs.write("out/surface.png", c.png()?)?
+    }
+}

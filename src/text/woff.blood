@@ -1,0 +1,215 @@
+namespace bediz
+
+// The rebuilt table directory is private to Font.parse. Offsets and lengths
+// describe the decoded tables, without exporting a font or its checksums.
+@derive(Copy)
+priv struct WebTable {
+    tag: u64
+    length: u64
+    source: Table
+    transformed: bool = false
+}
+
+priv fn web_count(b: [u8], magic: u64) -> u64 fails { FontError } {
+    let flavor = dword(b,4)?
+    if dword(b,0)? != magic || (flavor != 0x10000 && flavor != 0x4f54544f) { fail FontError.Unsupported }
+    if dword(b,8)? != b.len() { fail FontError.Malformed }
+    let n = word(b,12)?
+    if n == 0 || n > 4095 || b.len() > 67108864 { fail FontError.Limit }
+    n
+}
+
+priv fn web_header(n: u64, flavor: u32) -> Vec<u8> {
+    let out = Vec.filled<u8>(12+16*n,0)
+    std.bytes.store_u32_be_slice(mut out,0,flavor)
+    std.bytes.store_u16_be_slice(mut out,4,n.to_u16())
+    move out
+}
+
+priv fn web_record(mut out: Vec<u8>, i: u64, tag: u64, start: u64) fails { FontError } {
+    if out.len() > 67108864 { fail FontError.Limit }
+    let pos = 12+16*i
+    std.bytes.store_u32_be_slice(mut out,pos,tag.to_u32())
+    std.bytes.store_u32_be_slice(mut out,pos+8,start.to_u32())
+    let size = out.len()-start
+    std.bytes.store_u32_be_slice(mut out,pos+12,size.to_u32())
+}
+
+pub fn woff_face(b: [u8]) -> Vec<u8> fails { FontError } {
+    let n = web_count(b,0x774f4646)?
+    let offset = 44+20*n
+    if offset > b.len() { fail FontError.Malformed }
+    let entries = Vec.with_capacity<WebTable>(n)
+    let size = 12+16*n
+    let previous = 0u64
+    for i in 0..n {
+        let pos = 44+20*i
+        let tag = dword(b,pos)?
+        let start = dword(b,pos+4)?
+        let packed = dword(b,pos+8)?
+        let length = dword(b,pos+12)?
+        if tag <= previous || packed > length || start+packed > b.len() { fail FontError.Malformed }
+        previous = tag
+        size += (length+3)/4*4
+        entries.push(WebTable { tag, length, source: Table { start, end: start+packed } })
+    }
+    if size > 67108864 { fail FontError.Limit }
+    if size != dword(b,16)? { fail FontError.Malformed }
+    entries.sort_by { a, c =>
+        if a.source.start < c.source.start { .Less } else if a.source.start > c.source.start { .Greater } else { .Equal }
+    }
+    let out = web_header(n,dword(b,4)?.to_u32())
+    for i in 0..n {
+        let t = entries[i]
+        if t.source.start != offset { fail FontError.Malformed }
+        let src = b[offset..t.source.end]
+        let start = out.len()
+        if src.len() == t.length {
+            out.push_bytes(src)
+        } else {
+            let options = std.compress.deflate.Options { max_out: t.length, size_hint: t.length }
+            let .Ok(data) = try std.compress.deflate.inflate_zlib(src,options) else { fail FontError.Malformed }
+            if data.len() != t.length { fail FontError.Malformed }
+            out.push_bytes(data.view_of())
+        }
+        web_record(mut out,i,t.tag,start)?
+        offset = (t.source.end+3)/4*4
+    }
+    move out
+}
+
+priv fn base128(b: [u8], mut pos: u64) -> u64 fails { FontError } {
+    let v = 0u64
+    for i in 0..5u64 {
+        let byte = octet(b,pos)?.to_u64()
+        pos += 1
+        if (i == 0 && byte == 128) || v > 0x1ffffff { fail FontError.Malformed }
+        v = (v << 7) | (byte & 127)
+        if byte < 128 { return v }
+    }
+    fail FontError.Malformed
+}
+
+// WOFF2 section 4.1.2, predefined tags in index order.
+priv fn web_directory(b: [u8], mut entries: Vec<WebTable>) -> (u64,u64,u64) fails { FontError } {
+    let tags = b"cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+    let n = web_count(b,0x774f4632)?
+    let pos = 48u64
+    let size = 0u64
+    let expanded = 12+16*n
+    let glyf = false
+    let loca = false
+    for i in 0..n {
+        let flags = octet(b,pos)?.to_u64()
+        pos += 1
+        let index = flags & 63
+        let version = flags >> 6
+        let tag = if index == 63 {
+            pos += 4
+            dword(b,pos-4)?
+        } else { dword(tags,index*4)? }
+        for e in entries { if e.tag == tag { fail FontError.Malformed } }
+        let outlines = tag == 0x676c7966 || tag == 0x6c6f6361
+        let transformed = if outlines { version != 3 } else { version != 0 }
+        if transformed && !(outlines && version == 0) && !(tag == 0x686d7478 && version == 1) {
+            fail FontError.Unsupported
+        }
+        let length = base128(b,mut pos)?
+        let stored = if transformed { base128(b,mut pos)? } else { length }
+        if tag == 0x676c7966 { glyf = transformed }
+        if tag == 0x6c6f6361 && transformed {
+            if !glyf || stored != 0 { fail FontError.Malformed }
+            loca = true
+        }
+        entries.push(WebTable { tag, length, transformed, source: Table { start: size, end: size+stored } })
+        size += stored
+        expanded += length
+    }
+    let packed = dword(b,20)?
+    if size > 67108864 || expanded > 67108864 { fail FontError.Limit }
+    if glyf != loca || pos+packed > b.len() || packed == 0 || size == 0 { fail FontError.Malformed }
+    (pos,packed,size)
+}
+
+// The host provides Brotli. Validate the output bound before asking it
+// to decompress, then recheck the exact stream length on reconstruction.
+pub fn woff2_stream(b: [u8]) -> (u64,u64,u64) fails { FontError } {
+    let entries: Vec<WebTable> = []
+    web_directory(b,mut entries)?
+}
+
+priv fn web_metrics(src: [u8], glyf: [u8], loca: [u8], long: bool, n: u64, m: u64) -> Vec<u8> fails { FontError } {
+    let flags = octet(src,0)?
+    if flags == 0 || flags > 3 || m == 0 || m > n { fail FontError.Malformed }
+    if loca.len() != (n+1)*(if long { 4u64 } else { 2u64 }) { fail FontError.Malformed }
+    let out = Vec.with_capacity_u8(2*(n+m))
+    let pos = 1+2*m
+    for i in 0..n {
+        if i < m { out.push_u16_be(word(src,1+2*i)?.to_u16()) }
+        let bit = if i < m { 1u8 } else { 2u8 }
+        if (flags & bit) == 0 {
+            out.push_u16_be(word(src,pos)?.to_u16())
+            pos += 2
+        } else {
+            let start = glyph_offset(loca,i,long)
+            let end = glyph_offset(loca,i+1,long)
+            if end < start || end > glyf.len() { fail FontError.Malformed }
+            let xmin = if start == end { 0u64 } else { word(glyf[start..end],2)? }
+            out.push_u16_be(xmin.to_u16())
+        }
+    }
+    if pos != src.len() { fail FontError.Malformed }
+    move out
+}
+
+priv fn web_table(entries: [WebTable], tag: u64) -> WebTable fails { FontError } {
+    for t in entries { if t.tag == tag { return t } }
+    fail FontError.Malformed
+}
+
+pub fn woff2_face(b: [u8], tables: [u8]) -> Vec<u8> fails { FontError } {
+    let entries: Vec<WebTable> = []
+    let (_,_,size) = web_directory(b,mut entries)?
+    if tables.len() != size { fail FontError.Malformed }
+    let dir = entries.view_of()
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    let hmtx: Vec<u8> = []
+    if dword(b,4)? == 0x4f54544f {
+        for t in dir { if t.transformed { fail FontError.Malformed } }
+    } else {
+        let head = web_table(dir,0x68656164)?.source
+        let maxp = web_table(dir,0x6d617870)?.source
+        let hhea = web_table(dir,0x68686561)?.source
+        let g = web_table(dir,0x676c7966)?
+        let l = web_table(dir,0x6c6f6361)?
+        let h = web_table(dir,0x686d7478)?
+        let n = word(tables[maxp.start..maxp.end],4)?
+        let long = word(tables[head.start..head.end],50)? == 1
+        let m = word(tables[hhea.start..hhea.end],34)?
+        if g.transformed {
+            if l.length != (n+1)*(if long { 4u64 } else { 2u64 }) { fail FontError.Malformed }
+            web_outlines(tables[g.source.start..g.source.end],n,long,mut glyf,mut loca)?
+        }
+        if h.transformed {
+            let data = tables[h.source.start..h.source.end]
+            if g.transformed {
+                hmtx = web_metrics(data,glyf.view_of(),loca.view_of(),long,n,m)?
+            } else {
+                hmtx = web_metrics(data,tables[g.source.start..g.source.end],tables[l.source.start..l.source.end],long,n,m)?
+            }
+            if hmtx.len() != h.length { fail FontError.Malformed }
+        }
+    }
+    let out = web_header(dir.len(),dword(b,4)?.to_u32())
+    for i in 0..dir.len() {
+        let t = dir[i]
+        let start = out.len()
+        if !t.transformed { out.push_bytes(tables[t.source.start..t.source.end]) }
+        else if t.tag == 0x676c7966 { out.push_bytes(glyf.view_of()) }
+        else if t.tag == 0x6c6f6361 { out.push_bytes(loca.view_of()) }
+        else { out.push_bytes(hmtx.view_of()) }
+        web_record(mut out,i,t.tag,start)?
+    }
+    move out
+}

@@ -1,0 +1,68 @@
+namespace bediz
+
+// One name, a Top DICT pointing to byte 21, no strings or subroutines.
+priv fn small_cff(program: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"\x01\x00\x04\x01\x00\x01\x01\x01\x02A")
+    b.push_bytes(b"\x00\x01\x01\x01\x03\xa0\x11\x00\x00\x00\x00")
+    b.push_bytes(b"\x00\x01\x01\x01")
+    b.push((program.len()+1).to_u8())
+    b.push_bytes(program)
+    move b
+}
+
+priv fn test_cff_path(b: [u8]) -> Path fails { FontError } {
+    let info = cff_info(b,Table { end:b.len() },1,1000)?
+    let p = Path.new()
+    cff_glyph(b,info,0,0.0,0.0,1.0,mut p)?
+    move p
+}
+
+test "CFF preserves relative cubic controls and closes contours before another move" {
+    let bytes = small_cff(b"\x8b\x8b\x15\x8b\xef\xef\x8b\x8b\x27\x08\x95\x16\x95\x06\x0e")
+    let p = test_cff_path(bytes.view_of())?
+    assert p.to_svg() == "M0 0C0 -100 100 -100 100 0L0 0ZM110 0L120 0L110 0Z"
+    let (_,tight) = p.bounds()
+    assert tight[1] == -75.0
+}
+
+test "CFF rejects malformed indexes, missing operands and truncated masks" {
+    let b = small_cff(b"\x0e")
+    for n in 0..b.len() { assert (try test_cff_path(b.view_of()[..n])).is_err() }
+    for i in [0u64,2,3,6,7,8,12,13,14,15,23,24,25] {
+        let bad = b.clone()
+        bad[i] = 255
+        assert (try test_cff_path(bad.view_of())).is_err()
+    }
+    let short = small_cff(b"\x8b\x15\x0e")
+    assert (try test_cff_path(short.view_of())).is_err()
+    let mask = small_cff(b"\x8b\x8b\x13")
+    assert (try test_cff_path(mask.view_of())).is_err()
+    let call = small_cff(b"\x20\x0a\x0e")
+    assert (try test_cff_path(call.view_of())).is_err()
+}
+
+test "CFF subroutine return shares operands and recursion is bounded" {
+    // Insert one global subroutine at offset 19 and adjust the CharStrings offset.
+    let b = small_cff(b"\x8b\x8b\x15\x20\x1d\x05\x0e")
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b.view_of()[..19])
+    bytes[15] = 166
+    bytes.push_bytes(b"\x00\x01\x01\x01\x04\x95\x9f\x0b")
+    bytes.push_bytes(b.view_of()[21..])
+    let p = test_cff_path(bytes.view_of())?
+    assert p.to_svg() == "M0 0L10 -20L0 0Z"
+    bytes[24] = 32
+    bytes[25] = 29
+    assert (try test_cff_path(bytes.view_of())).is_err()
+    let overflow = Vec.filled<u8>(49,139)
+    overflow.push(14)
+    let bad = small_cff(overflow.view_of())
+    assert (try test_cff_path(bad.view_of())).is_err()
+}
+
+test "CFF fixed point coordinates, optional width, hint masks and flex" {
+    let bytes = small_cff(b"\x95\x8b\x8c\x13\x80\xff\x00\x00\x80\x00\x8b\x15\x8c\x8d\x8e\x8f\x90\x91\x92\x0c\x22\x0e")
+    let p = test_cff_path(bytes.view_of())?
+    assert p.to_svg() == "M0.5 0C1.5 0 3.5 -3 7.5 -3C12.5 -3 18.5 0 25.5 0L0.5 0Z"
+}

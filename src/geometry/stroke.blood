@@ -1,0 +1,322 @@
+namespace bediz
+
+@derive(Copy, Eq)
+pub enum Cap { Butt, Round, Square }
+
+@derive(Copy, Eq)
+pub enum Join { Miter, Round, Bevel }
+
+@derive(Copy)
+pub struct Stroke {
+    width: f64 = 1.0
+    cap: Cap = .Butt
+    join: Join = .Miter
+    miter_limit: f64 = 10.0
+}
+
+priv fn offset(a: Point, v: Point, scale: f64) -> Point {
+    Point { x: a.x+v.x*scale, y: a.y+v.y*scale }
+}
+
+@inline
+priv fn tangent_length(a: Point, b: Point) -> (Point, f64) {
+    let x = b.x-a.x
+    let y = b.y-a.y
+    let length = x.hypot(y)
+    (Point { x: x/length, y: y/length }, length)
+}
+
+priv fn direction(a: Point, b: Point) -> Point {
+    let (unit, _) = tangent_length(a, b)
+    unit
+}
+
+priv fn normal(t: Point) -> Point { Point { x: -t.y, y: t.x } }
+
+priv fn disk(mut path: Path, at: Point, radius: f64) {
+    append_circle(mut path, at.x, at.y, radius)
+}
+
+// All pieces wind in the same direction. One nonzero fill combines them
+// before source-over, including where two translucent segments overlap.
+priv fn join_at(mut path: Path, at: Point, prev: Point, next: Point, style: Stroke) {
+    let r = style.width*0.5
+    let cross = prev.x*next.y-prev.y*next.x
+    let dot = prev.x*next.x+prev.y*next.y
+    if cross == 0.0 {
+        if dot < 0.0 && style.join == .Round { disk(mut path, at, r) }
+        return
+    }
+    let a = if cross > 0.0 { normal(prev) } else { normal(next) }
+    let b = if cross > 0.0 { normal(next) } else { normal(prev) }
+    let side = if cross > 0.0 { -r } else { r }
+    let first = offset(at, a, side)
+    let last = offset(at, b, side)
+    path.move_to(at.x, at.y)
+    path.line_to(first.x, first.y)
+    if style.join == .Round {
+        let start = (a.y*side).atan2(a.x*side)
+        let sweep = cross.abs().atan2(dot)
+        append_arc(mut path, at.x, at.y, r, start, start+sweep, false)
+    } else if style.join == .Miter && 1.0+dot > 0.0 && 2.0 <= style.miter_limit*style.miter_limit*(1.0+dot) {
+        let tip = offset(at, Point { x: a.x+b.x, y: a.y+b.y }, side/(1.0+dot))
+        path.line_to(tip.x, tip.y)
+    }
+    path.line_to(last.x, last.y)
+    path.close()
+}
+
+// The two sides occupy opposite ends of the scratch buffer, in winding order.
+priv fn emit_strip(mut path: Path, strip: [Point], start: u64, end: u64) {
+    let points = Vec.with_capacity<Point>(2*(end-start))
+    for i in start..end { points.push(strip[i]) }
+    for i in strip.len()-end..strip.len()-start { points.push(strip[i]) }
+    path.contours.push(Contour { points: move points, curves: [], closed: true })
+}
+
+// Split at a join if the inner intersections could fold back on a short
+// edge. Its two butt ends and independent join preserve the original union.
+priv fn miter_strip(mut path: Path, pts: [Point], closed: bool, style: Stroke) {
+    let n = pts.len()
+    let r = style.width*0.5
+    let side = if closed { n+1 } else { n }
+    let strip = Vec.filled<Point>(2*side, pts[0])
+    let (prev, incoming) = if closed { tangent_length(pts[n-1], pts[0]) } else { tangent_length(pts[0], pts[1]) }
+    let start = 0u64
+    let inset = 0.0
+    let first_inset = 0.0
+    let split = false
+    for i in 0..n {
+        let p = pts[i]
+        let v = normal(prev)
+        if closed || (i > 0 && i+1 < n) {
+            let after = pts[if i+1 == n { 0u64 } else { i+1 }]
+            let (next, outgoing) = tangent_length(p, after)
+            let d = 1.0+(prev.x*next.x+prev.y*next.y)
+            let cross = prev.x*next.y-prev.y*next.x
+            // An adjacent end face can project farther than the miter tip.
+            let reach = if d > 0.0 { r*cross.abs()/std.num.min(1.0, d) } else { 0.0 }
+            let closing = if i+1 == n { first_inset } else { 0.0 }
+            // A nearly tangent bevel and miter have the same tip at path
+            // operation precision. Keep the strip connected at that join.
+            if d > 0.0 && (d >= 2.0-1.0e-11 || 2.0 <= style.miter_limit*style.miter_limit*d) &&
+                inset+reach <= incoming && reach+closing <= outgoing {
+                v = Point { x: -(prev.y+next.y)/d, y: (prev.x+next.x)/d }
+                inset = reach
+            } else {
+                let end = if i == 0 { n } else { i }
+                strip[end] = offset(p, v, -r)
+                strip[2*side-1-end] = offset(p, v, r)
+                if i > 0 { emit_strip(mut path, strip, start, i+1) }
+                join_at(mut path, p, prev, next, style)
+                start = i
+                split = true
+                v = normal(next)
+                inset = 0.0
+            }
+            prev = next
+            incoming = outgoing
+        } else if style.cap == .Square {
+            p = offset(p, prev, if i == 0 { -r } else { r })
+        }
+        strip[i] = offset(p, v, -r)
+        strip[2*side-1-i] = offset(p, v, r)
+        if closed && i == 0 && !split {
+            first_inset = inset
+            strip[n] = strip[0]
+            strip[n+1] = strip[2*side-1]
+        }
+    }
+    if split { emit_strip(mut path, strip, start, side); return }
+    if closed {
+        // Opposite winding leaves the interior hollow. Omit the repeated seam.
+        let inner = Vec.with_capacity<Point>(n)
+        for i in side+1..2*side { inner.push(strip[i]) }
+        strip.truncate(n)
+        path.contours.push(Contour { points: move inner, curves: [], closed: true })
+    }
+    path.contours.push(Contour { points: move strip, curves: [], closed: true })
+}
+
+// Walk each side in winding order. For short edges the inner intersection
+// can fall outside the segment. Going through the pivot keeps the union.
+priv fn stroke_side(mut path: Path, pts: [Point], reverse: bool, style: Stroke, grid: bool = false, looped: bool = false) {
+    let r = style.width*0.5
+    let last = pts.len()-1
+    let a = pts[if reverse { last } else { 0u64 }]
+    let (prev,incoming) = tangent_length(a,pts[if reverse { last-1 } else { 1u64 }])
+    let start = offset(a,normal(prev),-r)
+    if style.cap == .Square { start = offset(start,prev,-r) }
+    if !looped && !reverse { path.move_to(start.x,start.y) }
+    else if !looped && style.cap != .Round { path.line_to(start.x,start.y) }
+    for i in 1..last {
+        let p = pts[if reverse { last-i } else { i }]
+        let after = pts[if reverse { last-i-1 } else { i+1 }]
+        let (next,outgoing) = tangent_length(p,after)
+        let cross = prev.x*next.y-prev.y*next.x
+        let dot = prev.x*next.x+prev.y*next.y
+        let d = 1.0+dot
+        let inner = !grid && cross < 0.0 && 2.0*r*(-cross) <= std.num.min(incoming,outgoing)*std.num.min(1.0,d)
+        let miter = cross > 0.0 && style.join == .Miter && 2.0 <= style.miter_limit*style.miter_limit*d
+        if (inner || miter) && d > 0.0 {
+            let tip = offset(p,Point { x: prev.y+next.y, y: -prev.x-next.x },r/d)
+            if looped && reverse && i+1 == last {
+                let seam = offset(p,normal(prev),-r)
+                path.line_to(seam.x,seam.y)
+            }
+            if looped && i == 1 { path.move_to(tip.x,tip.y) } else { path.line_to(tip.x,tip.y) }
+            if looped && !reverse && i == 1 {
+                let seam = offset(p,normal(next),-r)
+                path.line_to(seam.x,seam.y)
+            }
+        } else if cross != 0.0 || dot < 0.0 || (looped && i == 1) {
+            let first = offset(p,normal(prev),-r)
+            let end = offset(p,normal(next),-r)
+            if looped && i == 1 { path.move_to(first.x,first.y) } else { path.line_to(first.x,first.y) }
+            if cross >= 0.0 && style.join == .Round {
+                segment(mut path,end,.Arc {
+                    center: p, rx: r, ry: r, rotation: 0.0,
+                    start: (-prev.x).atan2(prev.y), sweep: cross.abs().atan2(dot)
+                })
+            } else {
+                if cross < 0.0 || (grid && reverse && dot < 0.0 && cross == 0.0) { path.line_to(p.x,p.y) }
+                path.line_to(end.x,end.y)
+            }
+        }
+        prev = next
+        incoming = outgoing
+    }
+    if looped { path.close(); return }
+    let b = pts[if reverse { 0u64 } else { last }]
+    let end = offset(b,normal(prev),-r)
+    if style.cap == .Square { end = offset(end,prev,r) }
+    path.line_to(end.x,end.y)
+    if style.cap == .Round {
+        segment(mut path,offset(b,normal(prev),r),.Arc {
+            center: b, rx: r, ry: r, rotation: 0.0,
+            start: (-prev.x).atan2(prev.y), sweep: std.f64.PI
+        })
+    }
+}
+
+priv fn outline(mut path: Path, mut pts: Vec<Point>, closed: bool, style: Stroke, grid: bool = false) {
+    if pts.len() < 2 && !closed { return }
+    let r = style.width*0.5
+    let n: u64 = 1
+    for i in 1..pts.len() {
+        if !same(pts[n-1], pts[i]) {
+            pts[n] = pts[i]
+            n += 1
+        }
+    }
+    if closed && n > 1 && same(pts[0], pts[n-1]) { n -= 1 }
+    if n == 1 {
+        if style.cap == .Round { disk(mut path, pts[0], r) }
+        if style.cap == .Square { path.rect(pts[0].x-r, pts[0].y-r, style.width, style.width) }
+        return
+    }
+    if style.join == .Miter && (if closed { n >= 3 || (grid && n == 2) } else { style.cap != .Round }) {
+        // Keep inner joins through their pivot until after edge snapping.
+        // Intersecting the offsets first changes both endpoints on the grid.
+        if grid {
+            if closed {
+                let ring = Vec.with_capacity<Point>(n+2)
+                ring.push(pts[n-1])
+                for i in 0..n { ring.push(pts[i]) }
+                ring.push(pts[0])
+                for reverse in [false,true] { stroke_side(mut path,ring.view_of(),reverse,style,true,true) }
+            } else {
+                for reverse in [false,true] { stroke_side(mut path,pts.view_of()[0..n],reverse,style,true) }
+                path.close()
+            }
+            return
+        }
+        miter_strip(mut path, pts.view_of()[0..n], closed, style)
+        return
+    }
+    if !closed {
+        stroke_side(mut path,pts.view_of()[0..n],false,style)
+        stroke_side(mut path,pts.view_of()[0..n],true,style)
+        path.close()
+        return
+    }
+    let prev = direction(pts[n-1], pts[0])
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i+1)%n]
+        let tangent = direction(a, b)
+        let v = normal(tangent)
+        join_at(mut path, a, prev, tangent, style)
+        let p0 = offset(a, v, -r)
+        let p1 = offset(b, v, -r)
+        let p2 = offset(b, v, r)
+        let p3 = offset(a, v, r)
+        path.move_to(p0.x, p0.y)
+        path.line_to(p1.x, p1.y)
+        path.line_to(p2.x, p2.y)
+        path.line_to(p3.x, p3.y)
+        path.close()
+        prev = tangent
+    }
+}
+
+pub fn Canvas.stroke_path(mut c: Canvas, path: Path, color: u32, style: Stroke) {
+    c.stroke_paint(path, Paint.solid(color), style)
+}
+
+pub fn Canvas.stroke_paint(mut c: Canvas, path: Path, paint: Paint, style: Stroke) {
+    if !style.width.is_finite() || style.width <= 0.0 || determinant(c.state.matrix) == 0.0 { return }
+    if c.opaque && c.browser_coverage {
+        let (b,_) = path.bounds()
+        let factor = if style.join == .Miter { style.miter_limit } else if style.cap == .Square { 2.0f64.sqrt() } else { 1.0 }
+        let pad = style.width*0.5*factor
+        c.stroke_bounds = .Some(Rect { left: b[0]-pad, top: b[1]-pad, right: b[2]+pad, bottom: b[3]+pad })
+    }
+    stroke_shape(mut c,path,paint,style)
+    c.stroke_bounds = .None
+}
+
+priv fn stroke_shape(mut c: Canvas, path: Path, paint: Paint, style: Stroke) {
+    // A single straight, flat-ended axis-aligned stroke is a rectangle.
+    // Keep the general outline for joins, round caps and degenerate paths.
+    if style.cap != .Round && path.contours.len() == 1 && paint.shader is .Solid(color) {
+        let line = path.contours[0]
+        if !line.closed && line.curves.len() == 0 && line.points.len() == 2 {
+            let a = line.points[0]
+            let b = line.points[1]
+            if !drawable_point(map_point(c.state.matrix, a)) || !drawable_point(map_point(c.state.matrix, b)) { return }
+            let r = style.width*0.5
+            let extra = if style.cap == .Square { r } else { 0.0 }
+            if a.y == b.y && a.x != b.x && (a.x-b.x).is_finite() {
+                c.fill_rect(std.num.min(a.x,b.x)-extra, a.y-r, (a.x-b.x).abs()+2.0*extra, style.width, color)
+                return
+            }
+            if a.x == b.x && a.y != b.y && (a.y-b.y).is_finite() {
+                c.fill_rect(a.x-r, std.num.min(a.y,b.y)-extra, style.width, (a.y-b.y).abs()+2.0*extra, color)
+                return
+            }
+        }
+    }
+    let browser = c.browser_coverage
+    let grid = browser && paint.shader is .Solid(_)
+    let stroke = stroke_outline(path,style,flatness(c.state.matrix),grid)
+    c.browser_coverage = grid
+    c.fill_paint(stroke, paint, .NonZero)
+    c.browser_coverage = browser
+}
+
+priv fn stroke_outline(path: Path, style: Stroke, tolerance: f64, grid: bool = false) -> Path {
+    let stroke = Path.new()
+    let points: Vec<Point> = []
+    let budget = 1048576u64
+    // flatness uses the Frobenius norm. Convert its 1/16 px budget
+    // to a quarter-pixel offset tolerance at uniform scale.
+    let offset_error = tolerance*4.0*2.0f64.sqrt()
+    for part in path.contours {
+        if grid && parallel_outline(mut stroke,part,style,offset_error,mut budget) { continue }
+        points.clear()
+        flatten(part, tolerance, mut points, std.u64.MAX, true)
+        outline(mut stroke, mut points, part.closed, style, grid)
+    }
+    stroke
+}

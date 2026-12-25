@@ -1,0 +1,214 @@
+namespace bediz
+
+test "PNG options preserve straight RGBA on opaque and translucent surfaces" {
+    let encoder = PngEncoder.new()
+    for width in [1u32, 3, 4, 5, 17, 32, 65] {
+        let c = Canvas.new(width, 7)?
+        for y in 0..7i64 {
+            for x in 0..width.to_i64() {
+                let a = if width == 32 { 255u32 } else { ((x+y*11)*33%256).to_u32() }
+                c.put_pixel(x, y, 0x1987b000 | a)
+            }
+        }
+        for level in [0u8, 1, 6, 9] {
+            let png = encoder.encode(c, PngOptions { compression_level: level })
+            assert png[24] == 8 && png[25] == 6
+            let decoded = image.decode(png, image.Caps.default())?
+            for i in 0..c.surface.pixels.len() {
+                assert std.bytes.load_u32_be(decoded.pixels, 4*i) == straight(c.surface.pixels[i])
+            }
+        }
+    }
+}
+
+test "PNG filter bit masks constrain every row and preserve pixels" {
+    let c = Canvas.new(23, 8)?
+    c.fill_rect(0.5, 0.5, 10.0, 5.0, 0x25dc75b7)
+    let encoder = PngEncoder.new()
+    for bits in 1..32u8 {
+        let filters = bits << 3
+        let png = encoder.encode(c, PngOptions { compression_level: 1, filters })
+        let n = std.bytes.load_u32_be(png, 33).to_u64()
+        let rows = std.compress.deflate.inflate_zlib(png.view_of()[41..41+n], std.compress.deflate.Options { max_out: 744 })?
+        assert rows.len() == 744
+        for y in 0..8u64 {
+            let tag = rows[y*93]
+            assert tag <= 4 && (filters & (8u8 << tag)) != 0
+        }
+        let decoded = Surface.decode(png)?
+        for i in 0..184u64 { assert decoded.pixels[i] == c.surface.pixels[i] }
+    }
+}
+
+test "invalid PNG level and filter mask select defaults and reused rows cannot leak" {
+    let c = Canvas.new(29, 9)?
+    c.fill_rect(0.0, 0.0, 29.0, 9.0, 0xffffffff)
+    let e = PngEncoder.new()
+    let base = e.encode(c, PngOptions {})
+    c.clear_rect(0.0, 0.0, 29.0, 9.0)
+    let blank = Surface.decode(e.encode(c, PngOptions { filters: 8 }))?
+    assert blank.pixel(1, 1) == 0
+    c.fill_rect(0.0, 0.0, 29.0, 9.0, 0xffffffff)
+    for mask in [0u8, 1, 9, 255] {
+        let fallback = e.encode(c, PngOptions { compression_level: 10, filters: mask })
+        assert base.view_of().eq(fallback.view_of())
+    }
+}
+
+test "PNG packing preserves channel order for unaligned opaque groups and alpha tails" {
+    let row: Vec<u32> = []
+    for i in 0..41u32 {
+        let a = if i%11 == 3 { 80u32 } else { 255u32 }
+        row.push(premul(i*0x05030100 | a, 255))
+    }
+    for n in 1..41u64 {
+        let buf = Vec.filled<u8>(n*4+2, 91)
+        let dst = buf.slice_mut(1, 1+n*4)
+        write_rgba(row.view_of()[1..n+1], mut dst, .Png)
+        assert buf[0] == 91 && buf[1+n*4] == 91
+        for j in 0..n {
+            assert std.bytes.load_u32_be(buf, 1+j*4) == straight(row[1+j])
+        }
+    }
+}
+
+test "PNG filter subsets match scalar scores, ties and exact residuals" {
+    let row = Vec.filled<u8>(8204, 0)
+    let above = Vec.filled<u8>(8204, 0)
+    let out = Vec.filled<u8>(8207, 99)
+    for i in 0..row.len() {
+        row[i] = ((i*i*31+i*13+171)%256).to_u8()
+        above[i] = ((i*101+i/9+45)%256).to_u8()
+    }
+    for n in [4u64, 12, 16, 20, 24, 28, 32, 36, 68, 8204] {
+        let src = row.view_of()[0..n]
+        for prev in [above.view_of()[0..0], above.view_of()[0..n], src] {
+            let costs = [0u64; 5]
+            for tag in 0..5u8 {
+                for i in 0..n {
+                    let d = residual(src, prev, i, tag).to_u64()
+                    costs[tag.to_u64()] += std.num.min(d, 256-d)
+                }
+            }
+            for bits in 1..32u8 {
+                let best = std.u64.MAX
+                let winner = 0u8
+                for t in 0..5u8 {
+                    if (bits & (1u8 << t)) != 0 && costs[t.to_u64()] < best {
+                        best = costs[t.to_u64()]
+                        winner = t
+                    }
+                }
+                filter_subset(src, prev, bits << 3, mut out.slice_mut(1, n+2))
+                assert out[0] == 99 && out[n+2] == 99
+                assert out[1] == winner
+                for i in 0..n { assert out[i+2] == residual(src, prev, i, winner) }
+            }
+        }
+    }
+}
+
+test "PNG packing matches integer division for every premultiplied channel and alpha" {
+    let row: Vec<u32> = []
+    for a in 0..256u32 {
+        for v in 0..a+1 { row.push((v << 24) | ((a-v) << 16) | ((v/2) << 8) | a) }
+    }
+    let out = Vec.filled<u8>(row.len()*4, 0)
+    write_rgba(row, mut out.view_of_mut(), .Png)
+    for i in 0..row.len() { assert std.bytes.load_u32_be(out, 4*i) == straight(row[i]) }
+}
+
+test "PNG adaptive filtering agrees with scalar residuals across flat spans and seams" {
+    let enc = PngEncoder.new()
+    for width in [1u32, 15, 16, 17, 31, 32, 33, 65, 2041, 2051, 8193] {
+        let c = Canvas.new(width, 7)?
+        for y in 0..7i64 {
+            for x in 0..width.to_i64() {
+                let v = if y == 0 || y == 3 || y == 4 { 0u32 }
+                    else if y == 6 { 0x808080ffu32 }
+                    else if x%53 < 40 { 0x706080ffu32 }
+                    else { (x*2315399+y*72947).to_u32() | 255 }
+                c.put_pixel(x,y,v)
+            }
+        }
+        let pitch = width.to_u64()*4+1
+        let bytes = c.data()
+        for mask in [48u8,56,112,120,176,184,240,248] {
+            png_rows(mut enc,c.surface,mask)
+            for y in 0..7u64 {
+                let at = y*(pitch-1)
+                let row = bytes.view_of()[at..at+pitch-1]
+                let prev = bytes.view_of()[if y == 0 { 0u64 } else { at-(pitch-1) }..at]
+                let best = std.u64.MAX
+                let winner = 0u8
+                for tag in 0..5u8 {
+                    if (mask & (8u8 << tag)) == 0 { continue }
+                    let cost = 0u64
+                    for i in 0..row.len() {
+                        let d = residual(row,prev,i,tag).to_u64()
+                        cost += std.num.min(d,256-d)
+                    }
+                    if cost < best { best = cost; winner = tag }
+                }
+                assert enc.raw[y*pitch] == winner
+                for i in 0..row.len() { assert enc.raw[y*pitch+i+1] == residual(row,prev,i,winner) }
+            }
+        }
+    }
+}
+
+test "opaque block PNG matches canvas output with odd strides and rejects translucent tails" {
+    let enc = PngEncoder.new()
+    for w in [1u32, 7, 8, 9, 35, 130] {
+        let canvas = Canvas.new(w,3)?
+        let raw: Vec<u8> = []
+        for i in 0..w.to_u64()*3 {
+            let pixel = (i.to_u32()*123453<<8)|255
+            raw.push_u32_be(pixel)
+            canvas.surface.pixels[i] = pixel
+        }
+        for filters in [8u8,16,32,64,128,240,248] {
+            let settings = PngOptions { filters }
+            let png = enc.opaque_blocks(w,3,settings,{ at,n =>
+                let block = [0u8;32]
+                for j in 0..n { block[j] = raw[at+j] }
+                block
+            })
+            let .Some(bytes) = png else { fail InvalidStop {} }
+            let regular = enc.encode(canvas,settings)
+            assert bytes.view_of().eq(regular.view_of())
+        }
+        raw[raw.len()-1] = 127
+        let png = enc.opaque_blocks(w,3,PngOptions {},{ at,n =>
+            let block = [0u8;32]
+            for j in 0..n { block[j] = raw[at+j] }
+            block
+        })
+        assert png is .None
+    }
+}
+
+test "packed RGBA PNG preserves canvas rounding for transparent blocks and tails" {
+    let enc = PngEncoder.new()
+    for w in [1u32,7,8,9,17,35,129] {
+        let c = Canvas.new(w,5)?
+        let raw: Vec<u8> = []
+        for i in 0..w.to_u64()*5 {
+            let a = if i < 8 && w > 8 { 255u32 } else { (i.to_u32()*71)&255 }
+            let pixel = (i.to_u32()*12345+37)<<8 | a
+            raw.push_u32_be(pixel)
+            c.surface.pixels[i] = premul(pixel,255)
+        }
+        for filters in [8u8,16,32,64,128,240,248] {
+            let settings = PngOptions { filters }
+            let png = enc.rgba_blocks(w,5,settings,{ at,n =>
+                let block = [0u8;32]
+                for j in 0..n { block[j] = raw[at+j] }
+                block
+            })
+            let .Some(bytes) = png else { fail InvalidStop {} }
+            let regular = enc.encode(c,settings)
+            assert bytes.view_of().eq(regular.view_of())
+        }
+    }
+}

@@ -1,0 +1,58 @@
+namespace bediz
+
+test "PDF objects have byte offsets, fixed decimals and escaped strings" {
+    assert pdf_n(0.00002) == "0.00002"
+    assert pdf_n(0.501f32.to_f64()) == "0.501"
+    assert pdf_string("a(b)\\") == "(a\\(b\\)\\\\)"
+    assert pdf_string("İ🐟") == "<FEFF0130D83DDC1F>"
+    let doc = PdfDocument.new()
+    doc.start(PdfMetadata { title:"A", compressionLevel:0 })
+    doc.begin_page(40,30)
+    doc.save()
+    doc.end_page()
+    let bytes = doc.finish()
+    assert bytes.len() > 400
+    assert bytes.view_of()[0..8].eq(b"%PDF-1.7")
+}
+
+test "PDF image planes preserve unassociated colors at short and odd widths" {
+    for width in [1u32,2,3,4,7,16,17,33] {
+        for opaque in [false,true] {
+            let doc = PdfDocument.new()
+            doc.start(PdfMetadata { compressionLevel:0 })
+            doc.begin_page(width,3)
+            let s = Surface.new(width,3)?
+            for i in 0..s.pixels.len() {
+                let a = if opaque { 255u32 } else { ((i*41)%256).to_u32() }
+                s.pixels[i] = premul(0x254b6300|a,255)
+            }
+            let id = doc.define_image(0,s)?
+            let obj = doc.objects[id-1].view_of()
+            let start = obj.len()-s.pixels.len()*3-10
+            for i in 0..s.pixels.len() {
+                let rgb = straight(s.pixels[i])
+                for j in 0..3u64 { assert obj[start+3*i+j] == (rgb>>(24-8*j).to_u32()).to_u8() }
+            }
+            if !opaque {
+                let mask = doc.objects[id-2].view_of()
+                for i in 0..s.pixels.len() {
+                    assert mask[mask.len()-10-s.pixels.len()+i] == s.pixels[i].to_u8()
+                }
+            }
+        }
+    }
+}
+
+test "PDF unkeyed patterns keep distinct image streams" {
+    let c = Canvas.new(1,1)?
+    let doc = PdfDocument.new()
+    doc.start(PdfMetadata {})
+    doc.begin_page(10,10)
+    for color in [0xff0000ffu32,0x00ff00ff] {
+        let tile = Surface.new(2,2,color)?
+        let paint = Paint.pattern(move tile,.Both,Matrix {})
+        let before = doc.objects.len()
+        let _ = pdf_pattern(mut doc,c,paint,SvgStyle {})?
+        assert doc.objects.len() == before+2
+    }
+}

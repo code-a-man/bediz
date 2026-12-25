@@ -1,0 +1,324 @@
+namespace bediz
+
+@derive(Copy)
+pub struct InvalidStop {}
+
+@derive(Copy)
+priv struct Stop { t: f64, color: u32 }
+
+@derive(Copy)
+priv enum Shader {
+    Solid(u32),
+    Pattern { repeat: Repeat, matrix: Matrix },
+    Linear { start: Point, dx: f64, dy: f64 },
+    Radial { start: Point, radius: f64, dx: f64, dy: f64, dr: f64 },
+    Tangent { focus: Point, dx: f64, dy: f64, shift: f64, growing: bool },
+    Conic { center: Point, angle: f64 }
+}
+
+pub struct Paint { priv shader: Shader, priv stops: Vec<Stop>, priv dither: bool = false, priv display_p3: bool = false, priv tile: Option<Surface> = .None, priv mip: MipMode = .None, priv glyphs: bool = false }
+
+pub fn Paint.solid(color: u32) -> Paint { Paint { shader: .Solid(color), stops: [] } }
+
+pub fn Paint.pattern(move tile: Surface, repeat: Repeat, matrix: Matrix, glyphs: bool = false) -> Paint {
+    Paint { shader: .Pattern { repeat, matrix }, tile: .Some(move tile), stops: [], glyphs }
+}
+
+pub fn Paint.set_mip_mode(mut paint: Paint, mode: MipMode) { paint.mip = mode }
+
+pub fn Paint.linear(x0: f64, y0: f64, x1: f64, y1: f64) -> Paint {
+    Paint { shader: .Linear { start: Point { x: x0, y: y0 }, dx: x1-x0, dy: y1-y0 }, stops: [] }
+}
+
+pub fn Paint.radial(x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64) -> Paint fails { InvalidRadius } {
+    if r0 < 0.0 || r1 < 0.0 || !r0.is_finite() || !r1.is_finite() { fail InvalidRadius {} }
+    let dx = x1-x0
+    let dy = y1-y0
+    let dr = r1-r0
+    let distance = (dx*dx + dy*dy).sqrt()
+    // Skia classifies nearly tangent circles in units of the centre distance.
+    if distance > 0.0 && distance.is_finite() && (dr.abs()/distance-1.0).abs() <= 1.0/4096.0 {
+        let shift = r0/dr
+        let focus = Point { x: x0-shift*dx, y: y0-shift*dy }
+        return Paint { shader: .Tangent { focus, dx, dy, shift, growing: dr > 0.0 }, stops: [] }
+    }
+    Paint { shader: .Radial { start: Point { x: x0, y: y0 }, radius: r0, dx, dy, dr }, stops: [] }
+}
+
+pub fn Paint.conic(angle: f64, x: f64, y: f64) -> Paint {
+    Paint { shader: .Conic { center: Point { x, y }, angle }, stops: [] }
+}
+
+pub fn Paint.add_stop(mut p: Paint, t: f64, color: u32) fails { InvalidStop } {
+    if !t.is_finite() || t < 0.0 || t > 1.0 { fail InvalidStop {} }
+    let i = p.stops.len()
+    let stop = Stop { t, color }
+    p.stops.push(stop)
+    while i > 0 && p.stops[i-1].t > t {
+        let prev = p.stops[i-1]
+        p.stops[i] = prev
+        i -= 1
+    }
+    p.stops[i] = stop
+}
+
+pub fn Paint.set_gradient_p3(mut p: Paint, enabled: bool) { p.display_p3 = enabled }
+
+pub fn Paint.set_dither(mut p: Paint, enabled: bool) { p.dither = enabled }
+
+// Bayer thresholds at pixel centres. The pattern is anchored in device space.
+@inline
+priv fn threshold(x: u64, y: u64) -> f64 {
+    let ranks = [
+        0u8, 48, 12, 60, 3, 51, 15, 63,
+        32, 16, 44, 28, 35, 19, 47, 31,
+        8, 56, 4, 52, 11, 59, 7, 55,
+        40, 24, 36, 20, 43, 27, 39, 23,
+        2, 50, 14, 62, 1, 49, 13, 61,
+        34, 18, 46, 30, 33, 17, 45, 29,
+        10, 58, 6, 54, 9, 57, 5, 53,
+        42, 26, 38, 22, 41, 25, 37, 21,
+    ]
+    (ranks[(y%8)*8+x%8].to_f64()+0.5)/64.0
+}
+
+@inline(always)
+priv fn channel(a: u32, b: u32, f: f64, bias: f64) -> u32 {
+    let first = (a & 255).to_f64()
+    let last = (b & 255).to_f64()
+    (first + (last-first)*f + bias).to_u32()
+}
+
+// The caller handles values below the first stop by clamping.
+@inline
+priv fn upper_stop(stops: Vec<Stop>, t: f64) -> u64 {
+    let lo = 0u64
+    let hi = stops.len()
+    while lo+1 < hi {
+        let mid = (lo+hi)/2
+        if t < stops[mid].t { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+priv fn stop_linear(a: u32, b: u32, f: f32) -> f32 {
+    let first = unit(a & 255)
+    linear_channel(std.f32.fma(unit(b & 255)-first,f,first))
+}
+
+// Interpolate unassociated sRGB and alpha, then premultiply in the compositor.
+@inline(always)
+priv fn ramp(stops: Vec<Stop>, t: f64, bias: f64, p3: bool = false) -> u32 {
+    if stops.len() == 0 || !t.is_finite() { return 0 }
+    if t < stops[0].t { return if p3 { srgb_to_p3(stops[0].color) } else { stops[0].color } }
+    let hi = upper_stop(stops, t)
+    let lo = hi-1
+    if hi == stops.len() { return if p3 { srgb_to_p3(stops[lo].color) } else { stops[lo].color } }
+    let a = stops[lo]
+    let b = stops[hi]
+    let f = (t-a.t)/(b.t-a.t)
+    if p3 {
+        // Interpolate in sRGB before changing primaries. Converting the
+        // stops first changes every interior color on the ramp.
+        let r = stop_linear(a.color>>24,b.color>>24,f.to_f32())
+        let g = stop_linear(a.color>>16,b.color>>16,f.to_f32())
+        let blue = stop_linear(a.color>>8,b.color>>8,f.to_f32())
+        return mapped_rgb(gamut_matrix(.SRGB),r,g,blue,1.0f32,bias.to_f32()) | channel(a.color,b.color,f,0.5)
+    }
+    (channel(a.color>>24, b.color>>24, f, bias)<<24) |
+        (channel(a.color>>16, b.color>>16, f, bias)<<16) |
+        (channel(a.color>>8, b.color>>8, f, bias)<<8) |
+        channel(a.color, b.color, f, 0.5)
+}
+
+// Solve |P - (C0 + t*dC)| = r0 + t*dr. The last circle with a
+// nonnegative radius paints the pixel. Outside the cone the source is clear.
+priv fn radial_t(x: f64, y: f64, r: f64, dx: f64, dy: f64, dr: f64) -> f64 {
+    if dx == 0.0 && dy == 0.0 && dr != 0.0 {
+        return ((x*x + y*y).sqrt()-r)/dr
+    }
+    let a = dx*dx + dy*dy - dr*dr
+    let b = x*dx + y*dy + r*dr
+    let k = x*x + y*y - r*r
+    if a == 0.0 {
+        if b == 0.0 { return std.f64.NAN }
+        let t = k/(2.0*b)
+        return if r+t*dr >= 0.0 { t } else { std.f64.NAN }
+    }
+    let disc = b*b - a*k
+    if disc < 0.0 { return std.f64.NAN }
+    let root = disc.sqrt()
+    let t0 = (b-root)/a
+    let t1 = (b+root)/a
+    let last = std.num.max(t0, t1)
+    if r+dr*last >= 0.0 { return last }
+    let first = std.num.min(t0, t1)
+    if r+dr*first >= 0.0 { first } else { std.f64.NAN }
+}
+
+@inline(always)
+priv fn sweep_t(y: f64, x: f64, angle: f64) -> f64 {
+    let turn = 2.0*std.f64.PI
+    let t = y.atan2(x)-angle
+    if t > -turn && t < turn { return (if t < 0.0 { t+turn } else { t })/turn }
+    t.rem_euclid(turn)/turn
+}
+
+@inline(always)
+priv fn sample(paint: Paint, u: f64, v: f64, x: u64, y: u64) -> u32 {
+    let t = match paint.shader {
+        .Solid(color) => return color,
+        .Pattern { repeat: _, matrix: _ } => return 0,
+        .Linear { start, dx, dy } => {
+            let len2 = dx*dx+dy*dy
+            if len2 == 0.0 { return 0 }
+            ((u-start.x)*dx+(v-start.y)*dy)/len2
+        },
+        .Radial { start, radius, dx, dy, dr } => radial_t(u-start.x, v-start.y, radius, dx, dy, dr),
+        .Tangent { focus, dx, dy, shift, growing } => {
+            // Relative to the zero-radius focus the quadratic term cancels.
+            let px = u-focus.x
+            let py = v-focus.y
+            let dot = px*dx + py*dy
+            if dot == 0.0 || (dot > 0.0) != growing { return 0 }
+            (px*px+py*py)/(2.0*dot)-shift
+        },
+        .Conic { center, angle } => sweep_t(v-center.y, u-center.x, angle)
+    }
+    ramp(paint.stops, t, if paint.dither { threshold(x, y) } else { 0.5 }, paint.display_p3)
+}
+
+pub fn Canvas.fill_paint(mut c: Canvas, path: Path, paint: Paint, rule: FillRule) {
+    fill_shape(mut c,path,paint,rule,.None)
+}
+
+priv fn fill_shape(mut c: Canvas, path: Path, paint: Paint, rule: FillRule, rect: Option<Rect>) {
+    if paint.shader is .Pattern { repeat, matrix } {
+        if paint.tile is .Some(src) { fill_tile(mut c, path, src, repeat, matrix, rule, paint.mip, paint.glyphs) }
+        return
+    }
+    if paint.shader is .Solid(color) {
+        c.fill_path(path, color, rule)
+        return
+    }
+    let m = c.state.matrix
+    if m.b == 0.0 && m.c == 0.0 && c.state.op == .SourceOver && c.state.filters.len() == 0 && c.masks.len() == 0 &&
+        (!casts_shadow(c) || gradient_shadow(mut c,path,rule,paint)) {
+        if rect is .Some(r) && c.planes.len() == 0 && shader_rect(mut c,r,paint) { return }
+        let shape = Mask { bytes: [] }
+        raster(mut c, path, rule, m, .ClippedMask, mut shape)
+        gradient_rows(mut c, paint, shape)
+        return
+    }
+    composite_path(mut c, path, rule, paint, false)
+}
+
+// An integer-aligned rectangle needs no coverage mask. Sample horizontal
+// ramps once per column and vertical ramps once per row.
+priv fn shader_rect(mut c: Canvas, r: Rect, paint: Paint) -> bool {
+    if r.left >= r.right || r.top >= r.bottom { return true }
+    if r.left != r.left.floor() || r.top != r.top.floor() ||
+        r.right != r.right.floor() || r.bottom != r.bottom.floor() { return false }
+    let left = r.left.to_u64()
+    let right = r.right.to_u64()
+    let top = r.top.to_u64()
+    let bottom = r.bottom.to_u64()
+    let m = c.state.matrix
+    let det = determinant(m)
+    if det == 0.0 || !det.is_finite() { return false }
+    if paint.shader is .Pattern { repeat, matrix } {
+        if repeat != .Both || paint.mip != .None { return false }
+        if paint.tile is .Some(src) { return tile_rows(mut c, src, matrix, r) }
+        return false
+    }
+    let stride = c.surface.width.to_u64()
+    let alpha = c.state.alpha
+    if paint.shader is .Linear { start: _, dx, dy } {
+        if dx == 0.0 {
+            for y in top..bottom {
+                let v = m.a*(y.to_f64()+0.5-m.f)/det
+                if !paint.dither {
+                    span(mut c.surface, y, left, right, sample(paint, 0.0, v, left, y), alpha, false)
+                    continue
+                }
+                let tile = [0u32; 8]
+                for k in 0..8u64 { tile[k] = premul(sample(paint, 0.0, v, left+k, y), alpha) }
+                let dst = c.surface.pixels.view_of_mut()
+                let colors = std.simd.u32x8.from_array(tile)
+                let opaque = ((colors & std.simd.u32x8.splat(255)) != 255u32).bitmask() == 0
+                let i = y*stride+left
+                let end = y*stride+right
+                while i+8 <= end {
+                    let out = if opaque { colors } else {
+                        blend8(colors, std.simd.u32x8.load_slice(dst, i), .SourceOver)
+                    }
+                    std.simd.u32x8.store_slice(out, mut dst, i)
+                    i += 8
+                }
+                for k in 0..end-i { dst[i+k] = composite(tile[k], dst[i+k], .SourceOver) }
+            }
+            return true
+        }
+        if dy == 0.0 && right-left <= 65536 {
+            let row = Vec.with_capacity<u32>(right-left)
+            let period = if paint.dither { 8u64 } else { 1u64 }
+            let dst = c.surface.pixels.view_of_mut()
+            for first in top..std.num.min(bottom, top+period) {
+                row.clear()
+                for x in left..right {
+                    let u = m.d*(x.to_f64()+0.5-m.e)/det
+                    row.push(premul(sample(paint, u, 0.0, x, first), alpha))
+                }
+                let y = first
+                while y < bottom {
+                    let at = y*stride
+                    blend_row(row, mut dst[at+left..at+right], .SourceOver)
+                    y += period
+                }
+            }
+            return true
+        }
+    }
+    gradient_rows(mut c, paint, Mask { x0: left, x1: right, y0: top, y1: bottom, bytes: [] })
+    true
+}
+
+@inline(always)
+priv fn channel4(a: u32, b: u32, f: simd<f64, 4>, bias: simd<f64, 4>) -> simd<u32, 4> {
+    let first = (a & 255).to_f64()
+    let delta = (b & 255).to_f64()-first
+    let v = std.simd.f64x4.splat(first)+f*delta+bias
+    // The Apple Silicon build already emits a packed conversion. On
+    // Linux x64 the same casts expand into scalar clamps and shifts.
+    if !(std.os.target() is .Linux) {
+        let lanes = std.simd.f64x4.to_array(v)
+        return std.simd.u32x4.from_array([lanes[0].to_u64().to_u32(),lanes[1].to_u64().to_u32(),
+            lanes[2].to_u64().to_u32(),lanes[3].to_u64().to_u32()])
+    }
+    // At 2^52 the low word holds the rounded channel. Undo any upward
+    // rounding to match truncation, even one ulp below a byte boundary.
+    let offset = std.simd.f64x4.splat(4503599627370496.0)
+    let rounded = v+offset
+    let down = std.simd.f64x4.select(rounded-offset > v,std.simd.f64x4.splat(1.0),std.simd.f64x4.splat(0.0))
+    let bytes = [0u8;32]
+    std.simd.f64x4.store(rounded-down,mut bytes,0)
+    let lanes = std.simd.u32x8.to_array(std.simd.u32x8.load(bytes,0))
+    std.simd.u32x4.from_array([lanes[0],lanes[2],lanes[4],lanes[6]])
+}
+
+pub fn Canvas.fill_paint_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, paint: Paint) {
+    if paint.shader is .Solid(color) { c.fill_rect(x, y, w, h, color); return }
+    if w == 0.0 || h == 0.0 || !(x+w).is_finite() || !(y+h).is_finite() { return }
+    let m = c.state.matrix
+    if c.state.op == .SourceOver && !casts_shadow(c) && c.state.filters.len() == 0 && c.masks.len() == 0 && c.planes.len() == 0 {
+        let straight = m.b == 0.0 && m.c == 0.0
+        if paint.mip == .Decoded && (straight || (m.a*w).abs()+(m.d*h).abs() < 0.000001) &&
+            paint.shader is .Pattern { repeat, matrix } && paint.tile is .Some(src) {
+            if pattern_rows(mut c,src,repeat,matrix,clipped(c.state,x,y,w,h)) { return }
+        } else if straight && shader_rect(mut c, clipped(c.state,x,y,w,h), paint) { return }
+    }
+    let p = Path.new()
+    p.rect(x, y, w, h)
+    let rect: Option<Rect> = if casts_shadow(c) { .Some(clipped(c.state,x,y,w,h)) } else { .None }
+    fill_shape(mut c,p,paint,.NonZero,rect)
+}

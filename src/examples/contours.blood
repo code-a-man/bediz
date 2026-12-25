@@ -1,0 +1,25 @@
+namespace contours
+
+// Rebuild the outline on every draw.
+pub fn main() fails { std.sys.IoError, image.Error, bediz.ImageDataError, bediz.DashError } {
+    provide { std.sys.Host } {
+        let c = bediz.Canvas.new(160, 96)?
+        let output = std.os.args().len() > 0
+        let start = 0u64
+        let style = bediz.Stroke { width: 9.0, cap: .Round, join: .Round }
+        for i in 0..2100u64 {
+            if i == 100 { start = std.perf.now_ns() }
+            let path = bediz.Path.new()
+            path.move_to(12.0, 70.0)
+            path.cubic_to(12.0, 5.0, 145.0, 5.0, 145.0, 70.0)
+            path.stroke(style)?
+            c.fill_path(path, 0x000000ff, .NonZero)
+            if output {
+                std.sys.Stdio.write_out(c.get_image_data(0, 0, 160, 96)?.data)?
+                return
+            }
+        }
+        let elapsed = std.perf.now_ns()-start
+        std.sys.Stdio.write_out("${2000000000000/elapsed} draws/s, pixel ${c.pixel(12,70)}\n")?
+    }
+}

@@ -1,0 +1,76 @@
+namespace bediz
+
+test "woff2 unsigned integers reject overflows and truncated continuations" {
+    let pos = 0u64
+    assert base128(b"\x8f\xff\xff\xff\x7f",mut pos)? == 0xffffffff
+    pos = 0
+    assert (try base128(b"\x80\x01",mut pos)).is_err()
+    pos = 0
+    assert (try base128(b"\x90\x80\x80\x80\x01",mut pos)).is_err()
+    pos = 0
+    assert (try base128(b"\x81",mut pos)).is_err()
+    pos = 0
+    assert (try base128(b"\x81\x81\x81\x81\x81\x01",mut pos)).is_err()
+    let encoded = b"\xfc\xff\x00\xfe\x00\xfd\xff\xff"
+    let s = Table { end: 8 }
+    for n in [252u64,253,506,65535] { assert uint255(encoded,mut s)? == n }
+    assert (try uint255(encoded,mut s)).is_err()
+}
+
+priv fn test_web_glyphs() -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"\x00\x00\x00\x01\x00\x03\x00\x00")
+    for n in [6u32,1,3,6,8,12,1] { b.push_u32_be(n) }
+    b.push_bytes(b"\x00\x00\x00\x01\xff\xff") // empty, one contour, composite
+    b.push(3)
+    b.push_bytes(b"\x0b\x0b\x56") // x only, x only, negative x and positive y
+    b.push_bytes(b"\x05\x64\x63\x63\x01\x00")
+    b.push_bytes(b"\x01\x03\x00\x01\x00\x00\x00\x00")
+    b.push_u32_be(0x20000000)
+    b.push_bytes(b"\x00\x05\x00\x00\x00\x69\x00\x64")
+    b.push(0x21)
+    b.push(0x40)
+    move b
+}
+
+test "woff2 rebuilds empty, simple and composite records and omitted bearings" {
+    let b = test_web_glyphs()
+    let g: Vec<u8> = []
+    let l: Vec<u8> = []
+    web_outlines(b.view_of(),3,false,mut g,mut l)?
+    let loc = l.view_of()
+    let data = g.view_of()
+    assert glyph_offset(loc,1,false) == 0
+    assert glyph_offset(loc,3,false) == g.len()
+    let comp = glyph_offset(loc,2,false)
+    assert word(data,comp)? == 0xffff && word(data,comp+10)? == 0x103
+    assert word(data,2)? == 5 && word(data,6)? == 105 && word(data,8)? == 100
+    assert word(data,12)? == 1 && data[14] == 0x21 && (data[15] & 64) != 0
+    let shape = Outline { points: [], flags: [], ends: [] }
+    simple_glyph(data[..comp],1,mut shape)?
+    assert shape.points.len() == 3
+    assert shape.points[2].x == 5.0 && shape.points[2].y == 100.0
+    for k in 0..3u64 {
+        let bytes = b"\x03\x00\x40\x00\x80\x01\x00\x40\x00\x80\x00\x05\x02\x00\x40\x00\x80\x00\x00\x00\x05"
+        let cuts = [0u64,5,12,21]
+        let m = web_metrics(bytes[cuts[k]..cuts[k+1]],data,loc,false,3,2)?
+        assert m.len() == 10 && word(m.view_of(),6)? == 5 && word(m.view_of(),8)? == 5
+    }
+    assert (try web_metrics(b"\x00",data,loc,false,3,2)).is_err()
+}
+
+test "woff2 refuses truncated and inconsistent transformed streams" {
+    let b = test_web_glyphs()
+    let g: Vec<u8> = []
+    let l: Vec<u8> = []
+    for i in 0..b.len() {
+        assert (try web_outlines(b.view_of()[..i],3,false,mut g,mut l)).is_err()
+    }
+    for i in [2u64,4,6,8,12,16,20,24,28,32,36,38,42,54,60] {
+        let bad = b.clone()
+        bad[i] = 255
+        g.clear()
+        l.clear()
+        assert (try web_outlines(bad.view_of(),3,false,mut g,mut l)).is_err()
+    }
+}

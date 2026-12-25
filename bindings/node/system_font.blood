@@ -1,0 +1,84 @@
+namespace addon
+
+// One horizontal run from the platform font service. Each record contains
+// the baseline position and the four unrounded edges in font coordinates.
+priv struct SystemRun {
+    handle: u64, glyphs: Vec<f64>, width: f64, left: f64, top: f64, right: f64, bottom: f64
+}
+
+priv fn system_run(data: [u8], axes: [u8], text: str, size: f64, flags: u32, letter: f64)
+    -> Option<SystemRun> needs { Node } {
+    if text.len() == 0 || text.len() > 4096 || axes.len()%16 != 0 || axes.len() > 4096 ||
+        !(size > 0.0 && size <= 1024.0 && letter.is_finite()) { return .None }
+    let bytes = Vec.with_capacity_u8(text.len())
+    bytes.push_str(text)
+    let cap = text.len()*2
+    let g = Vec.filled<f64>(3+6*cap,0.0)
+    let handle = Node.system_shape(data,data.len(),axes,axes.len()/16,bytes,bytes.len(),size,flags,mut g,cap)
+    if handle == 0 { return .None }
+    let n = g[0].to_u64()
+    // Cursive joins share a pen. Inserting gaps would break the joining forms.
+    let step = if g[2] != 0.0 { 0.0 } else { letter }
+    let width = g[1]+n.to_f64()*step
+    let left = std.f64.INFINITY
+    let right = std.f64.NEG_INFINITY
+    let top = left
+    let bottom = right
+    for i in 0..n {
+        let k = 3+i*6
+        g[k] += i.to_f64()*step
+        if !(g[k+4] > g[k+2] && g[k+5] > g[k+3]) { continue }
+        left = std.num.min(left,g[k]+g[k+2])
+        right = std.num.max(right,g[k]+g[k+4])
+        top = std.num.min(top,-g[k+1]-g[k+5])
+        bottom = std.num.max(bottom,-g[k+1]-g[k+3])
+    }
+    if !(right > left && bottom > top && width.is_finite()) {
+        Node.system_free(handle)
+        return .None
+    }
+    .Some(SystemRun { handle,glyphs: move g,width,left,top,right,bottom })
+}
+
+priv fn system_fill(mut c: bediz.Canvas, data: [u8], axes: [u8], text: str, a: [f64],
+                    y: f64, color: u32, w: u32, h: u32) -> bool needs { Node } {
+    if !c.accepts_glyph_mask() || a[7] != 0.0 { return false }
+    let flags = a[8].to_u32()
+    if (flags&4) != 0 { return false }
+    let .Some(run) = system_run(data,axes,text,a[2],flags,a[6]) else { return false }
+    let x = a[0]-a[4]*0.5*run.width
+    let ink = [x+run.left,y+run.top,x+run.right,y+run.bottom]
+    // Leave room for hinting, subpixel positioning and font smoothing.
+    let l = std.num.clamp(ink[0].floor()-3.0,0.0,w.to_f64())
+    let t = std.num.clamp(ink[1].floor()-3.0,0.0,h.to_f64())
+    let r = std.num.clamp(ink[2].ceil()+3.0,0.0,w.to_f64())
+    let b = std.num.clamp(ink[3].ceil()+3.0,0.0,h.to_f64())
+    if !(r > l && b > t && (r-l)*(b-t) <= 4194304.0) {
+        Node.system_free(run.handle)
+        return false
+    }
+    let n = run.glyphs[0].to_u64()
+    let origins = Vec.with_capacity<f64>(2*n)
+    for i in 0..n {
+        let dy = b-(y-run.glyphs[4+6*i]).round()
+        let dx = ((x+run.glyphs[3+6*i])*4.0).round()*0.25-l
+        origins.push(if (flags&2) != 0 { dx-0.25*dy } else { dx })
+        origins.push(dy)
+    }
+    let pixels = Vec.filled<u32>(((r-l)*(b-t)).to_u64(),0xffffffff)
+    let ok = Node.system_mask(run.handle,origins,flags,mut pixels,(r-l).to_u32(),(b-t).to_u32())
+    Node.system_free(run.handle)
+    if ok == 0 { return false }
+    // Smoothed black-on-white system masks have a square-law response.
+    // Convert to linear light before encoding coverage in sRGB.
+    let table = [0u8;256]
+    for i in 0..256u64 {
+        let v = ((i*i+127)/255).to_f64()/255.0
+        let encoded = if v <= 0.0031308 { v*12.92 } else { 1.055*v.pow(1.0/2.4)-0.055 }
+        table[i] = ((1.0-encoded)*255.0).round().to_u8()
+    }
+    let alpha = Vec.with_capacity_u8(pixels.len())
+    for pixel in pixels { alpha.push(table[((pixel>>8)&255).to_u64()]) }
+    c.fill_glyph_mask(move alpha,l.to_u64(),t.to_u64(),r.to_u64(),b.to_u64(),ink,color)
+    true
+}

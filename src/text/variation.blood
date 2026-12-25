@@ -1,0 +1,391 @@
+namespace bediz
+
+priv fn axis_value(b: [u8], at: u64) -> f64 fails { FontError } {
+    signed_word(b,at)?.to_f64()/16384.0
+}
+
+// Normalize around each fvar default, then apply the piecewise linear avar map.
+priv fn coordinates(axes: [FontAxis], values: [f64], avar: [u8]) -> Vec<f64> fails { FontError } {
+    if axes.len() != values.len() || axes.len() == 0 || axes.len() > 32 { fail FontError.Limit }
+    let pos = 8u64
+    if avar.len() != 0 && (word(avar,0)? != 1 || word(avar,6)? != axes.len()) { fail FontError.Unsupported }
+    let coords = Vec.with_capacity<f64>(axes.len())
+    for i in 0..axes.len() {
+        let a = axes[i]
+        if !values[i].is_finite() { fail FontError.Malformed }
+        let v = std.num.clamp(values[i],a.min,a.max)
+        let t = if v < a.def { (v-a.def)/(a.def-a.min) }
+            else if v > a.def { (v-a.def)/(a.max-a.def) } else { 0.0 }
+        if avar.len() != 0 {
+            let n = word(avar,pos)?
+            pos += 2
+            let left = -2.0f64
+            let from = 0.0f64
+            let origin = false
+            for j in 0..n {
+                let x = axis_value(avar,pos)?
+                let y = axis_value(avar,pos+2)?
+                if x <= left || x.abs() > 1.0 || y.abs() > 1.0 { fail FontError.Malformed }
+                if j == 0 && (x != -1.0 || y != -1.0) { fail FontError.Malformed }
+                if x == 0.0 && y == 0.0 { origin = true }
+                if left <= t && t <= x && left >= -1.0 { v = from+(t-left)*(y-from)/(x-left) }
+                left = x
+                from = y
+                pos += 4
+            }
+            if !origin || left != 1.0 || from != 1.0 { fail FontError.Malformed }
+            t = v
+        }
+        coords.push((t*16384.0).round()/16384.0)
+    }
+    coords
+}
+
+// Return a private drawing snapshot, keeping original glyph ids for cmap and GPOS.
+pub fn Font.variable_snapshot(mut f: Font, values: [f64], text: str) -> Vec<u8> fails { FontError } {
+    if f.gvar.end == 0 || f.cff.table.end != 0 { fail FontError.Unsupported }
+    let axes = f.variation_axes()?
+    let coords = coordinates(axes.view_of(),values,f.bytes.view_of()[f.avar.start..f.avar.end])?
+    let b = f.bytes.view_of()[f.gvar.start..f.gvar.end]
+    if b.len() < 20 || word(b,0)? != 1 || word(b,4)? != coords.len() || word(b,12)? != f.glyphs {
+        fail FontError.Malformed
+    }
+    let stride = if (word(b,14)?&1) == 0 { 2u64 } else { 4u64 }
+    if 20+stride*(f.glyphs+1) > b.len() { fail FontError.Malformed }
+    f.coords = move coords
+    let keep = Vec.filled<u8>(f.glyphs,0)
+    keep[0] = 1
+    for code in [32u32,48,72,120,0x6c34] { keep[f.glyph_id(code)?] = 1 }
+    for code in text.chars() { keep[f.glyph_id(code)?] = 1 }
+    let bytes = font_snapshot(f,keep.view_of())?
+    if bytes.len() == 0 { fail FontError.Limit }
+    move bytes
+}
+
+// Zero points denotes the complete list, including four phantom points.
+priv fn packed_points(b: [u8], mut at: u64, limit: u64) -> Vec<u64> fails { FontError } {
+    let count = octet(b,at)?.to_u64()
+    at += 1
+    if count >= 128 { count = (count-128)*256+octet(b,at)?.to_u64(); at += 1 }
+    if count > limit { fail FontError.Malformed }
+    let ids = Vec.with_capacity<u64>(count)
+    let id = 0u64
+    while ids.len() < count {
+        let flag = octet(b,at)?.to_u64()
+        at += 1
+        let n = (flag&127)+1
+        if ids.len()+n > count { fail FontError.Malformed }
+        for _ in 0..n {
+            let step = if flag >= 128 { word(b,at)? } else { octet(b,at)?.to_u64() }
+            at += if flag >= 128 { 2u64 } else { 1u64 }
+            id += step
+            if id >= limit || (step == 0 && ids.len() != 0) { fail FontError.Malformed }
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn packed_deltas(b: [u8], mut at: u64, ids: [u64], mut deltas: [Point], vertical: bool) fails { FontError } {
+    let count = if ids.len() == 0 { deltas.len() } else { ids.len() }
+    let i = 0u64
+    while i < count {
+        let flag = octet(b,at)?.to_u64()
+        at += 1
+        let n = (flag&63)+1
+        if i+n > count { fail FontError.Malformed }
+        for _ in 0..n {
+            let d = 0i64
+            if flag < 64 {
+                d = component_arg(b,at,false,true)?
+                at += 1
+            } else if flag < 128 {
+                d = signed_word(b,at)?
+                at += 2
+            } else if flag >= 192 {
+                d = dword(b,at)?.to_i64()
+                if d >= 2147483648 { d -= 4294967296 }
+                at += 4
+            }
+            let j = if ids.len() == 0 { i } else { ids[i] }
+            if vertical { deltas[j].y = d.to_f64() } else { deltas[j].x = d.to_f64() }
+            i += 1
+        }
+    }
+}
+
+priv fn iup_axis(x: f64, a: f64, b: f64, da: f64, db: f64) -> f64 {
+    if a == b { return if da == db { da } else { 0.0 } }
+    da+std.num.clamp((x-a)/(b-a),0.0,1.0)*(db-da)
+}
+
+// Interpolate untouched points along each closed contour, axes independently.
+// Phantom points and composite component offsets never participate.
+priv fn interpolate_points(points: [Point], ends: [u64], base: u64, ids: [u64], mut d: [Point]) {
+    let start = 0u64
+    let next = 0u64
+    for end in ends {
+        let stop = end+1-base
+        let first = next
+        while next < ids.len() && ids[next] < stop { next += 1 }
+        for j in first..next {
+            let a = ids[j]
+            let b = if j+1 < next { ids[j+1] } else { ids[first] }
+            let i = a
+            loop {
+                i = if i+1 < stop { i+1 } else { start }
+                if i == b { break }
+                d[i] = Point {
+                    x: iup_axis(points[i].x,points[a].x,points[b].x,d[a].x,d[b].x),
+                    y: iup_axis(points[i].y,points[a].y,points[b].y,d[a].y,d[b].y)
+                }
+            }
+        }
+        start = stop
+    }
+}
+
+priv fn tuple_weight(coords: [f64], peak: [u8], intermediate: [u8]) -> f64 fails { FontError } {
+    let scale = 1.0f64
+    for i in 0..coords.len() {
+        let p = axis_value(peak,2*i)?
+        if p == 0.0 { continue }
+        let t = coords[i]
+        if intermediate.len() == 0 {
+            if t*p <= 0.0 { return 0.0 }
+            scale *= std.num.min(1.0,t/p)
+        } else {
+            let lo = axis_value(intermediate,2*i)?
+            let hi = axis_value(intermediate,2*(coords.len()+i))?
+            if lo > p || hi < p { fail FontError.Malformed }
+            if t < lo || t > hi { return 0.0 }
+            if t < p { scale *= (t-lo)/(p-lo) }
+            if t > p { scale *= (hi-t)/(hi-p) }
+        }
+    }
+    scale
+}
+
+priv fn glyph_deltas(f: Font, id: u64, n: u64, points: [Point], ends: [u64], base: u64,
+                     mut work: u64) -> Vec<Point> fails { FontError } {
+    let b = f.bytes.view_of()[f.gvar.start..f.gvar.end]
+    let long = (word(b,14)?&1) != 0
+    let block = dword(b,16)?
+    let first = block+glyph_offset(b[20..b.len()],id,long)
+    let last = block+glyph_offset(b[20..b.len()],id+1,long)
+    if first > last || last > b.len() { fail FontError.Malformed }
+    let total = n+4
+    let sum = Vec.filled<Point>(total,Point { x:0.0,y:0.0 })
+    if first == last { return sum }
+    let g = b[first..last]
+    let flags = word(g,0)?
+    let count = flags&4095
+    let payload = word(g,2)?
+    let data = payload
+    if data > g.len() || data < 4+4*count { fail FontError.Malformed }
+    work += count*f.coords.len()
+    if work > 16777216 { fail FontError.Limit }
+    let shared = if (flags&32768) != 0 { packed_points(g,mut data,total)? } else { [] }
+    let header = 4u64
+    let step = 2*f.coords.len()
+    let scratch = Vec.filled<Point>(total,Point { x:0.0,y:0.0 })
+    for _ in 0..count {
+        let size = word(g,header)?
+        let tag = word(g,header+2)?
+        header += 4
+        let embedded = (tag&32768) != 0
+        let idx = tag&4095
+        if !embedded && idx >= word(b,6)? { fail FontError.Malformed }
+        let start = if embedded { header } else { dword(b,8)?+idx*step }
+        let source = if embedded { g } else { b }
+        if start+step > source.len() { fail FontError.Malformed }
+        if embedded { header += step }
+        let end = if (tag&16384) != 0 { header+2*step } else { header }
+        if end > payload || data+size > g.len() { fail FontError.Malformed }
+        let scale = tuple_weight(f.coords.view_of(),source[start..start+step],g[header..end])?
+        header = end
+        let part = g[data..data+size]
+        data += size
+        if scale == 0.0 { continue }
+        work += total
+        if work > 16777216 { fail FontError.Limit }
+        let at = 0u64
+        let private = (tag&8192) != 0
+        let own = if private { packed_points(part,mut at,total)? } else { [] }
+        let ids = if private { own.view_of() } else { shared.view_of() }
+        if ids.len() != 0 { for i in 0..total { scratch[i] = Point { x:0.0,y:0.0 } } }
+        packed_deltas(part,mut at,ids,mut scratch.view_of_mut(),false)?
+        packed_deltas(part,mut at,ids,mut scratch.view_of_mut(),true)?
+        if ids.len() != 0 && ends.len() != 0 {
+            interpolate_points(points,ends,base,ids,mut scratch.view_of_mut())
+        }
+        for i in 0..total {
+            sum[i].x += scratch[i].x*scale
+            sum[i].y += scratch[i].y*scale
+        }
+    }
+    sum
+}
+
+// Flatten varied components after applying their translations and transforms.
+// The two horizontal phantom points determine the fractional advance.
+priv fn instance_glyph(f: Font, id: u64, ink: u64, mut out: Vec<u8>, mut work: u64) -> f64 fails { FontError } {
+    let shape = Outline { points: [], flags: [], ends: [], work }
+    read_glyph(f,id,0,mut shape)?
+    work = shape.work
+    let width = advance(f,id)+shape.extra
+    if shape.points.len() == 0 { return width }
+    if shape.ends.len() > 32767 { fail FontError.Limit }
+    out.push_u16_be(shape.ends.len().to_u16())
+    let box = out.len()
+    out.push_u64_be(0)
+    for end in shape.ends { out.push_u16_be(end.to_u16()) }
+    out.push_u16_be(0)
+    let xs: Vec<u8> = []
+    let ys: Vec<u8> = []
+    let exact = [32768.0f64,32768.0,-32768.0,-32768.0]
+    let last_x = 0i64
+    let last_y = 0i64
+    for i in 0..shape.points.len() {
+        let x = (shape.points[i].x+0.5).floor().to_i64()
+        let y = (shape.points[i].y+0.5).floor().to_i64()
+        if x < -32768 || x > 32767 || y < -32768 || y > 32767 ||
+            x-last_x < -32768 || x-last_x > 32767 || y-last_y < -32768 || y-last_y > 32767 { fail FontError.Limit }
+        extend_box(mut exact,shape.points[i])
+        out.push((shape.flags[i]&1) | web_delta(mut xs,x-last_x) | (web_delta(mut ys,y-last_y)<<1))
+        last_x = x
+        last_y = y
+    }
+    out.push_bytes(xs.view_of())
+    out.push_bytes(ys.view_of())
+    for i in 0..4u64 {
+        std.bytes.store_u32_be_slice(mut out,ink+4*i,exact[i].to_f32().to_bits())
+        std.bytes.store_u16_be_slice(mut out,box+2*i,((exact[i]+0.5).floor().to_i64()&65535).to_u16())
+    }
+    width
+}
+
+// VariationIndex records in GPOS address a row of GDEF's ItemVariationStore.
+priv fn pair_variation(f: Font, outer: u64, inner: u64) -> f64 fails { FontError } {
+    if f.instance.end == 0 { return 0.0 }
+    let b = f.bytes.view_of()[f.gdef.start..f.gdef.end]
+    if b.len() < 18 || word(b,2)? < 3 { fail FontError.Malformed }
+    let store = dword(b,14)?
+    if word(b,store)? != 1 || outer >= word(b,store+6)? { fail FontError.Malformed }
+    let regions = store+dword(b,store+2)?
+    let axes = word(b,regions)?
+    let count = word(b,regions+2)?
+    let loc = f.bytes.view_of()[f.instance.start+4*f.glyphs..f.instance.end]
+    if axes*2 != loc.len() { fail FontError.Malformed }
+    let row = store+dword(b,store+8+4*outer)?
+    if inner >= word(b,row)? { fail FontError.Malformed }
+    let flags = word(b,row+2)?
+    let wide = flags&32767
+    let n = word(b,row+4)?
+    if n > 4096 || wide > n { fail FontError.Limit }
+    let step = if flags >= 32768 { 2u64 } else { 1u64 }
+    let at = row+6+2*n+inner*step*(n+wide)
+    let sum = 0.0f64
+    for i in 0..n {
+        let size = if i < wide { step*2 } else { step }
+        let d = if size == 4 { dword(b,at)?.to_i64() } else { component_arg(b,at,size == 2,true)? }
+        if d >= 2147483648 { d -= 4294967296 }
+        at += size
+        if d == 0 { continue }
+        let index = word(b,row+6+2*i)?
+        if index >= count { fail FontError.Malformed }
+        let scale = 1.0f64
+        for j in 0..axes {
+            let p = regions+4+6*(index*axes+j)
+            let mid = signed_word(b,p+2)?
+            if mid == 0 { continue }
+            let lo = signed_word(b,p)?
+            let hi = signed_word(b,p+4)?
+            if lo > mid || mid > hi || (lo < 0 && hi > 0) { continue }
+            let v = signed_word(loc,2*j)?
+            if v < lo || v > hi { scale = 0.0; break }
+            if v < mid { scale *= (v-lo).to_f64()/(mid-lo).to_f64() }
+            if v > mid { scale *= (hi-v).to_f64()/(hi-mid).to_f64() }
+        }
+        sum += d.to_f64()*scale
+    }
+    sum
+}
+
+// GSUB 1.1 applies the first matching FeatureVariations record. Only
+// required variation alternates (rvrn) belong in the static instance.
+priv fn required_lookups(b: [u8], coords: [f64]) -> Vec<u64> fails { FontError } {
+    let out: Vec<u64> = []
+    if b.len() == 0 || dword(b,0)? != 0x00010001 { return out }
+    let base = dword(b,10)?
+    if base == 0 || dword(b,base)? != 0x00010000 { return out }
+    let count = dword(b,base+4)?
+    if count > 4096 { fail FontError.Limit }
+    let features = word(b,6)?
+    let lookups = word(b,8)?
+    for i in 0..count {
+        let r = base+8+8*i
+        let set = base+dword(b,r)?
+        let matches = true
+        if set != base {
+            let n = word(b,set)?
+            if n > 64 { fail FontError.Limit }
+            for j in 0..n {
+                let at = set+dword(b,set+2+4*j)?
+                if word(b,at)? != 1 { matches = false; break }
+                let axis = word(b,at+2)?
+                if axis >= coords.len() { fail FontError.Malformed }
+                if coords[axis] < axis_value(b,at+4)? || coords[axis] > axis_value(b,at+6)? {
+                    matches = false
+                    break
+                }
+            }
+        }
+        if !matches { continue }
+        let subs = base+dword(b,r+4)?
+        if dword(b,subs)? != 0x00010000 { break }
+        for j in 0..word(b,subs+4)? {
+            let at = subs+6+j*6
+            let index = word(b,at)?
+            if index >= word(b,features)? { fail FontError.Malformed }
+            if dword(b,features+2+6*index)? != 0x7276726e { continue }
+            let alt = subs+dword(b,at+2)?
+            let n = word(b,alt+2)?
+            if n > 64 { fail FontError.Limit }
+            for k in 0..n {
+                let id = word(b,alt+4+2*k)?
+                if id >= word(b,lookups)? { fail FontError.Malformed }
+                let lookup = lookups+word(b,lookups+2+2*id)?
+                let kind = word(b,lookup)?
+                if kind != 1 && kind != 7 { continue }
+                if word(b,lookup+4)? > 64 { fail FontError.Limit }
+                out.push(lookup)
+            }
+            break
+        }
+        break
+    }
+    out
+}
+
+priv fn required_glyph(b: [u8], lookups: [u64], id: u64, glyphs: u64) -> u64 fails { FontError } {
+    let glyph = id
+    for lookup in lookups {
+        for i in 0..word(b,lookup+4)? {
+            let sub = lookup+word(b,lookup+6+2*i)?
+            if word(b,lookup)? == 7 {
+                if word(b,sub)? != 1 || word(b,sub+2)? != 1 { continue }
+                sub += dword(b,sub+4)?
+            }
+            let index = range_value(b,sub+word(b,sub+2)?,glyph,true)?
+            if index == std.u64.MAX { continue }
+            let format = word(b,sub)?
+            if format == 1 { glyph = (glyph+word(b,sub+4)?)&65535 }
+            else if format == 2 && index < word(b,sub+4)? { glyph = word(b,sub+6+2*index)? }
+            else { fail FontError.Malformed }
+            if glyph >= glyphs { fail FontError.Malformed }
+            break
+        }
+    }
+    glyph
+}

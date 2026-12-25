@@ -1,0 +1,289 @@
+namespace bediz
+
+@derive(Copy, Eq)
+pub enum Composite {
+    SourceOver, SourceIn, SourceOut, SourceAtop,
+    DestinationOver, DestinationIn, DestinationOut, DestinationAtop,
+    Copy, Xor, Lighter, Multiply, Screen, Clear,
+    Darken, Lighten, Difference, Exclusion, Overlay, HardLight,
+    SoftLight, ColorDodge, ColorBurn, Hue, Saturation, Color, Luminosity
+}
+
+pub fn Canvas.set_composite(mut c: Canvas, op: Composite) { c.state.op = op }
+
+pub fn Canvas.set_global_alpha(mut c: Canvas, alpha: f64) {
+    if alpha >= 0.0 && alpha <= 1.0 { c.state.alpha = weight(alpha); c.state.opacity = alpha.to_f32() }
+}
+
+// These operators replace the old destination even where source alpha is zero.
+priv fn unbounded(op: Composite) -> bool {
+    op == .Copy || op == .SourceIn || op == .SourceOut || op == .DestinationIn || op == .DestinationAtop
+}
+
+priv fn composite(src: u32, dst: u32, op: Composite) -> u32 {
+    let sa = src & 255
+    let da = dst & 255
+    match op {
+        .SourceOver => src + scale_pixel(dst, 255-sa),
+        .SourceIn => scale_pixel(src, da),
+        .SourceOut => scale_pixel(src, 255-da),
+        .SourceAtop => mix_pixels(src, da, dst, 255-sa),
+        .DestinationOver => mix_pixels(src, 255-da, dst, 255),
+        .DestinationIn => scale_pixel(dst, sa),
+        .DestinationOut => scale_pixel(dst, 255-sa),
+        .DestinationAtop => mix_pixels(dst, sa, src, 255-da),
+        .Copy => src,
+        .Clear => 0,
+        .Xor => mix_pixels(src, 255-da, dst, 255-sa),
+        .Hue | .Saturation | .Color | .Luminosity => blend_rgb(src, dst, op),
+        _ => {
+            let result = if op == .Lighter { std.num.min(sa+da, 255) } else { sa+scale_byte(da, 255-sa) }
+            for shift in [8u32, 16, 24] {
+                let s = (src >> shift) & 255
+                let d = (dst >> shift) & 255
+                result |= std.num.min(255u32,blend_channel(s, d, sa, da, op)) << shift
+            }
+            result
+        }
+    }
+}
+
+// A partially covered source-over mixes in 1/256 units. Keeping both
+// products until the final shift avoids rounding the edge twice.
+priv fn masked_composite(src: u32, dst: u32, op: Composite, clip: u32) -> u32 {
+    if clip == 255 { return composite(src, dst, op) }
+    if clip == 0 { return dst }
+    if op != .SourceOver {
+        return scale_pixel(composite(src, dst, op), clip)+scale_pixel(dst, 255-clip)
+    }
+    let weight = clip+1
+    let keep = 256-(src & 255)*weight/255
+    let result = 0u32
+    for shift in [0u32, 8, 16, 24] {
+        let s = (src >> shift) & 255
+        let d = (dst >> shift) & 255
+        result |= ((s*weight+d*keep) >> 8) << shift
+    }
+    result
+}
+
+// Round once, after both Porter-Duff contributions have been added.
+priv fn mix_pixels(src: u32, sf: u32, dst: u32, df: u32) -> u32 {
+    let result = 0u32
+    for shift in [0u32, 8, 16, 24] {
+        let s = (src >> shift) & 255
+        let d = (dst >> shift) & 255
+        // Opaque canvases can contain raw ImageData channels greater than alpha.
+        result |= std.num.min(255u32,(s*sf+d*df+127)/255) << shift
+    }
+    result
+}
+
+priv fn blend_channel(s: u32, d: u32, sa: u32, da: u32, op: Composite) -> u32 {
+    if op == .Lighter { return std.num.min(s+d, 255) }
+    if op == .Screen { return s+d-scale_byte(s, d) }
+    if op == .Darken { return s+d-(std.num.max(s*da, d*sa)+127)/255 }
+    if op == .Lighten { return s+d-(std.num.min(s*da, d*sa)+127)/255 }
+    if op == .Difference { return s+d-2*((std.num.min(s*da, d*sa)+127)/255) }
+    if op == .Exclusion { return s+d-2*scale_byte(s, d) }
+    let outside = s*(255-da)+d*(255-sa)
+    // The byte pipeline accumulates multiply in 16-bit lanes.
+    if op == .Multiply { return (((outside+s*d)&65535)+127)/255 }
+    if op == .Overlay || op == .HardLight {
+        let dark = if op == .Overlay { 2*d <= da } else { 2*s <= sa }
+        let inside = if dark { 2*s*d } else { sa*da+2*(sa-s)*d-2*(sa-s)*da }
+        return (outside+inside+127)/255
+    }
+    if da == 0 && op == .ColorDodge { return s+scale_byte(d,255-sa) }
+    if sa == 0 || da == 0 { return s+d }
+    let a = unit(sa)
+    let b = unit(da)
+    let x = unit(s)
+    let y = unit(d)
+    let overlap = if op == .ColorBurn {
+        if d == da { a*b } else if s == 0 { 0.0f32 } else { a*std.num.max(0.0f32, b-(b-y)*a/x) }
+    } else if op == .ColorDodge {
+        if d == 0 { 0.0f32 } else if s == sa { a*b } else { a*std.num.min(b, y*a/(a-x)) }
+    } else {
+        let m = y/b
+        if 2*s <= sa { y*(a+(2.0f32*x-a)*(1.0f32-m)) }
+        else {
+            let curve = if 4*d <= da { ((16.0f32*m-12.0f32)*m+4.0f32)*m } else { m.sqrt() }
+            y*a+b*(2.0f32*x-a)*(curve-m)
+        }
+    }
+    ((x*(1.0f32-b)+y*(1.0f32-a)+overlap)*255.0f32).round_ties_even().to_u32()
+}
+
+priv fn unit(byte: u32) -> f32 { byte.to_f32()*(1.0f32/255.0f32) }
+
+// Non-separable blending works on the three channels together. Scale both
+// colors to the overlap (sa*da), so no division by source alpha is needed.
+priv fn low(c: [f32; 3]) -> f32 { std.num.min(c[0], std.num.min(c[1], c[2])) }
+priv fn high(c: [f32; 3]) -> f32 { std.num.max(c[0], std.num.max(c[1], c[2])) }
+priv fn lum(c: [f32; 3]) -> f32 { std.f32.fma(c[0], 0.30f32, std.f32.fma(c[1], 0.59f32, c[2]*0.11f32)) }
+
+priv fn blend_rgb(src: u32, dst: u32, op: Composite) -> u32 {
+    let sa = src & 255
+    let da = dst & 255
+    if sa == 0 { return dst }
+    if dst == 0 { return src }
+    let a = unit(sa)
+    let b = unit(da)
+    let s = [0.0f32; 3]
+    let d = [0.0f32; 3]
+    let shifts = [24u32, 16, 8]
+    for i in 0..3u64 {
+        s[i] = unit((src >> shifts[i]) & 255)
+        d[i] = unit((dst >> shifts[i]) & 255)
+    }
+    let from_src = op == .Hue || op == .Color
+    let c = if from_src { s } else { d }
+    let factor = if from_src { b } else { a }
+    for i in 0..3u64 { c[i] *= factor }
+    if op == .Hue || op == .Saturation {
+        let other = if from_src { d } else { s }
+        let min = low(c)
+        let range = high(c)-min
+        let scale = if range == 0.0f32 { 0.0f32 } else { (high(other)-low(other))*(if from_src { a } else { b })/range }
+        for i in 0..3u64 { c[i] = (c[i]-min)*scale }
+    }
+    let target = if op == .Luminosity { lum(s)*b } else { lum(d)*a }
+    let delta = target-lum(c)
+    for i in 0..3u64 { c[i] += delta }
+    // Contract out-of-gamut colors toward the target luminosity.
+    let limit = a*b
+    let scale = 1.0f32
+    if low(c) < 0.0f32 { scale = target/(target-low(c)) }
+    if high(c) > limit && high(c) > target { scale *= (limit-target)/(high(c)-target) }
+    let result = sa+scale_byte(da, 255-sa)
+    for i in 0..3u64 {
+        let shift = shifts[i]
+        let overlap = if scale == 1.0f32 { c[i] } else { std.f32.fma(c[i]-target, scale, target) }
+        let v = std.f32.fma(s[i], 1.0f32-b, std.f32.fma(d[i], 1.0f32-a, overlap))
+        result |= (std.num.clamp(v,0.0f32,1.0f32)*255.0f32).round_ties_even().to_u32() << shift
+    }
+    result
+}
+
+// Reinterpret eight packed RGBA pixels as sixteen pairs of channels.
+@inline
+priv fn pairs(v: simd<u32, 8>) -> simd<i16, 16> {
+    let bytes = [0u8; 32]
+    std.simd.u32x8.store(v, mut bytes, 0)
+    std.simd.i16x16.load(bytes, 0)
+}
+
+@inline
+priv fn upper_byte(v: simd<i16, 16>) -> simd<i16, 16> {
+    (v >> std.simd.i16x16.splat(8)) & std.simd.i16x16.splat(255)
+}
+
+// Products are unsigned 16-bit values. The bit pattern survives signed
+// wrapping, and upper_byte masks out the sign extension after shifting.
+@inline
+@overflow(wrap)
+priv fn divide255(v: simd<i16, 16>) -> simd<i16, 16> {
+    let t = v+std.simd.i16x16.splat(128)
+    upper_byte(t+upper_byte(t))
+}
+
+// Duplicate each alpha into the low and high channel pairs.
+// Swizzle each 16-byte half separately. Index 255 supplies the zero high bytes.
+@inline(always)
+priv fn alpha_pairs(v: simd<u32, 8>) -> simd<i16, 16> {
+    let bytes = [0u8; 32]
+    std.simd.u32x8.store(v, mut bytes, 0)
+    let order = std.simd.u8x32.from_array([0,255,0,255,4,255,4,255,8,255,8,255,12,255,12,255,
+                                          0,255,0,255,4,255,4,255,8,255,8,255,12,255,12,255])
+    std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes, 0), order), mut bytes, 0)
+    std.simd.i16x16.load(bytes, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn overlay_pairs(s: simd<i16, 16>, d: simd<i16, 16>, sa: simd<i16, 16>, da: simd<i16, 16>) -> simd<i16, 16> {
+    // Both branches meet at d = da/2. Folding the distance there keeps
+    // the final numerator in [0, 65025] even if a partial product wraps.
+    let full = std.simd.i16x16.splat(255)
+    let m = std.simd.i16x16.min(d, da-d)
+    divide255(s*(full-da)+d*full+(s+s-sa)*m)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn overlap_pairs(s: simd<i16, 16>, d: simd<i16, 16>, sa: simd<i16, 16>, da: simd<i16, 16>,
+                      op: Composite) -> simd<i16, 16> {
+    if op == .Exclusion { return divide255(s*d) }
+    // Premultiplied products can exceed 32767. Compare as unsigned lanes.
+    let bytes = [0u8; 32]
+    std.simd.i16x16.store(s*da, mut bytes, 0)
+    let a = std.simd.u16x16.load(bytes, 0)
+    std.simd.i16x16.store(d*sa, mut bytes, 0)
+    let b = std.simd.u16x16.load(bytes, 0)
+    let take_a = if op == .Darken { a > b } else { a < b }
+    std.simd.u16x16.store(std.simd.u16x16.select(take_a, a, b), mut bytes, 0)
+    divide255(std.simd.i16x16.load(bytes, 0))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn blend8(src: simd<u32, 8>, dst: simd<u32, 8>, op: Composite) -> simd<u32, 8> {
+    if op == .Copy { return src }
+    if op == .Clear { return std.simd.u32x8.splat(0) }
+    let mask = std.simd.i16x16.splat(255)
+    let s = pairs(src)
+    let d = pairs(dst)
+    let rb = upper_byte(s)
+    let ga = s & mask
+    let drb = upper_byte(d)
+    let dga = d & mask
+    let sa = alpha_pairs(src)
+    let da = alpha_pairs(dst)
+    if op == .SourceOver {
+        rb = divide255(drb*(mask-sa))
+        ga = divide255(dga*(mask-sa))
+    } else if op == .Screen {
+        rb += divide255((mask-rb)*drb)
+        ga += divide255((mask-ga)*dga)
+    } else if op == .Lighter {
+        rb = std.simd.i16x16.min(rb+drb, mask)
+        ga = std.simd.i16x16.min(ga+dga, mask)
+    } else if op == .Multiply {
+        rb = divide255(rb*(mask-da)+drb*(mask-sa+rb))
+        ga = divide255(ga*(mask-da)+dga*(mask-sa+ga))
+    } else if op == .Overlay {
+        rb = overlay_pairs(rb, drb, sa, da)
+        ga = overlay_pairs(ga, dga, sa, da)
+    } else if op == .HardLight {
+        rb = overlay_pairs(drb, rb, da, sa)
+        ga = overlay_pairs(dga, ga, da, sa)
+    } else if op == .Darken || op == .Lighten || op == .Difference || op == .Exclusion {
+        rb = overlap_pairs(rb, drb, sa, da, op)
+        ga = overlap_pairs(ga, dga, sa, da, op)
+    } else {
+        let zero = std.simd.i16x16.splat(0)
+        let (sf, df) = match op {
+            .SourceIn => (da, zero),
+            .SourceOut => (mask-da, zero),
+            .SourceAtop => (da, mask-sa),
+            .DestinationIn => (zero, sa),
+            .DestinationOut => (zero, mask-sa),
+            .DestinationAtop => (mask-da, sa),
+            .DestinationOver => (mask-da, mask),
+            .Xor => (mask-da, mask-sa),
+            _ => (zero, zero)
+        }
+        rb = divide255(rb*sf+drb*df)
+        ga = divide255(ga*sf+dga*df)
+    }
+    let bytes = [0u8; 32]
+    std.simd.i16x16.store((rb << std.simd.i16x16.splat(8)) | ga, mut bytes, 0)
+    let out = std.simd.u32x8.load(bytes, 0)
+    if op == .Darken || op == .Lighten { return src+dst-out }
+    if op == .Difference || op == .Exclusion {
+        // Double only RGB after rounding. Alpha always uses source-over.
+        return src+dst-out-(out & std.simd.u32x8.splat(0xffffff00))
+    }
+    if op == .SourceOver { src+out } else { out }
+}

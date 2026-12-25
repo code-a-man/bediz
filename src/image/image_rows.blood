@@ -1,0 +1,478 @@
+namespace bediz
+
+// A 1:1 transfer weights both inputs before truncation. A filtered image
+// truncates the shader output first, then uses regular source-over.
+@inline(always)
+@overflow(wrap)
+priv fn opacity_row(src: [u32], mut dst: [u32], alpha: u32, filtered: bool) {
+    if alpha == 0 { return }
+    let weight = alpha+1
+    let scale = std.simd.i16x16.splat(weight.to_i16())
+    let mask = std.simd.i16x16.splat(255)
+    let i = 0u64
+    while i+8 <= src.len() {
+        let pixels = std.simd.u32x8.load_slice(src,i)
+        let under = std.simd.u32x8.load_slice(dst,i)
+        let s = pairs(pixels)
+        let rb = upper_byte(s)*scale
+        let ga = (s & mask)*scale
+        if !filtered {
+            // Subtract 255 before the correction so the sum fits in u16.
+            let p = std.simd.i16x16.splat(-256)-alpha_pairs(pixels)*scale
+            let keep = upper_byte(p+upper_byte(p))+std.simd.i16x16.splat(1)
+            let d = pairs(under)
+            rb += upper_byte(d)*keep
+            ga += (d & mask)*keep
+        }
+        let bytes = [0u8;32]
+        std.simd.i16x16.store((rb & std.simd.i16x16.splat(-256)) | upper_byte(ga),mut bytes,0)
+        let out = std.simd.u32x8.load(bytes,0)
+        if filtered { out = blend8(out,under,.SourceOver) }
+        std.simd.u32x8.store_slice(out,mut dst,i)
+        i += 8
+    }
+    while i < src.len() {
+        let s = src[i]
+        let d = dst[i]
+        let p = 65535-(s & 255)*weight
+        let keep = if filtered { 0u32 } else { (p+(p >> 8)) >> 8 }
+        let rb = ((s >> 8) & 0x00ff00ff)*weight+((d >> 8) & 0x00ff00ff)*keep
+        let ga = (s & 0x00ff00ff)*weight+(d & 0x00ff00ff)*keep
+        let out = (rb & 0xff00ff00) | ((ga >> 8) & 0x00ff00ff)
+        dst[i] = if filtered { composite(out,d,.SourceOver) } else { out }
+        i += 1
+    }
+}
+
+// N32 Canvas scale/translate uses the upper four fractional bits after
+// subtracting the half-pixel offset. Keep the full weighted sum until Y.
+@inline(always)
+priv fn sample_coord(center: f64, extent: u32) -> u64 {
+    std.num.clamp((center-0.5)*16.0,0.0,(extent.to_f64()-1.0)*16.0).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix16(a: u64, b: u64, t: u64) -> u64 {
+    // Four 16-bit lanes. Weights sum to 16 per axis, so the final value
+    // is at most 255*256 in every lane.
+    a*(16-t)+b*t
+}
+
+@inline(always)
+priv fn sample_x(row: [u32], u: u64) -> u64 {
+    let left = u >> 4
+    let a = wide_rgba(row[left])
+    let b = wide_rgba(row[std.num.min(left+1,row.len()-1)])
+    mix16(a,b,u & 15)
+}
+
+// Four consecutive output pixels on a reduction of up to 2:1 need at
+// most eight adjacent source pixels. Interleave the two input bytes for
+// each channel so the same shuffle works on both source rows.
+priv struct QuadSamples {
+    first: u64
+    second: u64
+    order: simd<u8,32>
+    weights: simd<u16,16>
+}
+
+priv fn sample_quads(coords: [u64], width: u64) -> Vec<QuadSamples> {
+    if width < 4 || coords.len() > 65536 { return [] }
+    let groups = Vec.with_capacity<QuadSamples>(coords.len()/4)
+    for i in 0..coords.len()/4 {
+        let starts = [0u64;2]
+        let order = [0u8;32]
+        let weights = [0u16;16]
+        for lane in 0..2u64 {
+            let pos = i*4+lane*2
+            let first = coords[pos] >> 4
+            let last = coords[pos+1] >> 4
+            let start = std.num.min(std.num.min(first,last),width-4)
+            if std.num.min(std.num.max(first,last)+1,width-1) >= start+4 { return groups }
+            starts[lane] = start
+            for j in 0..2u64 {
+                let q = coords[pos+j]
+                let a = (q >> 4)-start
+                let b = std.num.min(a+1,width-1-start)
+                for k in 0..4u64 {
+                    order[lane*16+j*8+2*k] = (a*4+k).to_u8()
+                    order[lane*16+j*8+2*k+1] = (b*4+k).to_u8()
+                    weights[lane*8+j*4+k] = (q & 15).to_u16()
+                }
+            }
+        }
+        groups.push(QuadSamples { first: starts[0], second: starts[1], order: std.simd.u8x32.from_array(order), weights: std.simd.u16x16.from_array(weights) })
+    }
+    move groups
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quad_samples(row: [u32], q: QuadSamples) -> simd<u16,16> {
+    let bytes = [0u8;32]
+    std.simd.u32x4.store(std.simd.u32x4.load_slice(row,q.first),mut bytes,0)
+    std.simd.u32x4.store(std.simd.u32x4.load_slice(row,q.second),mut bytes,16)
+    let v = std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes,0),q.order)
+    std.simd.u8x32.store(v,mut bytes,0)
+    let pair = std.simd.u16x16.load(bytes,0)
+    let a = pair & std.simd.u16x16.splat(255)
+    let b = pair >> std.simd.u16x16.splat(8)
+    (a << std.simd.u16x16.splat(4))+(b-a)*q.weights
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sample_blocks(a: [u32], b: [u32], groups: [QuadSamples], t: u64, mut row: [u32], over: bool) {
+    let bytes = [0u8;32]
+    let weight = std.simd.u16x16.splat(t.to_u16())
+    let hi = std.simd.u8x32.from_array([1,3,5,7,9,11,13,15,0,0,0,0,0,0,0,0,
+                                       1,3,5,7,9,11,13,15,0,0,0,0,0,0,0,0])
+    for i in 0..groups.len() {
+        let x = quad_samples(a,groups[i])
+        let y = quad_samples(b,groups[i])
+        let mix = (x << std.simd.u16x16.splat(4))+(y-x)*weight
+        std.simd.u16x16.store(mix,mut bytes,0)
+        let packed = std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes,0),hi)
+        std.simd.u8x32.store(packed,mut bytes,0)
+        let v = std.simd.u32x8.to_array(std.simd.u32x8.load(bytes,0))
+        let out = std.simd.u32x4.from_array([v[0],v[1],v[4],v[5]])
+        if over {
+            let dst = std.simd.u32x4.load_slice(row,i*4)
+            if (dst != 0u32).bitmask() != 0 { out += scale4(dst,word4(255)-(out & word4(255))) }
+        }
+        std.simd.u32x4.store_slice(out,mut row,i*4)
+    }
+}
+
+@inline(always)
+priv fn sample_rows(src: Surface, coords: [u64], groups: [QuadSamples], v: u64, mut row: [u32], over: bool) {
+    let w = src.width.to_u64()
+    let at = (v >> 4)*w
+    let next = std.num.min(at+w,src.pixels.len()-w)
+    let data = src.pixels.view_of()
+    let a = data[at..at+w]
+    let b = data[next..next+w]
+    sample_blocks(a,b,groups,v & 15,mut row,over)
+    for x in groups.len()*4..coords.len() {
+        let u = coords[x]
+        let pixel = narrow_rgba(mix16(sample_x(a,u),sample_x(b,u),v & 15) >> 8)
+        row[x] = if over { composite(pixel,row[x],.SourceOver) } else { pixel }
+    }
+}
+
+// SkBitmapProcShader uses a 128-word coordinate buffer, one word for Y.
+// Start each span at a float32 pixel center, then advance without repeated
+// float32 rounding. This matters exactly at 1/16 texel boundaries.
+priv fn sample_columns(n: u64, left: f64, step: f32, offset: f32, width: u32) -> Vec<u64> {
+    let coords = Vec.with_capacity<u64>(n)
+    let start = 0u64
+    while start < n {
+        let x0 = ((left+start.to_f64()+0.5).to_f32()*step+offset).to_f64()
+        let count = std.num.min(127u64,n-start)
+        for x in 0..count { coords.push(sample_coord(x0+x.to_f64()*step.to_f64(),width)) }
+        start += count
+    }
+    move coords
+}
+
+// A decoded level can include the last sampling pass for an integral draw.
+priv fn canvas_level(src: Surface, w: u32, h: u32) -> Surface fails { image.Error } {
+    let out = Surface.new(w,h)?
+    let n = w.to_u64()
+    let sx = 1.0f32/(w.to_f32()/src.width.to_f32())
+    let sy = 1.0f32/(h.to_f32()/src.height.to_f32())
+    let coords = sample_columns(n,0.0,sx,0.0f32,src.width)
+    let groups = sample_quads(coords,src.width.to_u64())
+    for y in 0..h.to_u64() {
+        let v = sample_coord(((y.to_f32()+0.5f32)*sy).to_f64(),src.height)
+        sample_rows(src,coords,groups,v,mut out.pixels.slice_mut(y*n,(y+1)*n),false)
+    }
+    move out
+}
+
+// On enlargement, two adjacent output rows usually share at least one
+// source row. Cache only the even and odd horizontally filtered rows.
+priv fn horizontal_samples(src: Surface, coords: [u64], groups: [QuadSamples], y: u64, mut cache: [u32]) {
+    let w = src.width.to_u64()
+    let pixels = src.pixels.view_of()[y*w..y*w+w]
+    let n = coords.len()
+    let split = std.simd.u8x32.from_array([0,1,4,5,8,9,12,13,2,3,6,7,10,11,14,15,
+                                         0,1,4,5,8,9,12,13,2,3,6,7,10,11,14,15])
+    let bytes = [0u8;32]
+    for i in 0..groups.len() {
+        std.simd.u16x16.store(quad_samples(pixels,groups[i]),mut bytes,0)
+        let halves = std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes,0),split)
+        std.simd.u8x32.store(halves,mut bytes,0)
+        let v = std.simd.u32x8.to_array(std.simd.u32x8.load(bytes,0))
+        std.simd.u32x4.store_slice(std.simd.u32x4.from_array([v[2],v[3],v[6],v[7]]),mut cache,i*4)
+        std.simd.u32x4.store_slice(std.simd.u32x4.from_array([v[0],v[1],v[4],v[5]]),mut cache,n+i*4)
+    }
+    for x in groups.len()*4..n {
+        let v = sample_x(pixels,coords[x])
+        cache[x] = (v >> 32).to_u32()
+        cache[x+n] = v.to_u32()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vertical_samples(a: [u32], b: [u32], t: u32, mut row: [u32], over: bool) {
+    let n = row.len()
+    let left = std.simd.u32x8.splat(16-t)
+    let right = std.simd.u32x8.splat(t)
+    let mask = std.simd.u32x8.splat(0xff00ff00)
+    let x = 0u64
+    while x+8 <= n {
+        let rb = std.simd.u32x8.load_slice(a,x)*left+std.simd.u32x8.load_slice(b,x)*right
+        let ga = std.simd.u32x8.load_slice(a,n+x)*left+std.simd.u32x8.load_slice(b,n+x)*right
+        let v = (rb & mask) | ((ga & mask) >> std.simd.u32x8.splat(8))
+        if over {
+            let dst = std.simd.u32x8.load_slice(row,x)
+            if (dst != 0u32).bitmask() != 0 { v = blend8(v,dst,.SourceOver) }
+        }
+        std.simd.u32x8.store_slice(v,mut row,x)
+        x += 8
+    }
+    while x < n {
+        let rb = a[x]*(16-t)+b[x]*t
+        let ga = a[n+x]*(16-t)+b[n+x]*t
+        let v = (rb & 0xff00ff00) | ((ga & 0xff00ff00) >> 8)
+        row[x] = if over { composite(v,row[x],.SourceOver) } else { v }
+        x += 1
+    }
+}
+
+@inline(always)
+priv fn canvas_sample(src: Surface, u: f64, v: f64) -> u32 {
+    let q = sample_coord(u,src.width)
+    let r = sample_coord(v,src.height)
+    let stride = src.width.to_u64()
+    let at = (r >> 4)*stride
+    let next = std.num.min(at+stride,src.pixels.len()-stride)
+    let pixels = src.pixels.view_of()
+    let a = sample_x(pixels[at..at+stride],q)
+    let b = sample_x(pixels[next..next+stride],q)
+    narrow_rgba(mix16(a,b,r & 15) >> 8)
+}
+
+// An isolated scanline uses a 0..255 height. Interior scanlines instead
+// take the horizontal edge coverage directly, including single columns.
+@inline(always)
+priv fn rect_alpha(dx: u64, dy: u64, column: bool, line: bool) -> u64 {
+    if line { return ((dy-1)*dx) >> 8 }
+    if dy != 256 { return (dy*dx) >> 8 }
+    if column { return dx-1 }
+    std.num.min(255u64,dx)
+}
+
+@inline(always)
+priv fn thin_level(image: Surface, u: f32, v: f32) -> simd<f32,4> {
+    let x = std.num.clamp(u-0.5f32,0.0f32,(image.width-1).to_f32())
+    let y = std.num.clamp(v-0.5f32,0.0f32,(image.height-1).to_f32())
+    let w = image.width.to_u64()
+    let pixels = image.pixels.view_of()
+    let left = x.to_u64()
+    let right = std.num.min(left+1,w-1)
+    let top = y.to_u64()*w
+    let bottom = std.num.min(top+w,pixels.len()-w)
+    linear_channels(pixels[top+left],pixels[top+right],pixels[bottom+left],pixels[bottom+right],
+        x-x.floor(),y-y.floor())
+}
+
+priv fn thin_color(src: Surface, levels: Levels, u: f32, v: f32, alpha: u32, dst: u32) -> u32 {
+    let color = if levels.upper is .Some(image) {
+        thin_level(image,u*(image.width.to_f32()/src.width.to_f32()),v*(image.height.to_f32()/src.height.to_f32()))
+    } else { thin_level(src,u,v) }
+    if levels.lower is .Some(image) {
+        let lower = thin_level(image,u*(image.width.to_f32()/src.width.to_f32()),v*(image.height.to_f32()/src.height.to_f32()))
+        color = std.simd.f32x4.fma(lower-color,std.simd.f32x4.splat(levels.fraction),color)
+    }
+    color *= std.simd.f32x4.splat(alpha.to_f32()*(1.0f32/255.0f32))
+    if dst != 0 {
+        let keep = 1.0f32-std.simd.f32x4.to_array(color)[3]
+        let under = rgba_lanes(dst)*std.simd.f32x4.splat(1.0f32/255.0f32)
+        color = std.simd.f32x4.fma(under,std.simd.f32x4.splat(keep),color)
+    }
+    rgba_unit_pixel(color)
+}
+
+// A thin destination can straddle two rows or columns. Canvas smoothing
+// samples the full image while nearest-neighbor stays inside the crop.
+priv fn thin_rows(mut c: Canvas, src: Surface, s: ImageRect, d: ImageRect,
+                  r: Rect, bounds: Rect, mode: MipMode) -> bool {
+    if r.left >= r.right || r.top >= r.bottom { return true }
+    let l = (r.left*256.0+0.5).to_u64()
+    let t = (r.top*256.0+0.5).to_u64()
+    let right = (r.right*256.0+0.5).to_u64()
+    let bottom = (r.bottom*256.0+0.5).to_u64()
+    if l >= right || t >= bottom { return true }
+    let m = c.state.matrix
+    // The destination edges round to float32 before computing the inverse.
+    let dx0 = d.x.to_f32()
+    let dy0 = d.y.to_f32()
+    let kx = ((dx0+d.w.to_f32()-dx0)/s.w.to_f32())*m.a.to_f32()
+    let ky = ((dy0+d.h.to_f32()-dy0)/s.h.to_f32())*m.d.to_f32()
+    let sx = 1.0f32/kx
+    let sy = 1.0f32/ky
+    let ox = (s.x.to_f32()*kx-(m.a.to_f32()*dx0+m.e.to_f32()))*sx
+    let oy = (s.y.to_f32()*ky-(m.d.to_f32()*dy0+m.f.to_f32()))*sy
+    if !(sx+sy+ox+oy).is_finite() { return false }
+    let levels = if mode == .Linear {
+        // The Canvas sampler uses the geometric mean for anisotropic draws.
+        // A request beyond the last available mip samples the base image.
+        let scale = (kx.to_f64()*ky.to_f64()).sqrt()
+        let depth = -scale.log2()-0.5
+        let max_level = std.num.max(src.width,src.height).to_f64().log2().floor()
+        if depth >= max_level+1.0 { Levels {} } else { levels_for(src,mode,scale) }
+    } else { Levels {} }
+    let column = (l >> 8) == ((right-1) >> 8)
+    let line = (t >> 8) == ((bottom-1) >> 8)
+    let stride = c.surface.width.to_u64()
+    let dst = c.surface.pixels.view_of_mut()
+    for y in (t >> 8)..((bottom+255) >> 8) {
+        let dy = std.num.min(bottom,y*256+256)-std.num.max(t,y*256)
+        let center = y.to_f32()+0.5f32
+        let v = if mode == .Linear { std.f32.fma(center,sy,oy).to_f64() }
+            else { std.num.clamp((center*sy+oy).to_f64(),0.5,src.height.to_f64()-0.5) }
+        let start = 0u64
+        let limit = 0u64
+        let origin = 0.0f64
+        for x in (l >> 8)..((right+255) >> 8) {
+            let dx = std.num.min(right,x*256+256)-std.num.max(l,x*256)
+            let alpha = rect_alpha(dx,dy,column,line).to_u32()
+            let at = y*stride+x
+            if mode == .Linear {
+                let u = std.f32.fma(x.to_f32()+0.5f32,sx,ox)
+                dst[at] = thin_color(src,levels,u,v.to_f32(),alpha,dst[at])
+                continue
+            }
+            if x >= limit || dx < 256 {
+                start = x
+                limit = if dx == 256 { x+127 } else { x+1 }
+                origin = ((x.to_f32()+0.5f32)*sx+ox).to_f64()
+            }
+            let u = std.num.clamp(origin+(x-start).to_f64()*sx.to_f64(),0.5,src.width.to_f64()-0.5)
+            let color = if !c.state.smooth {
+                let i = (std.num.clamp(u,bounds.left,bounds.right)-1.0/65536.0).to_u64()
+                let j = (std.num.clamp(v,bounds.top,bounds.bottom)-1.0/65536.0).to_u64()
+                src.pixels[j*src.width.to_u64()+i]
+            } else { canvas_sample(src,u,v) }
+            if dst[at] == 0 { dst[at] = narrow_rgba((wide_rgba(color)*(alpha.to_u64()+1)) >> 8) }
+            else { opacity_row([color],mut dst[at..at+1],alpha,false) }
+        }
+    }
+    true
+}
+
+// Snap only the destination edges. Source coordinates still use the
+// original fractional origin and scale. Thin images retain area coverage.
+priv fn canvas_rows(mut c: Canvas, src: Surface, s: ImageRect, d: ImageRect, crop: Rect) -> bool {
+    let m = c.state.matrix
+    if m.b != 0.0 || m.c != 0.0 || m.a == 0.0 || m.d == 0.0 || c.planes.len() != 0 ||
+        c.state.filters.len() != 0 || casts_shadow(c) || unbounded(c.state.op) ||
+        !c.state.smooth || (c.state.alpha != 255 && (c.state.op != .SourceOver || c.masks.len() != 0)) { return false }
+    let kx = m.a*(d.w/s.w)
+    let ky = m.d*(d.h/s.h)
+    let dx = m.a*d.x+m.e
+    let dy = m.d*d.y+m.f
+    let xa = dx+(crop.left-s.x)*kx
+    let xb = dx+(crop.right-s.x)*kx
+    let ya = dy+(crop.top-s.y)*ky
+    let yb = dy+(crop.bottom-s.y)*ky
+    if !(xa+xb+ya+yb).is_finite() || (xb-xa).abs() < 1.0 || (yb-ya).abs() < 1.0 { return false }
+    let clip = c.state.clip
+    let left = std.num.max(clip.left,(std.num.min(xa,xb)+0.5).floor())
+    let right = std.num.min(clip.right,(std.num.max(xa,xb)+0.5).floor())
+    let top = std.num.max(clip.top,(std.num.min(ya,yb)+0.5).floor())
+    let bottom = std.num.min(clip.bottom,(std.num.max(ya,yb)+0.5).floor())
+    if left >= right || top >= bottom { return true }
+    if left != left.floor() || top != top.floor() || right != right.floor() || bottom != bottom.floor() ||
+        right-left > 65536.0 { return false }
+    let masks = c.masks.len()
+    if masks > 0 {
+        let mask = c.masks[masks-1]
+        left = std.num.max(left,mask.x0.to_f64())
+        right = std.num.min(right,mask.x1.to_f64())
+        top = std.num.max(top,mask.y0.to_f64())
+        bottom = std.num.min(bottom,mask.y1.to_f64())
+        if left >= right || top >= bottom { return true }
+    }
+    let n = (right-left).to_u64()
+    let sx = 1.0f32/kx.to_f32()
+    let sy = 1.0f32/ky.to_f32()
+    let ox = (s.x*kx-dx).to_f32()*sx
+    let oy = (s.y*ky-dy).to_f32()*sy
+    if !(sx+sy+ox+oy).is_finite() { return false }
+    let coords = sample_columns(n,left,sx,ox,src.width)
+    let reuse = sy.abs() < 1.0f32
+    let groups = sample_quads(coords,src.width.to_u64())
+    let direct = masks == 0 && c.state.op == .SourceOver && c.state.alpha == 255
+    let row = Vec.filled<u32>(if direct { 0u64 } else { n },0)
+    let cache = Vec.filled<u32>(if reuse { 4*n } else { 0u64 },0)
+    let tags = [src.height.to_u64();2]
+    let output = c.surface.pixels.view_of_mut()
+    for y in top.to_u64()..bottom.to_u64() {
+        let v = sample_coord(((y.to_f32()+0.5f32)*sy+oy).to_f64(),src.height)
+        let at = y*c.surface.width.to_u64()+left.to_u64()
+        if reuse {
+            let first = v >> 4
+            let second = std.num.min(first+1,src.height.to_u64()-1)
+            for line in [first,second] {
+                let slot = line & 1
+                if tags[slot] != line {
+                    let start = slot*2*n
+                    horizontal_samples(src,coords,groups,line,mut cache.slice_mut(start,start+2*n))
+                    tags[slot] = line
+                }
+            }
+            let a = (first & 1)*2*n
+            let b = (second & 1)*2*n
+            let data = cache.view_of()
+            if direct {
+                vertical_samples(data[a..a+2*n],data[b..b+2*n],(v & 15).to_u32(),mut output[at..at+n],true)
+                continue
+            }
+            vertical_samples(data[a..a+2*n],data[b..b+2*n],(v & 15).to_u32(),mut row.view_of_mut(),false)
+        } else if direct {
+            sample_rows(src,coords,groups,v,mut output[at..at+n],true)
+            continue
+        } else { sample_rows(src,coords,groups,v,mut row.view_of_mut(),false) }
+        if c.state.alpha != 255 {
+            opacity_row(row,mut output[at..at+n],c.state.alpha,true)
+        } else if masks == 0 {
+            blend_row(row,mut output[at..at+n],c.state.op)
+        } else {
+            let mask = c.masks[masks-1]
+            let base = (y-mask.y0)*(mask.x1-mask.x0)+left.to_u64()-mask.x0
+            masked_row(row,mut output[at..at+n],mask.bytes.view_of()[base..base+n],c.state.op)
+        }
+    }
+    true
+}
+
+// Composited image layers use the raster pipeline's 16-bit fractional
+// coordinates. The first pass retains 7 fractional channel bits. The
+// extra half-step in each bias accounts for the rounded high multiply.
+priv fn layer_sample(src: Surface, x: f64, y: f64) -> u32 {
+    let u = std.num.min((x.to_f32()*65536.0f32+0.5f32).to_f64()-32768.0,(src.width-1).to_f64()*65536.0)
+    let v = std.num.min((y.to_f32()*65536.0f32+0.5f32).to_f64()-32768.0,(src.height-1).to_f64()*65536.0)
+    let ix = u.to_u64() >> 16
+    let iy = v.to_u64() >> 16
+    let dx = word4(u.to_u64().to_u32() & 65535)
+    let dy = word4(v.to_u64().to_u32() & 65535)
+    let stride = src.width.to_u64()
+    let right = std.num.min(ix+1,stride-1)
+    let top = iy*stride
+    let bottom = std.num.min(top+stride,src.pixels.len()-stride)
+    let shifts = std.simd.u32x4.from_array([24,16,8,0])
+    let a = (word4(src.pixels[top+ix]) >> shifts) & word4(255)
+    let b = (word4(src.pixels[top+right]) >> shifts) & word4(255)
+    let c = (word4(src.pixels[bottom+ix]) >> shifts) & word4(255)
+    let d = (word4(src.pixels[bottom+right]) >> shifts) & word4(255)
+    let left = word4(65536)-dx
+    let ab = (a*left+b*dx+word4(384)) >> word4(9)
+    let cd = (c*left+d*dx+word4(384)) >> word4(9)
+    let out = std.simd.u32x4.to_array((ab*(word4(65536)-dy)+cd*dy+word4(4210688)) >> word4(23))
+    (out[0]<<24) | (out[1]<<16) | (out[2]<<8) | out[3]
+}

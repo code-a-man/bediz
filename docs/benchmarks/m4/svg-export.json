@@ -1,0 +1,224 @@
+{
+  "summary": {
+    "bediz geometry": {
+      "fps": 91259,
+      "cpuUs": 15.41,
+      "rss": 71.48,
+      "bytes": 757,
+      "mae": 0.095,
+      "max": 57,
+      "large": 8
+    },
+    "bediz pattern": {
+      "fps": 25139.5,
+      "cpuUs": 56.84,
+      "rss": 73.3,
+      "bytes": 3170,
+      "mae": 1.446,
+      "max": 102,
+      "large": 2166
+    },
+    "bediz images": {
+      "fps": 3035.5,
+      "cpuUs": 344.03,
+      "rss": 77.27,
+      "bytes": 15396,
+      "mae": 0.211,
+      "max": 13,
+      "large": 0
+    },
+    "napi geometry": {
+      "fps": 10947,
+      "cpuUs": 98.67,
+      "rss": 125.02,
+      "bytes": 5024,
+      "mae": 0.114,
+      "max": 64,
+      "large": 42
+    },
+    "napi pattern": {
+      "fps": 7683.5,
+      "cpuUs": 140.22,
+      "rss": 149.97,
+      "bytes": 5592,
+      "mae": 3.742,
+      "max": 211,
+      "large": 5042
+    },
+    "napi images": {
+      "fps": 350,
+      "cpuUs": 2876.56,
+      "rss": 166.11,
+      "bytes": 62474,
+      "mae": 5.008,
+      "max": 54,
+      "large": 9287
+    }
+  },
+  "results": {
+    "bediz": [
+      {
+        "geometry": {
+          "fps": 90663,
+          "cpuUs": 15.643,
+          "bytes": 757,
+          "rss": 71.625
+        },
+        "pattern": {
+          "fps": 25043,
+          "cpuUs": 56.845,
+          "bytes": 3170,
+          "rss": 73.359375
+        },
+        "images": {
+          "fps": 2914,
+          "cpuUs": 358.4916666666667,
+          "bytes": 15396,
+          "rss": 77.265625
+        }
+      },
+      {
+        "geometry": {
+          "fps": 91855,
+          "cpuUs": 15.1705,
+          "bytes": 757,
+          "rss": 71.484375
+        },
+        "pattern": {
+          "fps": 25236,
+          "cpuUs": 56.8375,
+          "bytes": 3170,
+          "rss": 73.3125
+        },
+        "images": {
+          "fps": 3174,
+          "cpuUs": 327.39166666666665,
+          "bytes": 15396,
+          "rss": 77.109375
+        }
+      },
+      {
+        "geometry": {
+          "fps": 97060,
+          "cpuUs": 14.657,
+          "bytes": 757,
+          "rss": 71.4375
+        },
+        "pattern": {
+          "fps": 26513,
+          "cpuUs": 54.075,
+          "bytes": 3170,
+          "rss": 73.25
+        },
+        "images": {
+          "fps": 3157,
+          "cpuUs": 329.56666666666666,
+          "bytes": 15396,
+          "rss": 77.28125
+        }
+      },
+      {
+        "geometry": {
+          "fps": 82444,
+          "cpuUs": 17.448,
+          "bytes": 757,
+          "rss": 71.46875
+        },
+        "pattern": {
+          "fps": 24294,
+          "cpuUs": 59.0375,
+          "bytes": 3170,
+          "rss": 73.296875
+        },
+        "images": {
+          "fps": 2753,
+          "cpuUs": 384.95,
+          "bytes": 15396,
+          "rss": 78.0625
+        }
+      }
+    ],
+    "napi": [
+      {
+        "geometry": {
+          "fps": 10621,
+          "cpuUs": 101.848,
+          "bytes": 5024,
+          "rss": 125.1875
+        },
+        "pattern": {
+          "fps": 7649,
+          "cpuUs": 141.3325,
+          "bytes": 5592,
+          "rss": 150.21875
+        },
+        "images": {
+          "fps": 361,
+          "cpuUs": 2791.4583333333335,
+          "bytes": 62474,
+          "rss": 166.296875
+        }
+      },
+      {
+        "geometry": {
+          "fps": 10978,
+          "cpuUs": 98.28,
+          "bytes": 5024,
+          "rss": 124.8125
+        },
+        "pattern": {
+          "fps": 7792,
+          "cpuUs": 138.5225,
+          "bytes": 5592,
+          "rss": 149.734375
+        },
+        "images": {
+          "fps": 323,
+          "cpuUs": 2941.3416666666667,
+          "bytes": 62474,
+          "rss": 165.921875
+        }
+      },
+      {
+        "geometry": {
+          "fps": 10919,
+          "cpuUs": 98.817,
+          "bytes": 5024,
+          "rss": 124.859375
+        },
+        "pattern": {
+          "fps": 7665,
+          "cpuUs": 140.63,
+          "bytes": 5592,
+          "rss": 149.90625
+        },
+        "images": {
+          "fps": 359,
+          "cpuUs": 2811.775,
+          "bytes": 62474,
+          "rss": 165.875
+        }
+      },
+      {
+        "geometry": {
+          "fps": 10975,
+          "cpuUs": 98.5215,
+          "bytes": 5024,
+          "rss": 125.171875
+        },
+        "pattern": {
+          "fps": 7702,
+          "cpuUs": 139.8175,
+          "bytes": 5592,
+          "rss": 150.03125
+        },
+        "images": {
+          "fps": 341,
+          "cpuUs": 2946.016666666667,
+          "bytes": 62474,
+          "rss": 166.5
+        }
+      }
+    ]
+  }
+}

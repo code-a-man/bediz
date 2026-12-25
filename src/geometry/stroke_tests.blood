@@ -1,0 +1,309 @@
+namespace bediz
+
+// Skia gm/path_stroke_with_zero_length.cpp distinguishes an empty move from a zero-length segment.
+test "isolated move and degenerate segments have different cap coverage" {
+    for cap in [Cap.Butt, Cap.Round, Cap.Square] {
+        let c = Canvas.new(24, 12)?
+        let p = Path.new()
+        p.move_to(5.0, 6.0)
+        p.move_to(16.0, 6.0)
+        p.line_to(16.0, 6.0)
+        c.stroke_path(p, 0xffffffff, Stroke { width: 8.0, cap })
+        assert c.pixel(5, 6) == 0
+        assert (c.pixel(16, 6) == 0) == (cap == .Butt)
+        assert (c.pixel(12, 2) == 0xffffffff) == (cap == .Square)
+    }
+}
+
+test "translucent joins blend once and a low miter limit bevels" {
+    let p = Path.new()
+    p.move_to(2.0, 10.0)
+    p.line_to(14.0, 10.0)
+    p.line_to(14.0, 21.0)
+    let c = Canvas.new(24, 24)?
+    c.stroke_path(p, 0xff000080, Stroke { width: 8.0 })
+    assert c.pixel(12, 11) == 0xff000080
+    assert c.pixel(17, 6) == 0xff000080
+    assert c.pixel(1, 9) == 0
+    c.clear_rect(0.0, 0.0, 24.0, 24.0)
+    c.stroke_path(p, 0xff000080, Stroke { width: 8.0, miter_limit: 1.0, cap: .Square })
+    assert c.pixel(17, 6) == 0 && c.pixel(1, 9) == 0xff000080
+}
+
+// Skia gm/strokerect_anisotropic.cpp exercises very different x and y scales.
+test "closed strokes are expanded before nonuniform scaling" {
+    let p = Path.new()
+    p.rect(10.0, 4.0, 20.0, 8.0)
+    let c = Canvas.new(20, 32)?
+    c.scale(0.5, 2.0)
+    c.stroke_path(p, 0xffffffff, Stroke { width: 4.0 })
+    assert c.pixel(4, 16) == 0xffffffff && c.pixel(6, 16) == 0
+    assert c.pixel(10, 4) == 0xffffffff && c.pixel(10, 12) == 0
+    assert c.pixel(4, 4) == 0xffffffff && c.pixel(3, 4) == 0
+}
+
+// Skia gm/trickycubicstrokes.cpp includes flat cubics that reverse twice.
+test "cubic backtracking survives coincident endpoints" {
+    let p = Path.new()
+    p.move_to(20.0, 10.0)
+    p.cubic_to(-20.0, 10.0, 60.0, 10.0, 20.0, 10.0)
+    let c = Canvas.new(40, 20)?
+    c.stroke_path(p, 0xffffff80, Stroke { width: 4.0, join: .Round })
+    assert c.pixel(10, 10) == 0xffffff80 && c.pixel(30, 10) == 0xffffff80
+    assert c.pixel(20, 10) == 0xffffff80 && c.pixel(20, 6) == 0
+}
+
+test "round and bevel joins differ on the outer corner in both turn directions" {
+    for join in [Join.Round, Join.Bevel] {
+        let c = Canvas.new(32, 32)?
+        let p = Path.new()
+        p.move_to(4.0, 16.0)
+        p.line_to(16.0, 16.0)
+        p.line_to(16.0, 28.0)
+        let style = Stroke { width: 12.0, join }
+        c.stroke_path(p, 0xffffff80, style)
+        assert c.pixel(19, 12) == (if join == .Round { 0xffffff80u32 } else { 0u32 })
+        c.clear_rect(0.0, 0.0, 32.0, 32.0)
+        let rev = Path.new()
+        rev.move_to(16.0, 28.0)
+        rev.line_to(16.0, 16.0)
+        rev.line_to(4.0, 16.0)
+        c.stroke_path(rev, 0xffffff80, style)
+        assert c.pixel(19, 12) == (if join == .Round { 0xffffff80u32 } else { 0u32 })
+    }
+}
+
+test "shallow arc joins preserve coverage through a horizontal tangent" {
+    let p = Path.new()
+    p.arc(176.0, 182.0, 174.0, std.f64.PI, 2.0*std.f64.PI, false)?
+    let c = Canvas.new(352, 24)?
+    c.stroke_path(p, 0xffffffff, Stroke { width: 2.0, cap: .Round })
+    for y in 5..15i64 {
+        for x in 120..176i64 {
+            let a = (c.pixel(x, y) & 255).to_i64()
+            let b = (c.pixel(351-x, y) & 255).to_i64()
+            assert a-b <= 1 && b-a <= 1
+        }
+    }
+}
+
+test "a closed circle strokes a ring without an end cap seam" {
+    let p = Path.new()
+    p.circle(20.0, 20.0, 12.0)?
+    let c = Canvas.new(40, 40)?
+    c.stroke_path(p, 0xffffff80, Stroke { width: 4.0, cap: .Square })
+    assert c.pixel(20, 20) == 0 && c.pixel(28, 20) == 0
+    assert c.pixel(31, 20) == 0xffffff80 && c.pixel(32, 19) == 0xffffff80
+    assert (c.pixel(34, 19) & 255) <= 1
+}
+
+// tiny-skia tests/integration/hairline.rs checks half-pixel horizontal and
+// vertical strokes. Require exact agreement with Bediz's general outline.
+test "axis-aligned strokes keep fractional coverage under clipping, reflection and scaling" {
+    for vertical in [true, false] {
+        let p = Path.new()
+        p.move_to(90.0, 90.0)
+        if vertical { p.line_to(90.0, 10.0) } else { p.line_to(10.0, 90.0) }
+        for cap in [Cap.Butt, Cap.Square, Cap.Round] {
+            for width in [0.5f64, 1.0, 3.75] {
+                let c = Canvas.new(100, 100)?
+                let expected = Canvas.new(100, 100)?
+                let style = Stroke { width, cap }
+                let m = Matrix { a: -0.75, d: 0.5, e: 82.25, f: 2.0 }
+                c.clip_rect(7.0, 8.25, 62.5, 61.5)
+                expected.clip_rect(7.0, 8.25, 62.5, 61.5)
+                c.set_transform(m)
+                expected.set_transform(m)
+                c.stroke_path(p, 0x327f96c8, style)
+                let outline = stroke_outline(p, style, flatness(m))
+                expected.fill_path(outline, 0x327f96c8, .NonZero)
+                for i in 0..10000u64 { assert c.surface.pixels[i] == expected.surface.pixels[i] }
+            }
+        }
+    }
+}
+
+test "a centered stroke on the canvas edge covers half a pixel on either side" {
+    for edge in [0.0f64, 100.0] {
+        let c = Canvas.new(100, 100)?
+        let p = Path.new()
+        p.move_to(edge, -1.0)
+        p.line_to(edge, 101.0)
+        c.stroke_path(p, 0x327f96c8, Stroke {})
+        for y in 0..100i64 {
+            let x = if edge == 0.0 { 0i64 } else { 99i64 }
+            assert (c.pixel(x, y) & 255) == 100
+            assert c.pixel(99-x, y) == 0
+        }
+    }
+}
+
+test "open miter polylines share their outline without folding short or reversed edges" {
+    let style = Stroke { width: 4.0 }
+    let p = Path.new()
+    p.move_to(3.0, 4.0)
+    p.line_to(12.0, 4.0)
+    p.line_to(12.0, 12.0)
+    p.line_to(20.0, 12.0)
+    let stroke = stroke_outline(p, style, 0.01)
+    assert stroke.contours.len() == 1
+    let c = Canvas.new(24, 16)?
+    c.stroke_path(p, 0x11223380, style)
+    for y in 0..16i64 {
+        for x in 0..24i64 {
+            let inside = (x >= 3 && x < 14 && y >= 2 && y < 6)
+                || (x >= 10 && x < 14 && y >= 6 && y < 10)
+                || (x >= 10 && x < 20 && y >= 10 && y < 14)
+            assert (c.pixel(x, y) & 255) == (if inside { 128u32 } else { 0u32 })
+        }
+    }
+    let q = Path.new()
+    q.move_to(2.0, 8.0)
+    q.line_to(14.0, 8.0)
+    q.line_to(14.0, 9.0)
+    q.line_to(8.0, 9.0)
+    q.line_to(18.0, 9.0)
+    c.clear_rect(0.0, 0.0, 24.0, 16.0)
+    c.stroke_path(q, 0x11223380, style)
+    assert (c.pixel(15, 6) & 255) == 128 && (c.pixel(12, 8) & 255) == 128
+    assert (c.pixel(17, 10) & 255) == 128 && c.pixel(17, 6) == 0
+}
+
+test "a thick bend can project past the butt cap of its short incoming edge" {
+    let p = Path.new()
+    p.move_to(26.0, 20.0)
+    p.line_to(30.0, 20.0)
+    p.line_to(46.0, 32.0)
+    let c = Canvas.new(50, 44)?
+    c.stroke_path(p, 0xffffffff, Stroke { width: 20.0 })
+    // All four corners lie within the outgoing strip, before the incoming cap.
+    assert c.pixel(25, 27) == 0xffffffff
+    assert c.pixel(24, 25) == 0
+}
+
+test "closed miter strips join both ends without caps or repeated alpha" {
+    let p = Path.from_svg("M4 4H20V16H4Z")
+    for cap in [Cap.Butt, .Round, .Square] {
+        let style = Stroke { width: 4.0, cap }
+        let c = Canvas.new(24, 20)?
+        c.stroke_path(p, 0x11223380, style)
+        for y in 0..20i64 {
+            for x in 0..24i64 {
+                let box = x >= 2 && x < 22 && y >= 2 && y < 18
+                let hole = x >= 6 && x < 18 && y >= 6 && y < 14
+                assert (c.pixel(x, y) & 255) == (if box && !hole { 128u32 } else { 0u32 })
+            }
+        }
+    }
+    let arc = Path.from_svg("M10 32A20 20 0 0150 32Z")
+    let shape = stroke_outline(arc, Stroke { width: 2.0 }, 0.044)
+    assert shape.contours.len() <= 4
+}
+
+test "a short edge keeps neighboring miter runs compact without changing coverage" {
+    let p = Path.from_svg("M4 40Q10 0 24 40S50 0 60 40Z")
+    let style = Stroke { width: 2.0 }
+    let shape = stroke_outline(p, style, flatness(Matrix {}))
+    assert shape.contours.len() < 12
+    let c = Canvas.new(64, 64)?
+    c.stroke_path(p, 0x33669980, style)
+    for cap in [Cap.Butt, .Square, .Round] {
+        let copy = Canvas.new(64, 64)?
+        copy.stroke_path(p, 0x33669980, Stroke { width: 2.0, cap })
+        for i in 0..4096u64 { assert c.surface.pixels[i] == copy.surface.pixels[i] }
+    }
+}
+
+test "closed miter polygons preserve a hollow center with two continuous sides" {
+    for data in ["M32 4L60 44H4Z", "M32 4L4 44H60Z", "M4 4H60V44H4Z"] {
+        let p = Path.from_svg(data)
+        let shape = stroke_outline(p, Stroke { width: 2.0 }, 0.01)
+        assert shape.contours.len() == 2
+        let c = Canvas.new(64, 48)?
+        c.fill_path(shape, 0xff88bb80, .NonZero)
+        assert c.pixel(32, 25) == 0
+        assert (c.pixel(32, 44) & 255) == 128
+    }
+}
+
+test "stroke joins follow endpoint tangents of arcs and Beziers" {
+    for data in ["M10 32 A20 20 0 0 1 50 32 Z","M10 32 C10 4 50 4 50 32 Z","M10 32 Q10 12 30 12 Q50 12 50 32 Z"] {
+        let p = Path.from_svg(data)
+        let c = Canvas.new(64,64)?
+        let style = Stroke { width: 2.0 }
+        c.stroke_path(p,0xffffffff,style)
+        for row in 0..64i64 {
+            assert c.pixel(8,row) == 0 && c.pixel(51,row) == 0
+        }
+        assert c.pixel(9,32) == 0xffffffff && c.pixel(50,32) == 0xffffffff
+        assert !c.is_point_in_stroke(p,8.99,32.95,style)
+        assert !c.is_point_in_stroke(p,51.01,32.95,style)
+    }
+}
+
+test "a butt cap on a cubic ends perpendicular to the true endpoint tangent" {
+    let p = Path.new()
+    p.move_to(10.0,32.0)
+    p.cubic_to(10.0,4.0,50.0,4.0,50.0,32.0)
+    let c = Canvas.new(64,64)?
+    let style = Stroke { width: 10.0 }
+    c.stroke_path(p,0xffffffff,style)
+    for col in 0..64i64 { assert c.pixel(col,32) == 0 }
+    assert !c.is_point_in_stroke(p,6.0,32.01,style)
+    assert c.is_point_in_stroke(p,6.0,31.99,style)
+}
+
+test "curved strokes preserve tangent offsets and survive SVG serialization" {
+    let p = Path.from_svg("M10 50C10 50 30 10 50 50")
+    let canvas = Canvas.new(64,64,0,false,.Browser)?
+    canvas.stroke_path(p,0xffffffff,Stroke { width: 2.0 })
+    p.stroke(Stroke { width: 2.0 })?
+    assert p.contours.len() == 1 && p.contours[0].closed
+    assert p.contours[0].curves.len() == 6
+    let copy = Canvas.new(64,64,0,false,.Browser)?
+    copy.fill_path(Path.from_svg(p.to_svg()),0xffffffff,.NonZero)
+    assert std.bytes.eq(canvas.data(),copy.data())
+    let alpha = 0u64
+    for pixel in canvas.surface.pixels { alpha += (pixel&255).to_u64() }
+    // The reference uses distinct blending paths for black and white.
+    assert alpha == 27756
+    let black = Canvas.new(64,64,0,false,.Browser)?
+    black.fill_path(p,255,.NonZero)
+    let dark = 0u64
+    for pixel in black.surface.pixels { dark += (pixel&255).to_u64() }
+    assert dark == 27793
+}
+
+test "a control outside the viewport does not change a visible cubic" {
+    let p = Path.from_svg("M4 40C4 10 20 10 24 40S50 60 60 30Z")
+    let small = Canvas.new(64,64,0,false,.Browser)?
+    let tall = Canvas.new(64,80,0,false,.Browser)?
+    small.fill_path(p,0xffffffff,.NonZero)
+    tall.fill_path(p,0xffffffff,.NonZero)
+    assert std.bytes.eq(small.data(),tall.data()[0..64*64*4])
+}
+
+test "clipping a stroked ellipse keeps the winding at the canvas boundary" {
+    let p = Path.from_svg("M10 32L40 10A20 20 0 0 1 50 50L10 50Z")
+    let c = Canvas.new(64,64,0,false,.Browser)?
+    c.stroke_path(p,0xffffffff,Stroke { width: 2.0 })
+    c.fill_path(p,0xffffffff,.NonZero)
+    let alpha = 0u64
+    for pixel in c.surface.pixels { alpha += (pixel&255).to_u64() }
+    assert alpha == 474497
+}
+
+test "a cubic with parallel end tangents retains both lobes" {
+    let c = Canvas.new(64,64,0,false,.Browser)?
+    let path = Path.from_svg("M2 32C22 0 42 64 62 32")
+    c.stroke_path(path,0xffffffff,Stroke { width:4.0 })
+    assert c.pixel(17,23) != 0 && c.pixel(47,41) != 0
+    assert c.pixel(17,32) == 0 && c.pixel(47,32) == 0
+}
+
+test "SVG path numbers retain small nonzero coordinates" {
+    let p = Path.new()
+    p.move_to(0.0,0.0)
+    p.line_to(1.0,-0.000002384185791015625)
+    assert p.to_svg() == "M0 0L1 -2.3841858e-06"
+}

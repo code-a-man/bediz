@@ -1,0 +1,98 @@
+namespace bediz
+
+// Retain only offsets into the validated XML. The caller owns the document
+// for the duration of a draw. Definitions can follow the elements using them.
+priv struct SvgPart { tag: xml.Token, inner_end: u64, end: u64 }
+
+priv struct SvgClips {
+    start: u64 = 0, end: u64 = 0, bom: u64 = 0
+    layers: Vec<SvgPart>, defs: Vec<SvgPart>, masks: Vec<SvgPart>
+}
+
+priv fn svg_part(mut plan: SvgClips, buf: [u8], depth: u64, tag: xml.Token, last: xml.Token) {
+    if depth == 0 {
+        plan.start = tag.end
+        plan.end = last.start
+        return
+    }
+    let p = SvgPart { tag, inner_end: std.num.max(tag.end,last.start), end: last.end }
+    if tag.named(buf,"clipPath") { plan.masks.push(move p) }
+    else if depth == 1 {
+        if tag.named(buf,"defs") { plan.defs.push(move p) }
+        else if tag.attr(buf,"clip-path") is .Some(a) {
+            let ref = std.text.trim(a.value(buf))
+            if std.text.starts_with(ref,"url(#") && std.text.ends_with(ref,")") { plan.layers.push(move p) }
+        }
+    }
+}
+
+priv fn svg_mask_tag(mut xml_data: Vec<u8>, buf: [u8], tag: xml.Token) {
+    xml_data.push_bytes(b"<g")
+    if tag.attr(buf,"transform") is .Some(attr) {
+        xml_data.push(32)
+        xml_data.push_bytes(buf[attr.name_start..attr.value_end+1])
+    }
+    xml_data.push(62)
+}
+
+priv fn svg_layer(buf: [u8], plan: SvgClips, from: u64, to: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(buf[0..plan.start])
+    for p in plan.defs {
+        if p.tag.start < from || p.end > to { data.push_bytes(buf[p.tag.start..p.end]) }
+    }
+    data.push_bytes(buf[from..to])
+    data.push_bytes(buf[plan.end..buf.len()])
+    move data
+}
+
+// Render each top-level user-space clip in the same device viewport as
+// the paint it covers. A clip affects neither the backdrop nor later draws.
+priv fn svg_layers(bytes: [u8], plan: SvgClips, vp: svg.Viewport, mut target: svg.Canvas) fails { InvalidSvg } {
+    let buf = bytes[plan.bom..bytes.len()]
+    let count = vp.width*vp.height
+    let n = plan.layers.len()
+    if n > 64 || n*count > 33554432 || n*buf.len() > 67108864 { fail InvalidSvg {} }
+    let .Ok(layer) = try svg.canvas_try_new(vp.width,vp.height) else { fail InvalidSvg {} }
+    let .Ok(mask) = try svg.canvas_try_new(vp.width,vp.height) else { fail InvalidSvg {} }
+    let ctx = svg.svg_context_new()
+    let pos = plan.start
+    for p in plan.layers {
+        let .Some(attr) = p.tag.attr(buf,"clip-path") else { continue }
+        let key = std.text.trim(attr.value(buf))
+        for m in plan.masks {
+            let .Some(id) = m.tag.attr(buf,"id") else { continue }
+            if key != "url(#${id.value(buf)})" { continue }
+            if m.tag.attr(buf,"clipPathUnits") is .Some(unit) {
+                if unit.value(buf) == "objectBoundingBox" { break }
+            }
+            if pos < p.tag.start {
+                let prior = svg_layer(buf,plan,pos,p.tag.start)
+                svg.render_svg_into(prior,vp,0,false,mut target,mut ctx)
+            }
+            let data = svg_layer(buf,plan,p.tag.start,p.end)
+            svg.render_svg_into(data,vp,0,true,mut layer,mut ctx)
+            let clip: Vec<u8> = []
+            clip.push_bytes(b"<svg>")
+            svg_mask_tag(mut clip,buf,p.tag)
+            svg_mask_tag(mut clip,buf,m.tag)
+            clip.push_bytes(buf[m.tag.end..m.inner_end])
+            clip.push_bytes(b"</g></g></svg>")
+            svg.render_svg_into(clip,vp,0,true,mut mask,mut ctx)
+            for i in 0..count {
+                let at = i*4
+                let a = mask.pixels[at+3].to_u32()
+                if a == 0 || layer.pixels[at+3] == 0 { continue }
+                let src = std.bytes.load_u32_be(layer.pixels,at)
+                let dst = std.bytes.load_u32_be(target.pixels,at)
+                std.bytes.store_u32_be_slice(mut target.pixels,at,masked_composite(src,dst,.SourceOver,a))
+            }
+            pos = p.end
+            break
+        }
+    }
+    if pos < plan.end {
+        let tail = svg_layer(buf,plan,pos,plan.end)
+        svg.render_svg_into(tail,vp,0,false,mut target,mut ctx)
+    }
+}

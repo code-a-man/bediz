@@ -1,0 +1,167 @@
+namespace bediz
+
+// Keep the pen in font units. Closing a Type 2 contour does not reset
+// the origin for the next relative move.
+@derive(Copy)
+priv struct Type2Pen {
+    x: f64 = 0.0, y: f64 = 0.0, left: f64, baseline: f64, scale: f64
+}
+
+priv fn type2_line(mut p: Path, mut pen: Type2Pen, dx: f64, dy: f64) {
+    pen.x += dx
+    pen.y += dy
+    p.line_to(pen.left+pen.scale*pen.x,pen.baseline-pen.scale*pen.y)
+}
+
+priv fn type2_curve(mut p: Path, mut pen: Type2Pen, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let x = pen.x+a
+    let y = pen.y+b
+    pen.x = x+c+e
+    pen.y = y+d+f
+    p.cubic_to(pen.left+x*pen.scale,pen.baseline-y*pen.scale,
+        pen.left+(x+c)*pen.scale,pen.baseline-(y+d)*pen.scale,
+        pen.left+pen.x*pen.scale,pen.baseline-pen.y*pen.scale)
+}
+
+// Unhinted outlines retain both cubics of a flex segment.
+priv fn type2_flex(mut p: Path, mut pen: Type2Pen, kind: u8, a: [f64]) fails { FontError } {
+    if kind == 34 && a.len() == 7 {
+        type2_curve(mut p,mut pen,a[0],0.0,a[1],a[2],a[3],0.0)
+        type2_curve(mut p,mut pen,a[4],0.0,a[5],-a[2],a[6],0.0)
+    } else if kind == 36 && a.len() == 9 {
+        type2_curve(mut p,mut pen,a[0],a[1],a[2],a[3],a[4],0.0)
+        type2_curve(mut p,mut pen,a[5],0.0,a[6],a[7],a[8],-a[1]-a[3]-a[7])
+    } else if (kind == 35 && a.len() == 13) || (kind == 37 && a.len() == 11) {
+        let x = a[10]
+        let y = 0.0
+        if kind == 35 { y = a[11] }
+        else {
+            let dx = a[0]+a[2]+a[4]+a[6]+a[8]
+            let dy = a[1]+a[3]+a[5]+a[7]+a[9]
+            if dx.abs() > dy.abs() { y = -dy } else { x = -dx; y = a[10] }
+        }
+        type2_curve(mut p,mut pen,a[0],a[1],a[2],a[3],a[4],a[5])
+        type2_curve(mut p,mut pen,a[6],a[7],a[8],a[9],x,y)
+    } else { fail FontError.Unsupported }
+}
+
+priv fn type2_draw(mut p: Path, mut pen: Type2Pen, op: u8, a: [f64]) fails { FontError } {
+    let n = a.len()
+    let i = 0u64
+    if n == 0 { fail FontError.Malformed }
+    if op == 6 || op == 7 {
+        let horizontal = op == 6
+        for delta in a {
+            if horizontal { type2_line(mut p,mut pen,delta,0.0) }
+            else { type2_line(mut p,mut pen,0.0,delta) }
+            horizontal = !horizontal
+        }
+    } else if op == 5 || op == 25 {
+        if n%2 != 0 || (op == 25 && n < 8) { fail FontError.Malformed }
+        let end = if op == 25 { n-6 } else { n }
+        while i < end { type2_line(mut p,mut pen,a[i],a[i+1]); i += 2 }
+        if op == 25 { type2_curve(mut p,mut pen,a[i],a[i+1],a[i+2],a[i+3],a[i+4],a[i+5]) }
+    } else if op == 8 || op == 24 {
+        if n < 6 || n%6 != (if op == 24 { 2u64 } else { 0u64 }) { fail FontError.Malformed }
+        while i+6 <= n {
+            type2_curve(mut p,mut pen,a[i],a[i+1],a[i+2],a[i+3],a[i+4],a[i+5])
+            i += 6
+        }
+        if op == 24 { type2_line(mut p,mut pen,a[i],a[i+1]) }
+    } else if op == 26 || op == 27 {
+        if n < 4 || n%4 > 1 { fail FontError.Malformed }
+        let first = 0.0
+        if n%4 == 1 { first = a[0]; i = 1 }
+        while i < n {
+            if op == 26 { type2_curve(mut p,mut pen,first,a[i],a[i+1],a[i+2],0.0,a[i+3]) }
+            else { type2_curve(mut p,mut pen,a[i],first,a[i+1],a[i+2],a[i+3],0.0) }
+            first = 0.0
+            i += 4
+        }
+    } else if op == 30 || op == 31 {
+        if n < 4 || n%4 > 1 { fail FontError.Malformed }
+        let horizontal = op == 31
+        while i+4 <= n {
+            let last = if i+5 == n { a[i+4] } else { 0.0 }
+            if horizontal { type2_curve(mut p,mut pen,a[i],0.0,a[i+1],a[i+2],last,a[i+3]) }
+            else { type2_curve(mut p,mut pen,0.0,a[i],a[i+1],a[i+2],a[i+3],last) }
+            horizontal = !horizontal
+            i += 4
+        }
+    } else { fail FontError.Unsupported }
+}
+
+priv fn cff_glyph(b: [u8], c: Cff, id: u64, x: f64, y: f64, scale: f64, mut p: Path) fails { FontError } {
+    let code = cff_item(b,c.chars,id)?
+    let local = cff_local(b,c,id)?
+    let pen = Type2Pen { left: x, baseline: y, scale }
+    let args = [0.0f64;48]
+    let calls = [Table {};10]
+    let depth = 0u64
+    let n = 0u64
+    let hints = 0u64
+    let width = true
+    let open = false
+    // The stack depth alone cannot bound a chain of repeated calls.
+    for step in 0..65536u64 {
+        if code.start >= code.end { fail FontError.Malformed }
+        let op = b[code.start]
+        code.start += 1
+        if op == 28 || op >= 32 {
+            if n >= 48 { fail FontError.Limit }
+            args[n] = cff_number(b[..code.end],mut code.start,op)?
+            n += 1
+            continue
+        }
+        if op == 10 || op == 29 {
+            if n == 0 || depth == 10 { fail FontError.Malformed }
+            n -= 1
+            let index = if op == 10 { local } else { c.globals }
+            let bias = if index.count < 1240 { 107.0 } else if index.count < 33900 { 1131.0 } else { 32768.0 }
+            calls[depth] = code
+            depth += 1
+            code = cff_item(b,index,cff_uint(args[n]+bias)?)?
+            continue
+        }
+        if op == 11 {
+            if depth == 0 { fail FontError.Malformed }
+            depth -= 1
+            code = calls[depth]
+            continue
+        }
+        if op == 14 {
+            if n != 0 && !(width && n == 1) { fail FontError.Unsupported }
+            if open { p.close() }
+            return
+        }
+        if op == 1 || op == 3 || op == 18 || op == 23 || op == 19 || op == 20 {
+            if (open && (n != 0 || (op != 19 && op != 20))) || (!width && n%2 != 0) { fail FontError.Malformed }
+            hints += n/2
+            if hints > 96 { fail FontError.Limit }
+            if op == 19 || op == 20 {
+                code.start += (hints+7)/8
+                if code.start > code.end { fail FontError.Malformed }
+            }
+        } else if op == 4 || op == 21 || op == 22 {
+            // Optional width precedes the first stack-clearing operator.
+            // OpenType advances always come from hmtx.
+            let need = if op == 21 { 2u64 } else { 1u64 }
+            if n != need && !(width && n == need+1) { fail FontError.Malformed }
+            if open { p.close() }
+            if op != 4 { pen.x += args[n-need] }
+            if op != 22 { pen.y += args[n-1] }
+            p.move_to(x+pen.x*scale,y-pen.y*scale)
+            open = true
+        } else {
+            if !open { fail FontError.Malformed }
+            if op == 12 {
+                if code.start >= code.end { fail FontError.Malformed }
+                type2_flex(mut p,mut pen,b[code.start],args[..n])?
+                code.start += 1
+            } else { type2_draw(mut p,mut pen,op,args[..n])? }
+        }
+        width = false
+        n = 0
+    }
+    fail FontError.Limit
+}

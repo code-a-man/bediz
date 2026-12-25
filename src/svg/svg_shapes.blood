@@ -1,0 +1,122 @@
+namespace bediz
+
+priv fn shape_color(value: str) -> u32 fails { InvalidSvg } {
+    if value == "none" { return 0 }
+    let .Some(p) = svg.parse_color(value,svg.Span { start: 0,end: value.len() }) else { fail InvalidSvg {} }
+    (p.r.to_u32()<<24)|(p.g.to_u32()<<16)|(p.b.to_u32()<<8)|p.a.to_u32()
+}
+
+priv fn svg_stroke(mut c: Canvas, path: Path, color: u32, width: f64) fails { InvalidSvg } {
+    let m = c.state.matrix
+    let .Some(alpha) = hairline_width(m,width) else {
+        c.stroke_path(path,color,Stroke { width,miter_limit: 4.0 })
+        return
+    }
+    let ink = (color&0xffffff00)|scale_byte(color&255,weight(alpha))
+    let points: Vec<Point> = []
+    let budget = 1048576u64
+    for part in path.contours {
+        let cubics = for curve in part.curves {
+            if !(curve.bend is .Cubic { first: _,second: _ }) { break false }
+        } else { part.curves.len() > 0 }
+        if cubics {
+            let k = 0u64
+            let prev = browser_point(m,part.points[0])
+            for i in 1..part.points.len() {
+                let end = browser_point(m,part.points[i])
+                if k < part.curves.len() && part.curves[k].index == i {
+                    if part.curves[k].bend is .Cubic { first,second } {
+                        hairline_cubic(mut c.surface,prev,browser_point(m,first),browser_point(m,second),end,ink,mut budget)?
+                    }
+                    k += 1
+                } else { grid_hairline(mut c.surface,prev,end,ink) }
+                prev = end
+            }
+            if part.closed { grid_hairline(mut c.surface,prev,browser_point(m,part.points[0]),ink) }
+            continue
+        }
+        points.clear()
+        flatten(part,flatness(m),mut points,budget)
+        if points.len() > budget { fail InvalidSvg {} }
+        budget -= points.len()
+        if part.closed { points.push(part.points[0]) }
+        for i in 1..points.len() {
+            hairline_segment(mut c.surface,map_point(m,points[i-1]),map_point(m,points[i]),ink)
+        }
+    }
+}
+
+// Simple solid shapes share Canvas device coverage. Leave styling, units,
+// transforms and nested geometry to the full Blood SVG reader.
+priv fn svg_shapes(bytes: [u8], vp: svg.Viewport, mut dst: svg.Canvas) fails { InvalidSvg } {
+    let events: Vec<SvgEvent> = []
+    let _ = svg_scan(bytes,true,mut events,.System)?
+    if events.len()*vp.width*vp.height > 67108864 { fail InvalidSvg {} }
+    let .Ok(c) = try Canvas.new(vp.width.to_u32(),vp.height.to_u32(),0,false,.Browser) else { fail InvalidSvg {} }
+    c.set_transform(ramp_matrix(vp.root_tf))
+    for e in events {
+        if e.tag == "" { continue }
+        for i in 0..e.attrs.len()/2 {
+            let key = e.attrs[2*i]
+            if key == "id" || key == "xmlns" { continue }
+            if e.tag == "svg" && (key == "width" || key == "height" || key == "viewBox" || key == "preserveAspectRatio") { continue }
+            if e.tag != "svg" && key == "fill" { continue }
+            if e.tag == "polygon" && key == "points" { continue }
+            if e.tag != "svg" && e.tag != "rect" && (key == "stroke" || key == "stroke-width") { continue }
+            if e.tag == "path" && key == "d" { continue }
+            if e.tag == "line" && (key == "x1" || key == "y1" || key == "x2" || key == "y2") { continue }
+            if e.tag == "rect" && (key == "x" || key == "y" || key == "width" || key == "height") { continue }
+            if (e.tag == "circle" || e.tag == "ellipse") && (key == "cx" || key == "cy") { continue }
+            if e.tag == "circle" && key == "r" { continue }
+            if e.tag == "ellipse" && (key == "rx" || key == "ry") { continue }
+            fail InvalidSvg {}
+        }
+        if e.tag == "svg" { continue }
+        let color = shape_color(field(e,"fill","black"))?
+        if e.tag == "path" || e.tag == "line" || e.tag == "polygon" {
+            let path = if e.tag == "path" { Path.from_svg(field(e,"d")) }
+            else if e.tag == "polygon" {
+                let points = field(e,"points")
+                for k in 0..points.len() {
+                    let byte = points.byte(k)
+                    if std.text.is_ascii_alpha(byte) && byte != 'e' && byte != 'E' { fail InvalidSvg {} }
+                }
+                Path.from_svg("M${points}Z")
+            } else {
+                let line = Path.new()
+                line.move_to(ramp_number(e,"x1",0.0)?,ramp_number(e,"y1",0.0)?)
+                line.line_to(ramp_number(e,"x2",0.0)?,ramp_number(e,"y2",0.0)?)
+                move line
+            }
+            if e.tag != "line" && color&255 != 0 { c.fill_path(path,color,.NonZero) }
+            let stroke = shape_color(field(e,"stroke","none"))?
+            let width = ramp_number(e,"stroke-width",1.0)?
+            if stroke&255 != 0 && width > 0.0 { svg_stroke(mut c,path,stroke,width)? }
+            continue
+        }
+        if e.tag == "rect" {
+            if color&255 == 0 { continue }
+            let w = ramp_number(e,"width",0.0)?
+            let h = ramp_number(e,"height",0.0)?
+            if w <= 0.0 || h <= 0.0 { continue }
+            c.fill_rect(ramp_number(e,"x",0.0)?,ramp_number(e,"y",0.0)?,w,h,color)
+        } else {
+            let rx = ramp_number(e,if e.tag == "circle" { "r" } else { "rx" },-1.0)?
+            let ry = if e.tag == "circle" { rx } else { ramp_number(e,"ry",-1.0)? }
+            if rx < 0.0 || ry < 0.0 { fail InvalidSvg {} }
+            if rx == 0.0 || ry == 0.0 { continue }
+            let path = Path.new()
+            let x = ramp_number(e,"cx",0.0)?
+            let y = ramp_number(e,"cy",0.0)?
+            if (try path.ellipse(x,y,rx,ry,0.0,0.0,2.0*std.f64.PI,false)) is .Err(_) { fail InvalidSvg {} }
+            path.close()
+            if color&255 != 0 { c.fill_path(path,color,.NonZero) }
+            let stroke = shape_color(field(e,"stroke","none"))?
+            let width = ramp_number(e,"stroke-width",1.0)?
+            if stroke&255 != 0 && width > 0.0 { svg_stroke(mut c,path,stroke,width)? }
+        }
+    }
+    for i in 0..c.surface.pixels.len() {
+        std.bytes.store_u32_be_slice(mut dst.pixels,i*4,c.surface.pixels[i])
+    }
+}

@@ -1,0 +1,65 @@
+namespace bediz
+
+test "SVG path data preserves complete segments and the current point on errors" {
+    for suffix in ["X 7 1", "L3", "L3. 1", "L,7 1", "L3e 5", "L30,,5", "L1e39 0", "A5 5 0 2 1 0 0"] {
+        let p = Path.from_svg("M1 2H6 $suffix")
+        assert p.contours.len() == 1 && p.contours[0].points.len() == 2
+        assert current(p).x == 6.0 && current(p).y == 2.0
+    }
+    for data in ["", " L5 1", "M,1 2", "M1\x002", "M1 2", "M1\x0b2"] {
+        let p = Path.from_svg(data)
+        assert p.contours.len() == 0
+    }
+}
+
+test "SVG path numbers, shorthand, implicit repetition and contour closure" {
+    assert Path.from_svg("m1,2 3-1v2h-3z m5 5 l2 0").to_svg() == "M1 2L4 1L4 3L1 3L1 2ZM6 7L8 7"
+    assert Path.from_svg("M\t.5\n+.2e1 L1.65 0").to_svg() == "M0.5 2L1.6500001 0"
+    assert Path.from_svg("M0 0Q3 6 6 0t6 0").to_svg() == "M0 0Q3 6 6 0Q9 -6 12 0"
+    assert Path.from_svg("M0 0C2 3 4 5 6 7s2 3 9 9").to_svg() == "M0 0C2 3 4 5 6 7C8 9 8 10 15 16"
+    assert Path.from_svg("M1 1H4Z 1 2").to_svg() == "M1 1L4 1L1 1Z"
+}
+
+test "SVG path arcs scale radii and keep endpoints and sweep when serialized" {
+    let c = Canvas.new(64, 64)?
+    for data in ["M10 32A20 20 0 0150 32Z", "m10 32a-5 -5 0 1 1 40 0z"] {
+        let p = Path.from_svg(data)
+        assert c.is_point_in_path(p, 30.0, 14.0, .NonZero)
+        assert !c.is_point_in_path(p, 30.0, 34.0, .NonZero)
+        assert p.to_svg() == "M10 32A20 20 0 0 1 50 32L10 32Z"
+    }
+    assert Path.from_svg("M2 3A5 6 0 0 0 2 3a0 6 0 0 1 4 5").to_svg() == "M2 3L6 8"
+    for flags in ["00", "01", "10", "11"] {
+        let p = Path.from_svg("M16 32A24 15 23 ${flags}42 31Z")
+        let copy = Path.from_svg(p.to_svg())
+        let .Arc { center, rx, ry, rotation, start, sweep } = p.contours[0].curves[0].bend else { assert false; return }
+        let (sin, cos) = rotation.sin_cos()
+        let a = polar(center, rx, ry, start, sin, cos)
+        let b = polar(center, rx, ry, start+sweep, sin, cos)
+        assert (a.x-16.0).abs() < 1.0e-8 && (a.y-32.0).abs() < 1.0e-8
+        assert (b.x-42.0).abs() < 1.0e-8 && (b.y-31.0).abs() < 1.0e-8
+        assert (sweep.abs() > std.f64.PI) == (flags.byte(0) == '1')
+        assert (sweep > 0.0) == (flags.byte(1) == '1')
+        assert copy.to_svg() == p.to_svg()
+    }
+    let circle = Path.new()
+    circle.circle(30.0, 32.0, 20.0)?
+    let copy = Path.from_svg(circle.to_svg())
+    assert c.is_point_in_path(copy, 30.0, 32.0, .NonZero)
+    assert !c.is_point_in_path(copy, 9.0, 32.0, .NonZero)
+}
+
+test "SVG path raster uses Canvas float bounds without losing query geometry" {
+    for n in ["8e37", "8.6e37", "1e38"] {
+        let c = Canvas.new(8, 8)?
+        let p = Path.from_svg("M1 1H${n}V5H1Z")
+        assert c.is_point_in_path(p, 3.0, 3.0, .NonZero)
+        c.fill_path(p, 0xffffffff, .NonZero)
+        assert (c.pixel(3, 3) != 0) == (n == "8e37")
+    }
+}
+
+test "SVG scalars keep eight significant digits after float conversion" {
+    let p = Path.from_svg("M8 50H92C96.4183 50 100 53.5817 100 58")
+    assert p.to_svg() == "M8 50L92 50C96.418297 50 100 53.581699 100 58"
+}

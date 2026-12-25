@@ -1,0 +1,76 @@
+namespace bediz
+
+test "SVG export keeps shapes, alpha and transforms in the vector document" {
+    let c = Canvas.new(1,1)?
+    let svg = SvgDocument.new(20,10,2)
+    c.translate(3.0,4.0)
+    let path = Path.from_svg("M1 2H5V7Z")
+    svg.path(c,path,Paint.solid(0x0000ff80),.EvenOdd)?
+    let text = svg.finish()
+    assert text == "<?xml version=\"1.0\" encoding=\"utf-8\" ?><svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"20\" height=\"10\"><path fill=\"blue\" fill-opacity=\"0.50196081\" transform=\"translate(3 4)\" d=\"M1 2L5 2L5 7L1 2Z\" fill-rule=\"evenodd\"/></svg>"
+}
+
+test "SVG export relative verbs use the previous endpoint for all controls" {
+    let p = Path.from_svg("M2 3L4 4Q5 0 9 4C10 5 12 9 14 16ZM5 5H7")
+    assert p.to_svg(true) == "m2 3l2 1q1 -4 5 0c1 1 3 5 5 12l-12 -13Zm3 2l2 0"
+}
+
+test "SVG export escapes document text and attributes" {
+    assert svg_escape("A<&>\"'Ü") == "A&lt;&amp;&gt;&quot;&apos;Ü"
+}
+
+test "SVG export expands the stroke before applying the pattern matrix" {
+    let c = Canvas.new(1,1)?
+    c.scale(2.0,1.0)
+    let doc = SvgDocument.new(100,80,2)
+    let tile = Surface.new(4,4,0xfb8029ff)?
+    let paint = Paint.pattern(move tile,.Both,Matrix { a:2.0,d:2.0 })
+    let style = SvgStyle { stroke:.Some(Stroke { width:4.0 }) }
+    let p = Path.new()
+    p.rect(10.0,10.0,30.0,30.0)
+    let original = p.to_svg()
+    doc.path(c,p,paint,.NonZero,style)?
+    assert p.to_svg() == original
+    let xml = doc.finish()
+    assert xml.contains("transform=\"scale(4 2)\" d=\"M4 4L21 4L21 21L4 21L4 4ZM6 6L6 19L19 19L19 6L6 6Z\"")
+}
+
+test "SVG export intersects a non-repeating tile with the local geometry" {
+    let c = Canvas.new(1,1)?
+    let doc = SvgDocument.new(100,80,2)
+    let tile = Surface.new(4,4,0x80ffffff)?
+    let paint = Paint.pattern(move tile,.None,Matrix { a:2.0,d:3.0,e:1.0,f:5.0 })
+    doc.rect(c,30.0,20.0,7.0,4.0,paint)?
+    doc.rect(c,3.0,2.0,17.0,40.0,paint)?
+    let xml = doc.finish()
+    assert xml.contains("d=\"M3 5L9 5L9 17L3 17L3 5Z\"")
+    assert !xml.contains("pattern_2")
+    assert xml.contains("</g></svg>")
+}
+
+test "SVG export shades soft gradient shadows with source alpha" {
+    let c = Canvas.new(1,1)?
+    let doc = SvgDocument.new(160,80,2)
+    c.set_shadow(Shadow { offset_y:25.0,color:0x0000ff80 })
+    let p = Paint.linear(10.0,0.0,110.0,0.0)
+    p.add_stop(0.0,0xff000000)?
+    p.add_stop(1.0,0xff0000ff)?
+    doc.rect(c,10.0,10.0,100.0,20.0,p)?
+    let xml = doc.finish()
+    assert xml.contains("flood-color=\"blue\" flood-opacity=\"0.50196081\"")
+    assert xml.contains("in2=\"SourceAlpha\"")
+    assert xml.contains("transform=\"translate(0 25)\"")
+}
+
+test "Canvas arc export shares quadratic endpoints and preserves imported SVG arcs" {
+    let p = Path.new()
+    p.arc(12.0,12.0,10.0,0.0,std.f64.PI*0.5,false)?
+    let encoded = p.to_canvas_svg()
+    assert std.text.starts_with(encoded,"M22 12Q")
+    assert std.text.ends_with(encoded," 12 22")
+    let relative = Path.from_svg(p.to_canvas_svg(true))
+    let (_,box) = relative.bounds()
+    assert (box[0]-12.0).abs() < 0.001 && (box[3]-22.0).abs() < 0.001
+    let imported = Path.from_svg("M22 12A10 10 0 0 1 12 22")
+    assert imported.to_canvas_svg() == imported.to_svg()
+}

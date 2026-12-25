@@ -1,0 +1,65 @@
+namespace addon
+
+priv fn paint_color(v: f64, p3: bool) -> u32 {
+    if p3 { bediz.srgb_to_p3(v.to_u32()) } else { v.to_u32() }
+}
+
+// A packed RGBA word, or the coordinate count followed by coordinates
+// and (offset, RGBA) pairs. Each draw owns its stop list.
+priv fn paint(input: Inputs, p3: bool, a: [f64], glyphs: bool = false) -> bediz.Paint needs { Node, std.Unsafe } fails {
+    Invalid, bediz.InvalidStop, bediz.InvalidRadius, image.Error
+} {
+    if a.len() == 1 { return bediz.Paint.solid(paint_color(a[0], p3)) }
+    // Zero coordinates identifies a pattern, followed by its resource,
+    // dimensions, repetition mode and the transform at draw time.
+    if (a.len() == 11 || a.len() == 12) && a[0] == 0.0 {
+        let modes = [bediz.Repeat.Both, .X, .Y, .None]
+        let index = a[4].to_u64()
+        if index >= modes.len() { fail Invalid {} }
+        let src = image_surface(input, a[1..4])?
+        let m = bediz.Matrix { a: a[5], b: a[6], c: a[7], d: a[8], e: a[9], f: a[10] }
+        let brush = bediz.Paint.pattern(move src, modes[index], m, glyphs)
+        if a.len() == 12 && a[11] != 0.0 {
+            brush.set_mip_mode(if a[11] == 1.0 { bediz.MipMode.Nearest }
+                else if a[11] == 2.0 { bediz.MipMode.Linear } else { bediz.MipMode.Decoded })
+        }
+        return move brush
+    }
+    if a.len() < 4 { fail Invalid {} }
+    let n = a[0].to_u32().to_u64()
+    if n+1 > a.len() || (a.len()-n-1)%2 != 0 { fail Invalid {} }
+    let p = match n {
+        3 => bediz.Paint.conic(a[1], a[2], a[3]),
+        4 => bediz.Paint.linear(a[1], a[2], a[3], a[4]),
+        6 => bediz.Paint.radial(a[1], a[2], a[3], a[4], a[5], a[6])?,
+        _ => fail Invalid {}
+    }
+    p.set_dither(true)
+    p.set_gradient_p3(p3)
+    let i = n+1
+    while i < a.len() {
+        p.add_stop(a[i], a[i+1].to_u32())?
+        i += 2
+    }
+    p
+}
+
+priv fn pen(a: [f64]) -> bediz.Stroke fails { Invalid } {
+    if a.len() < 6 || a[5].to_u32().to_u64()+6 > a.len() { fail Invalid {} }
+    let caps = [bediz.Cap.Butt, .Round, .Square]
+    let joins = [bediz.Join.Miter, .Round, .Bevel]
+    let cap = a[1].to_u32().to_u64()
+    let join = a[2].to_u32().to_u64()
+    if cap >= 3 || join >= 3 { fail Invalid {} }
+    bediz.Stroke { width: a[0], cap: caps[cap], join: joins[join], miter_limit: a[3] }
+}
+
+priv fn stroke(mut c: bediz.Canvas, input: Inputs, p3: bool, path: bediz.Path, a: [f64], glyphs: bool = false) needs { Node, std.Unsafe } fails {
+    Invalid, bediz.DashError, bediz.InvalidStop, bediz.InvalidRadius, image.Error
+} {
+    let style = pen(a)?
+    let end = 6+a[5].to_u32().to_u64()
+    let p = paint(input, p3, a[end..a.len()], glyphs)?
+    if end == 6 { c.stroke_paint(path, p, style) }
+    else { c.stroke_dashed_paint(path, p, style, a[6..end], a[4])? }
+}

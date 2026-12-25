@@ -1,0 +1,214 @@
+namespace bediz
+
+// A font can expose several kern features for different scripts. Prefer
+// the Latin default language system when resolving the Latin run.
+priv fn script_kern(b: [u8], features: u64, tag: u64) -> Option<u64> fails { FontError } {
+    let scripts = word(b,4)?
+    if scripts == 0 { return .None }
+    for i in 0..word(b,scripts)? {
+        let rec = scripts+2+6*i
+        if dword(b,rec)? != tag { continue }
+        let script = scripts+word(b,rec+4)?
+        let offset = word(b,script)?
+        if offset == 0 { break }
+        let lang = script+offset
+        for j in 0..word(b,lang+4)? {
+            let idx = word(b,lang+6+2*j)?
+            if idx < word(b,features)? && dword(b,features+2+6*idx)? == 0x6b65726e { return .Some(idx) }
+        }
+        break
+    }
+    .None
+}
+
+// Horizontal 'kern' feature. Preserve lookup order and use only the first
+// matching subtable of each lookup, including explicit zero adjustments.
+priv fn kern_lookups(b: [u8]) -> Vec<u64> fails { FontError } {
+    let out: Vec<u64> = []
+    if b.len() == 0 { return out }
+    let features = word(b, 6)?
+    let lookups = word(b, 8)?
+    let n = word(b, lookups)?
+    let latin = script_kern(b,features,0x6c61746e)?
+    for i in 0..word(b, features)? {
+        if latin is .Some(index) && index != i { continue }
+        let rec = features+2+6*i
+        if dword(b, rec)? != 0x6b65726e { continue }
+        let feature = features+word(b, rec+4)?
+        let count = word(b, feature+2)?
+        if count > 256 { fail FontError.Limit }
+        for j in 0..count {
+            let idx = word(b, feature+4+j*2)?
+            if idx >= n { fail FontError.Malformed }
+            let off = lookups+word(b, lookups+2+idx*2)?
+            let kind = word(b,off)?
+            if kind == 2 || kind == 9 {
+                if word(b, off+4)? > 1024 { fail FontError.Limit }
+                out.push(off)
+            }
+        }
+        break
+    }
+    out
+}
+
+// Both Coverage and ClassDef format 2 use sorted inclusive ranges.
+priv fn range_value(b: [u8], off: u64, id: u64, coverage: bool) -> u64 fails { FontError } {
+    let format = word(b, off)?
+    if format == 1 && !coverage {
+        let start = word(b, off+2)?
+        let count = word(b, off+4)?
+        if id < start || id >= start+count { return 0 }
+        return word(b, off+6+2*(id-start))?
+    }
+    if format != 1 && format != 2 { fail FontError.Malformed }
+    let stride = if format == 1 { 2u64 } else { 6u64 }
+    let lo = 0u64
+    let hi = word(b, off+2)?
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let at = off+4+stride*mid
+        let first = word(b, at)?
+        let last = if format == 1 { first } else { word(b, at+2)? }
+        if id < first { hi = mid }
+        else if id > last { lo = mid+1 }
+        else {
+            if format == 1 { return mid }
+            let value = word(b, at+4)?
+            return if coverage { value+id-first } else { value }
+        }
+    }
+    if coverage { std.u64.MAX } else { 0u64 }
+}
+
+priv fn pair_value(f: Font, b: [u8], base: u64, pos: u64, size: u64) -> f64 fails { FontError } {
+    let value = signed_word(b,pos)?.to_f64()
+    if size == 4 && f.instance.end != 0 {
+        let offset = word(b,pos+2)?
+        let dev = base+offset
+        if offset != 0 && word(b,dev+4)? == 0x8000 {
+            value += pair_variation(f,word(b,dev)?,word(b,dev+2)?)?
+        }
+    }
+    value
+}
+
+priv fn pair_adjust(f: Font, b: [u8], off: u64, left: u64, right: u64) -> Option<f64> fails { FontError } {
+    let fields = word(b,off+4)?
+    if (fields != 4 && fields != 68) || word(b,off+6)? != 0 { return .None }
+    let size = if fields == 68 { 4u64 } else { 2u64 }
+    let index = range_value(b, off+word(b, off+2)?, left, true)?
+    if index == std.u64.MAX { return .None }
+    let format = word(b, off)?
+    if format == 1 {
+        if index >= word(b, off+8)? { fail FontError.Malformed }
+        let set = off+word(b, off+10+2*index)?
+        let lo = 0u64
+        let hi = word(b, set)?
+        while lo < hi {
+            let mid = (lo+hi)/2
+            let at = set+2+(2+size)*mid
+            let glyph = word(b, at)?
+            if glyph < right { lo = mid+1 }
+            else if glyph > right { hi = mid }
+            else { return .Some(pair_value(f,b,set,at+2,size)?) }
+        }
+    } else if format == 2 {
+        let a = range_value(b, off+word(b, off+8)?, left, false)?
+        let d = range_value(b, off+word(b, off+10)?, right, false)?
+        let cols = word(b, off+14)?
+        if a >= word(b, off+12)? || d >= cols { fail FontError.Malformed }
+        return .Some(pair_value(f,b,off,off+16+size*(a*cols+d),size)?)
+    }
+    .None
+}
+
+priv fn kerning(f: Font, left: u64, right: u64) -> f64 fails { FontError } {
+    if f.pairs.len() != 0 {
+        return legacy_adjust(f.bytes.view_of()[f.legacy.start..f.legacy.end],f.pairs.view_of(),left,right)?.to_f64()
+    }
+    let b = f.bytes.view_of()[f.gpos.start..f.gpos.end]
+    let total = 0.0f64
+    for lookup in f.kern {
+        let extension = word(b,lookup)? == 9
+        for i in 0..word(b, lookup+4)? {
+            let off = lookup+word(b, lookup+6+2*i)?
+            if extension {
+                if word(b,off)? != 1 || word(b,off+2)? != 2 { continue }
+                off += dword(b,off+4)?
+            }
+            if pair_adjust(f,b, off, left, right)? is .Some(delta) {
+                total += delta
+                break
+            }
+        }
+    }
+    total
+}
+
+// The low bits mark an OpenType format 0 override (1) or an Apple
+// format 2 class table (2). The remaining bits hold the byte offset.
+priv fn legacy_pairs(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if b.len() < 4 { return out }
+    let apple = std.bytes.load_u32_be(b,0) == 65536
+    if apple && b.len() < 8 { return out }
+    if !apple && std.bytes.load_u16_be(b,0) != 0 { return out }
+    let n = if apple { std.bytes.load_u32_be(b,4).to_u64() } else { std.bytes.load_u16_be(b,2).to_u64() }
+    let pos = if apple { 8u64 } else { 4u64 }
+    let head = if apple { 8u64 } else { 6u64 }
+    for _ in 0..std.num.min(n,256) {
+        if pos+head > b.len() { break }
+        let len = if apple { std.bytes.load_u32_be(b,pos).to_u64() } else { std.bytes.load_u16_be(b,pos+2).to_u64() }
+        if len < head || pos+len > b.len() { break }
+        let flags = std.bytes.load_u16_be(b,pos+4)
+        let at = pos+head
+        pos += len
+        if apple && flags == 2 && at+8 <= pos {
+            out.push((at-8)*4+2)
+            continue
+        }
+        if (if apple { flags != 0 } else { flags != 1 && flags != 9 }) || at+8 > pos { continue }
+        let count = std.bytes.load_u16_be(b,at).to_u64()
+        if at+8+6*count <= pos { out.push(at*4+if flags == 9 { 1u64 } else { 0u64 }) }
+    }
+    out
+}
+
+priv fn apple_class(b: [u8], at: u64, id: u64, fallback: u64) -> u64 fails { FontError } {
+    let first = word(b,at)?
+    if id < first || id-first >= word(b,at+2)? { return fallback }
+    word(b,at+4+2*(id-first))?
+}
+
+priv fn legacy_adjust(b: [u8], tables: [u64], left: u64, right: u64) -> i64 fails { FontError } {
+    let key = left*65536+right
+    let total = 0i64
+    for entry in tables {
+        let start = entry/4
+        if entry%4 == 2 {
+            let end = start+dword(b,start)?
+            if end > b.len() { fail FontError.Malformed }
+            let table = b[start..end]
+            let row = apple_class(table,word(table,10)?,left,word(table,14)?)?
+            let column = apple_class(table,word(table,12)?,right,0)?
+            total += signed_word(table,row+column)?
+            continue
+        }
+        let lo = 0u64
+        let hi = word(b,start)?
+        while lo < hi {
+            let mid = (lo+hi)/2
+            let at = start+8+mid*6
+            let pair = dword(b,at)?
+            if pair < key { lo = mid+1 }
+            else if pair > key { hi = mid }
+            else {
+                if entry%2 == 1 { total = 0 }
+                total += signed_word(b,at+4)?
+                break
+            }
+        }
+    }
+    total
+}

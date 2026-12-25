@@ -1,0 +1,41 @@
+namespace bediz
+
+test "GIF keeps straight colors, transparent holes and quantizes large palettes" {
+    let c = Canvas.new(32,32)?
+    c.put_pixel(1,0,0x14c86440)
+    let exact = Surface.decode(c.gif()?)?
+    assert exact.pixel(0,0) == 0 && exact.pixel(1,0) == 0x14c764ff
+    for y in 0..32i64 {
+        for x in 1..32i64 {
+            c.put_pixel(x,y,(x.to_u32()<<27) | (y.to_u32()<<19) | 255)
+        }
+    }
+    let reduced = Surface.decode(c.gif()?)?
+    for y in 0..32i64 {
+        assert reduced.pixel(0,y) == 0
+        for x in 1..32i64 {
+            let p = reduced.pixel(x,y)
+            assert (p & 65535) == 255
+            assert ((p >> 24).to_i64()-x*8).abs() <= 16
+            assert (((p >> 16) & 255).to_i64()-y*8).abs() <= 16
+        }
+    }
+}
+
+test "export bytes match scalar premultiplied, straight and black matte pixels" {
+    for width in 1..26u32 {
+        let c = Canvas.new(width,3)?
+        for i in 0..c.surface.pixels.len() {
+            c.surface.pixels[i] = premul(0x3eb67900 | ((i*47)%256).to_u32(),255)
+        }
+        let raw = c.data()
+        let black = rgba(c.surface,true)
+        let color = rgba(c.surface,false)
+        for i in 0..c.surface.pixels.len() {
+            let p = c.surface.pixels[i]
+            assert std.bytes.load_u32_be(raw,i*4) == p
+            assert std.bytes.load_u32_be(black.pixels,i*4) == (p | 255)
+            assert std.bytes.load_u32_be(color.pixels,i*4) == straight(p)
+        }
+    }
+}

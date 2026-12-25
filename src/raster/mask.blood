@@ -1,0 +1,403 @@
+namespace bediz
+
+// Device-space A8 coverage. Only the clipped bounding rectangle is stored.
+priv struct Mask {
+    x0: u64 = 0, y0: u64 = 0, x1: u64 = 0, y1: u64 = 0
+    tie: bool = false, grid_blend: bool = false
+    bytes: Vec<u8>
+}
+
+priv fn new_mask(r: Rect, glyph: bool) -> Mask {
+    let x0 = r.left.to_u64()
+    let y0 = r.top.to_u64()
+    let x1 = r.right.ceil().to_u64()
+    let y1 = r.bottom.ceil().to_u64()
+    let pitch = if glyph { x1-x0+1 } else { x1-x0 }
+    Mask { x0, y0, x1, y1, bytes: Vec.filled<u8>(pitch*(y1-y0), 0) }
+}
+
+priv fn coverage(mask: Mask, x: u64, y: u64) -> u32 {
+    if x < mask.x0 || x >= mask.x1 || y < mask.y0 || y >= mask.y1 { return 0 }
+    mask.bytes[(y-mask.y0)*(mask.x1-mask.x0)+x-mask.x0].to_u32()
+}
+
+priv fn full_rect(c: Canvas) -> Rect {
+    Rect { left: 0.0, top: 0.0, right: c.surface.width.to_f64(), bottom: c.surface.height.to_f64() }
+}
+
+// Integral of sqrt(1 - x*x) from 0 to x in the unit disk.
+priv fn disk_area(x: f64) -> f64 {
+    (x*(1.0-x*x).sqrt()+x.asin())*0.5
+}
+
+// A full ellipse centered on a pixel boundary has four identical quadrants.
+// Fill the interior spans, integrating the ellipse only in boundary pixels.
+priv fn ellipse_clip(c: Canvas, path: Path) -> Option<Mask> {
+    if path.contours.len() != 1 { return .None }
+    let part = path.contours[0]
+    if part.points.len() != 2 || part.curves.len() != 1 { return .None }
+    let .Arc { center, rx, ry, rotation, start: _, sweep } = part.curves[0].bend else { return .None }
+    let m = c.state.matrix
+    if sweep.abs() != 2.0*std.f64.PI || m.b != 0.0 || m.c != 0.0 || (rotation != 0.0 && rx != ry) { return .None }
+    let p = map_point(m, center)
+    let w = rx*m.a.abs()
+    let h = ry*m.d.abs()
+    if !(w > 0.0 && h > 0.0 && p.x == p.x.floor() && p.y == p.y.floor() &&
+        p.x >= w && p.y >= h && p.x+w <= c.surface.width.to_f64() &&
+        p.y+h <= c.surface.height.to_f64()) { return .None }
+    let radius = w.ceil().to_u64()
+    let rows = h.ceil().to_u64()
+    let cx = p.x.to_u64()
+    let cy = p.y.to_u64()
+    let pitch = 2*radius
+    let bytes = Vec.filled<u8>(pitch*2*rows, 0)
+    for j in 0..rows {
+        let y = j.to_f64()
+        let a = y/h
+        let b = std.num.min(1.0,(y+1.0)/h)
+        let inner = w*(1.0-b*b).sqrt()
+        let outer = w*(1.0-a*a).sqrt()
+        let full = inner.floor().to_u64()
+        let upper = (rows-j-1)*pitch+radius
+        let lower = (rows+j)*pitch+radius
+        for i in 0..2*full {
+            bytes[upper-full+i] = 255
+            bytes[lower-full+i] = 255
+        }
+        let x0 = inner
+        let previous = disk_area(x0/w)
+        for i in full..outer.ceil().to_u64() {
+            let x1 = std.num.min((i+1).to_f64(),outer)
+            let next = disk_area(x1/w)
+            let alpha = weight((x0-i.to_f64()) + w*h*(next-previous) - y*(x1-x0)).to_u8()
+            bytes[upper+i] = alpha
+            bytes[upper-i-1] = alpha
+            bytes[lower+i] = alpha
+            bytes[lower-i-1] = alpha
+            x0 = x1
+            previous = next
+        }
+    }
+    .Some(Mask { x0: cx-radius, x1: cx+radius, y0: cy-rows, y1: cy+rows, bytes: move bytes })
+}
+
+pub fn Canvas.clip_path(mut c: Canvas, path: Path, rule: FillRule) {
+    let mask = Mask { bytes: [] }
+    let matrix = c.state.matrix
+    if !grid_ellipse(mut c,path,matrix,.UnclippedMask,true,mut mask) { mask = ellipse_clip(c,path) ?? Mask { bytes: [] } }
+    if mask.bytes.len() == 0 {
+        let m = c.state.matrix
+        raster(mut c, path, rule, m, .UnclippedMask, mut mask)
+    }
+    let n = c.masks.len()
+    if n > 0 {
+        for y in mask.y0..mask.y1 {
+            for x in mask.x0..mask.x1 {
+                let i = (y-mask.y0)*(mask.x1-mask.x0)+x-mask.x0
+                mask.bytes[i] = scale_byte(mask.bytes[i].to_u32(), coverage(c.masks[n-1], x, y)).to_u8()
+            }
+        }
+        // Only a saved state can still refer to the previous intersection.
+        if c.stack.len() == 0 || c.stack[c.stack.len()-1].masks < n {
+            c.masks.truncate(n-1)
+        }
+    }
+    c.masks.push(move mask)
+    c.state.masks = c.masks.len()
+}
+
+priv fn direct(c: Canvas, clear: bool) -> bool {
+    c.masks.len() == 0 && (clear || (c.state.op == .SourceOver && c.state.alpha == 255 && !casts_shadow(c) && c.state.filters.len() == 0))
+}
+
+priv fn cacheable_fill(c: Canvas) -> bool {
+    let r = c.state.clip
+    direct(c,false) && c.planes.len() == 0 && r.left == 0.0 && r.top == 0.0 &&
+        r.right == c.surface.width.to_f64() && r.bottom == c.surface.height.to_f64()
+}
+
+// Each row stores its first covered column, two literal A8 lengths and
+// the longest full-coverage run between them. Leave small or noisy masks raw.
+priv fn pack_rows(mask: Mask, mut bytes: Vec<u8>) -> bool {
+    let width = mask.x1-mask.x0
+    let height = mask.y1-mask.y0
+    if width < 24 || width > 65535 { return false }
+    bytes.resize_u8(16+8*height, 0)
+    let data = mask.bytes.view_of()
+    for y in 0..height {
+        let row = data[y*width..(y+1)*width]
+        let x = 0u64
+        let end = width
+        while x < end && row[x] == 0 { x += 1 }
+        while end > x && row[end-1] == 0 { end -= 1 }
+        let start = x
+        let first = x
+        let length = 0u64
+        while x < end {
+            if row[x] != 255 { x += 1; continue }
+            let a = x
+            while x < end && row[x] == 255 { x += 1 }
+            if x-a > length { first = a; length = x-a }
+        }
+        let tail = first+length
+        if bytes.len()+end-start-length >= 16+data.len() { return false }
+        let header = (start<<48) | ((first-start)<<32) | (length<<16) | (end-tail)
+        std.bytes.store_u64_be_slice(mut bytes, 16+8*y, header)
+        bytes.push_bytes(row[start..first])
+        bytes.push_bytes(row[tail..end])
+    }
+    bytes[0] |= 128
+    true
+}
+
+// A host may retain this A8 plane for the identical path, transform,
+// dimensions and fill rule. It contains neither paint nor destination pixels.
+pub fn Canvas.record_fill(mut c: Canvas, path: Path, color: u32, rule: FillRule) -> Vec<u8> {
+    let mask = Mask { bytes: [] }
+    if cacheable_fill(c) {
+        let m = c.state.matrix
+        if !c.browser_coverage || determinant(m) == 0.0 || !grid_polygon(mut c,path,color,rule,true,mut mask) {
+            raster(mut c,path,rule,m,.FillCache,mut mask)
+        }
+    }
+    if mask.bytes.len() == 0 {
+        c.fill_path(path,color,rule)
+        return []
+    }
+    blit_mask(mut c.surface,mask,color)
+    let bytes = Vec.with_capacity<u8>(16+mask.bytes.len())
+    for v in [mask.x0,mask.y0,mask.x1,mask.y1] { bytes.push_u32_be(v.to_u32()) }
+    // Two high bits of x encode packed rows and the edge blend rule.
+    if mask.grid_blend { bytes[0] |= 64 }
+    if !pack_rows(mask, mut bytes) {
+        bytes.truncate(16)
+        bytes.append_copy(mask.bytes)
+    }
+    move bytes
+}
+
+pub fn Canvas.replay_fill(mut c: Canvas, b: [u8], color: u32) -> bool {
+    if b.len() <= 16 || b.len() > 131072+16 || !cacheable_fill(c) { return false }
+    let x = (std.bytes.load_u32_be(b,0)&0x3fffffff).to_u64()
+    let y = std.bytes.load_u32_be(b,4).to_u64()
+    let right = std.bytes.load_u32_be(b,8).to_u64()
+    let bottom = std.bytes.load_u32_be(b,12).to_u64()
+    let w = c.surface.width.to_u64()
+    if right <= x || bottom <= y || right > w || bottom > c.surface.height.to_u64() ||
+        (right-x)*(bottom-y) > 131072 { return false }
+    if b[0] >= 128 { return replay_rows(mut c.surface, b, x, y, right-x, bottom-y, color) }
+    if (right-x)*(bottom-y) != b.len()-16 { return false }
+    let pixels = c.surface.pixels.view_of_mut()
+    for j in y..bottom {
+        let base = 16+(j-y)*(right-x)
+        blit_alpha(mut pixels[j*w+x..j*w+right],b[base..base+(right-x)],color,b[0]&64 != 0)
+    }
+    true
+}
+
+// Validate the entire host buffer before modifying any destination pixel.
+priv fn replay_rows(mut s: Surface, b: [u8], x: u64, y: u64, width: u64, height: u64, color: u32) -> bool {
+    let pos = 16+8*height
+    if pos > b.len() { return false }
+    let size = pos
+    for i in 0..height {
+        let head = std.bytes.load_u64_be(b, 16+8*i)
+        let literals = ((head>>32)&65535)+(head&65535)
+        if (head>>48)+literals+((head>>16)&65535) > width { return false }
+        size += literals
+    }
+    if size != b.len() { return false }
+    for i in 0..height {
+        let head = std.bytes.load_u64_be(b, 16+8*i)
+        let start = x+(head>>48)
+        let before = (head>>32)&65535
+        let full = (head>>16)&65535
+        let after = head&65535
+        let base = (y+i)*s.width.to_u64()+start
+        if before != 0 {
+            blit_alpha(mut s.pixels.slice_mut(base, base+before), b[pos..pos+before], color,b[0]&64 != 0)
+            pos += before
+        }
+        if full != 0 {
+            if (color&255) == 255 {
+                let run = s.pixels.slice_mut(base+before, base+before+full)
+                for pixel in mut run { pixel = color }
+            } else { span(mut s, y+i, start+before, start+before+full, color, 255, false) }
+        }
+        if after != 0 {
+            let at = base+before+full
+            blit_alpha(mut s.pixels.slice_mut(at, at+after), b[pos..pos+after], color,b[0]&64 != 0)
+            pos += after
+        }
+    }
+    true
+}
+
+priv fn paint_path(mut c: Canvas, path: Path, color: u32, rule: FillRule, clear: bool) {
+    let mask = Mask { bytes: [] }
+    let m = c.state.matrix
+    if direct(c, clear) {
+        if c.browser_coverage && !clear && determinant(m) != 0.0 && grid_polygon(mut c,path,color,rule,false,mut mask) { return }
+        raster(mut c, path, rule, m, .Surface { color, clear }, mut mask)
+        return
+    }
+    composite_path(mut c, path, rule, Paint.solid(color), clear)
+}
+
+@derive(Copy)
+priv enum SourceKind { Pixels, Glyphs, Image, Solid(u32), Gradient, Clear }
+
+priv fn composite_path(mut c: Canvas, path: Path, rule: FillRule, paint: Paint, clear: bool) {
+    let kind = if clear { SourceKind.Clear } else if paint.shader is .Solid(color) { SourceKind.Solid(color) } else { SourceKind.Gradient }
+    composite_source(mut c, path, rule, kind, { u, v, alpha, x, y =>
+        premul(sample(paint, u, v, x, y), alpha)
+    })
+}
+
+priv fn composite_source(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind,
+                         shade: (f64, f64, u32, u64, u64) -> u32) {
+    let m = c.state.matrix
+    let det = determinant(m)
+    if det == 0.0 { return }
+    let clear = kind is .Clear || c.state.op == .Clear
+    let wide = !clear && unbounded(c.state.op)
+    if !clear && (c.state.filters.len() > 0 || (casts_shadow(c) && c.state.shadow.blur > 2.0*MAX_BOX_SIGMA)) {
+        draw_filtered(mut c, path, rule, kind, shade)
+        if c.opaque { restore_opaque(mut c,path,kind) }
+        return
+    }
+    if !clear && casts_shadow(c) {
+        // A sharp shadow of an opaque fill is a second draw translated in
+        // device space. Both passes must use the same edge and clip rules.
+        let shadow = c.state.shadow
+        let ink = if kind is .Solid(color) { color } else { 0u32 }
+        if ink&255 == 255 && c.state.alpha == 255 && shadow.blur*0.5 <= 0.03 && c.state.op == .SourceOver {
+            c.state.shadow = Shadow {}
+            c.state.matrix.e += shadow.offset_x
+            c.state.matrix.f += shadow.offset_y
+            c.fill_path(path,shadow.color,rule)
+            c.state.matrix = m
+            c.fill_path(path,ink,rule)
+            c.state.shadow = shadow
+            return
+        }
+        cast_shadow(mut c, path, rule, kind, shade)
+        if kind is .Solid(color) && c.state.op == .SourceOver && c.state.alpha == 255 && c.masks.len() == 0 {
+            let unused = Mask { bytes: [] }
+            raster(mut c, path, rule, m, .Surface { color, clear: false }, mut unused)
+            return
+        }
+    }
+    let shape = Mask { bytes: [] }
+    if !c.browser_coverage || !grid_polygon(mut c,path,0,rule,true,mut shape) || shape.bytes.len() == 0 {
+        raster(mut c, path, rule, m, if wide { .UnclippedMask } else { .ClippedMask }, mut shape)
+    }
+    composite_mask(mut c,path,kind,shape,shade)
+}
+
+priv fn composite_mask(mut c: Canvas, path: Path, kind: SourceKind, shape: Mask,
+                       shade: (f64, f64, u32, u64, u64) -> u32) {
+    let m = c.state.matrix
+    let det = determinant(m)
+    let clear = kind is .Clear || c.state.op == .Clear
+    let wide = !clear && unbounded(c.state.op)
+    let clip_area = Mask { bytes: [] }
+    if wide {
+        // Capture rectangular and rotated clips independently of source bounds.
+        let rect = Path.new()
+        rect.rect(0.0, 0.0, c.surface.width.to_f64(), c.surface.height.to_f64())
+        raster(mut c, rect, .NonZero, Matrix {}, .ClippedMask, mut clip_area)
+    }
+    let x0 = if wide { clip_area.x0 } else { shape.x0 }
+    let x1 = if wide { clip_area.x1 } else { shape.x1 }
+    let y0 = if wide { clip_area.y0 } else { shape.y0 }
+    let y1 = if wide { clip_area.y1 } else { shape.y1 }
+    let n = c.masks.len()
+    for y in y0..y1 {
+        let next = x0
+        while next < x1 {
+            let x = next
+            next += 1
+            let a = coverage(shape, x, y)
+            if a == 0 && !wide { continue }
+            let clip = if n == 0 { 255u32 } else { coverage(c.masks[n-1], x, y) }
+            if wide { clip = scale_byte(clip, coverage(clip_area, x, y)) }
+            if clip == 0 { continue }
+            let i = y*c.surface.width.to_u64()+x
+            if a == 255 && clip == 255 && kind is .Solid(color) && float_mode(c.state.op) {
+                while next < x1 && coverage(shape,next,y) == 255 &&
+                    (n == 0 || coverage(c.masks[n-1],next,y) == 255) { next += 1 }
+                let pixels = c.surface.pixels.view_of_mut()
+                solid_float_row(mut pixels[i..i+(next-x)],color,c.state.opacity,c.state.op)
+                continue
+            }
+            let dst = c.surface.pixels[i]
+            c.surface.pixels[i] = if clear {
+                let erased = scale_pixel(dst, 255-a)
+                if clip == 255 { erased } else { scale_pixel(erased, clip)+scale_pixel(dst, 255-clip) }
+            } else {
+                let px = x.to_f64()+0.5-m.e
+                let py = y.to_f64()+0.5-m.f
+                let src = if a == 0 { 0u32 } else {
+                    shade((m.d*px-m.c*py)/det, (m.a*py-m.b*px)/det, scale_byte(a, c.state.alpha), x, y)
+                }
+                if c.opaque && c.state.op == .Copy {
+                    // Copy first clears the clip to opaque black.
+                    masked_composite(src+(255-a),dst,.Copy,clip)
+                } else if kind is .Gradient && clip != 255 && c.state.op == .SourceOver {
+                    composite(scale_pixel(src, clip), dst, .SourceOver)
+                } else { masked_composite(src, dst, c.state.op, clip) }
+            }
+        }
+    }
+    if c.opaque { restore_opaque(mut c,path,kind) }
+}
+
+priv fn blit_alpha(mut pixels: [u32], bytes: [u8], color: u32, grid: bool = false) {
+    if grid && color&255 == 255 {
+        for i in 0..bytes.len() {
+            let a = bytes[i].to_u32()
+            if a != 0 { pixels[i] = if a == 255 { color } else { grid_over(pixels[i],color,a) } }
+        }
+        return
+    }
+    let width = bytes.len()
+    // Four independent A8 samples. Round alpha before multiplying RGB,
+    // just as premul does in the scalar tail.
+    let j = 0u64
+    while j+4 <= width {
+        if j+8 <= width {
+            let group = std.bytes.load_u64_le(bytes,j)
+            if group == 0 { j += 8; continue }
+            // A flat mask often covers a flat backdrop. Blend once for
+            // each run, checking both halves before replacing any pixels.
+            if group == (group & 255)*0x0101010101010101u64 {
+                let src = premul(color,(group & 255).to_u32())
+                let keep = 255-(src&255)
+                let first = pixels[j]
+                let value = word4(src+scale_pixel(first,keep))
+                let start = j
+                while j+8 <= width && std.bytes.load_u64_le(bytes,j) == group {
+                    if keep != 0 && (std.simd.u32x8.load_slice(pixels,j) != first).bitmask() != 0 { break }
+                    std.simd.u32x4.store_slice(value,mut pixels,j)
+                    std.simd.u32x4.store_slice(value,mut pixels,j+4)
+                    j += 8
+                }
+                if j > start { continue }
+            }
+        }
+        let a = std.simd.u32x4.from_array([bytes[j].to_u32(), bytes[j+1].to_u32(),
+            bytes[j+2].to_u32(), bytes[j+3].to_u32()])
+        let d = std.simd.u32x4.load_slice(pixels, j)
+        let p = over4(color, a, d)
+        std.simd.u32x4.store_slice(p, mut pixels, j)
+        j += 4
+    }
+    for j in j..width {
+        let a = bytes[j].to_u32()
+        if a == 0 { continue }
+        let p = premul(color, a)
+        if (p & 255) == 255 { pixels[j] = p }
+        else { pixels[j] = p + scale_pixel(pixels[j], 255-(p & 255)) }
+    }
+}

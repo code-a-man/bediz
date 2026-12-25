@@ -1,0 +1,150 @@
+namespace bediz
+
+@derive(Copy, Eq)
+pub enum SvgFontMetrics { System, Portable }
+
+// CSS reference 96 dpi and a 16 px initial font size.
+priv fn svg_unit(unit_name: str, metrics: SvgFontMetrics) -> f64 {
+    match unit_name {
+        "" | "px" => 1.0f64,
+        "pt" => 96.0/72.0,
+        "pc" | "em" | "rem" | "ic" | "ric" => 16.0,
+        "in" => 96.0,
+        "mm" => 96.0/25.4,
+        "cm" => 96.0/2.54,
+        "q" => 96.0/101.6,
+        // At 16 px, portable uses Times New Roman OS/2 heights. System
+        // uses the Times x glyph bounds and cap height on macOS.
+        "ex" | "rex" => 16.0*(if metrics == .Portable { 916.0f64 } else { 919.0f64 })/2048.0,
+        "cap" | "rcap" => 16.0*(if metrics == .Portable { 1356.0f64 } else { 1355.0f64 })/2048.0,
+        "ch" | "rch" => 8.0,
+        "lh" | "rlh" => 18.0,
+        "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax" | "svw" | "svh" | "svi" | "svb" | "svmin" | "svmax" |
+        "lvw" | "lvh" | "lvi" | "lvb" | "lvmin" | "lvmax" | "dvw" | "dvh" | "dvi" | "dvb" | "dvmin" | "dvmax" |
+        "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" => 0.0,
+        _ => -1.0
+    }
+}
+
+@derive(Copy)
+priv struct SvgTerm { n: f64, length: bool = false }
+
+@derive(Copy)
+priv struct SvgMath { metrics: SvgFontMetrics, i: u64 = 0, base: f64 = 0.0, absolute: bool = false, percent: bool = false }
+
+priv fn svg_word(s: str, mut i: u64) -> str {
+    let start = i
+    while svg_byte(s,i) >= 'a' && svg_byte(s,i) <= 'z' { i += 1 }
+    let bytes: [u8] = s
+    let .Ok(name) = try std.text.from_utf8_slice(bytes[start..i]) else { return "" }
+    name
+}
+
+priv fn svg_term(s: str, mut p: SvgMath, depth: u64) -> SvgTerm fails { InvalidSvg } {
+    if depth > 64 { fail InvalidSvg {} }
+    svg_spaces(s,mut p.i)
+    let c = svg_byte(s,p.i)
+    let negative = c == '-' && svg_byte(s,p.i+1) == 'i'
+    if negative { p.i += 1 }
+    let name = svg_word(s,mut p.i)
+    if negative && name != "infinity" { fail InvalidSvg {} }
+    if svg_byte(s,p.i) == '(' {
+        if name != "calc" && name != "min" && name != "max" && name != "clamp" &&
+            !(name == "" && depth > 0) { fail InvalidSvg {} }
+        p.i += 1
+        let v = svg_expr(s,mut p,depth+1,false)?
+        let low = v.n
+        let count = 1u64
+        while svg_byte(s,p.i) == ',' {
+            p.i += 1
+            let arg = svg_expr(s,mut p,depth+1,false)?
+            if arg.length != v.length { fail InvalidSvg {} }
+            count += 1
+            if name == "min" { v.n = std.num.min(v.n,arg.n) }
+            else if name == "max" { v.n = std.num.max(v.n,arg.n) }
+            else if name == "clamp" && count == 2 { v.n = arg.n }
+            else if name == "clamp" && count == 3 { v.n = std.num.max(low,std.num.min(v.n,arg.n)) }
+            else { fail InvalidSvg {} }
+        }
+        if svg_byte(s,p.i) != ')' || (name == "clamp" && count != 3) { fail InvalidSvg {} }
+        p.i += 1
+        return v
+    }
+    if depth == 0 { fail InvalidSvg {} }
+    if name != "" {
+        let n = match name {
+            "e" => 2.718281828459045f64,
+            "pi" => 3.141592653589793,
+            "infinity" => std.f64.from_bits(0x7ff0000000000000),
+            "nan" => std.f64.from_bits(0x7ff8000000000000),
+            _ => fail InvalidSvg {}
+        }
+        return SvgTerm { n: if negative { -n } else { n } }
+    }
+    let .Some(n) = svg_number(s,mut p.i,false) else { fail InvalidSvg {} }
+    if svg_byte(s,p.i) == '%' {
+        p.i += 1
+        p.percent = true
+        return SvgTerm { n: n*0.01*p.base, length: true }
+    }
+    let unit = svg_word(s,mut p.i)
+    if unit == "" { return SvgTerm { n } }
+    let scale = svg_unit(unit,p.metrics)
+    if scale < 0.0 { fail InvalidSvg {} }
+    p.absolute = true
+    SvgTerm { n: n*scale, length: true }
+}
+
+// Products bind more tightly. Only binary + and - require surrounding spaces.
+priv fn svg_expr(s: str, mut p: SvgMath, depth: u64, product: bool) -> SvgTerm fails { InvalidSvg } {
+    let v = if product { svg_term(s,mut p,depth)? } else { svg_expr(s,mut p,depth,true)? }
+    loop {
+        let end = p.i
+        svg_spaces(s,mut p.i)
+        let op = svg_byte(s,p.i)
+        if product {
+            if op != '*' && op != '/' { p.i = end; break }
+            p.i += 1
+            let b = svg_term(s,mut p,depth)?
+            if b.length && (v.length || op == '/') { fail InvalidSvg {} }
+            v.length = v.length || b.length
+            v.n = if op == '*' { v.n*b.n } else { v.n/b.n }
+        } else {
+            if op != '+' && op != '-' { break }
+            if end == p.i { fail InvalidSvg {} }
+            p.i += 1
+            let start = p.i
+            svg_spaces(s,mut p.i)
+            if p.i == start { fail InvalidSvg {} }
+            let b = svg_expr(s,mut p,depth,true)?
+            if v.length != b.length { fail InvalidSvg {} }
+            v.n = if op == '+' { v.n+b.n } else { v.n-b.n }
+        }
+    }
+    v
+}
+
+priv fn intrinsic_length(value: str, metrics: SvgFontMetrics = .System) -> f64 {
+    let s = std.text.ascii_lower_str(std.text.trim(value))
+    if svg_byte(s,0) < 'a' {
+        let i = 0u64
+        let .Some(n) = svg_number(s,mut i,false) else { return -1.0 }
+        let scale = svg_unit(svg_word(s,mut i),metrics)
+        if scale < 0.0 || i != s.len() { return -1.0 }
+        return std.num.clamp(n*scale,0.0,33554428.0)
+    }
+    let p = SvgMath { metrics }
+    let .Ok(first) = try svg_term(s,mut p,0) else { return -1.0 }
+    if p.i != s.len() || (first.length && !p.absolute) { return -1.0 }
+    // A mixed percentage resolves against the expression evaluated at zero.
+    // Re-read only these expressions so no syntax tree needs to be retained.
+    let n = first.n
+    if p.percent {
+        p.base = n
+        p.i = 0
+        let .Ok(second) = try svg_term(s,mut p,0) else { return -1.0 }
+        n = second.n
+    }
+    if n != n { return 0.0 }
+    std.num.clamp(n,0.0,33554432.0)
+}

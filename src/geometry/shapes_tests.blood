@@ -1,0 +1,66 @@
+namespace bediz
+
+test "rotated ellipse preserves area, axis orientation and winding" {
+    let c = Canvas.new(80, 80)?
+    let p = Path.new()
+    p.ellipse(40.0, 40.0, 30.0, 12.0, std.f64.PI/2.0, 0.0, std.f64.PI*2.0, false)?
+    c.fill_path(p, 0xffffffff, .NonZero)
+    assert c.pixel(40, 15) == 0xffffffff && c.pixel(15, 40) == 0
+    let sum = 0u64
+    for px in c.surface.pixels { sum += (px & 255).to_u64() }
+    assert (sum.to_f64()/255.0 - 360.0*std.f64.PI).abs() < 6.0
+    p.move_to(40.0, 55.0)
+    p.ellipse(40.0, 40.0, 15.0, 6.0, std.f64.PI/2.0, 0.0, -std.f64.PI*2.0, true)?
+    c.clear_rect(0.0, 0.0, 80.0, 80.0)
+    c.fill_path(p, 0xffffffff, .NonZero)
+    assert c.pixel(40, 40) == 0 && c.pixel(40, 15) == 0xffffffff
+    assert (try p.ellipse(0.0, 0.0, -1.0, 2.0, 0.0, 0.0, 1.0, false)).is_err()
+}
+
+test "arcTo connects tangent points in both directions and handles degenerate corners" {
+    for sign in [-1.0f64, 1.0] {
+        let p = Path.new()
+        p.arc_to(2.0, 12.0, 20.0, 12.0, 3.0)?
+        assert current(p).x == 2.0
+        p.arc_to(22.0, 12.0, 22.0, 12.0+sign*10.0, 5.0)?
+        assert (current(p).x-22.0).abs() < 1.0e-8
+        assert (current(p).y-(12.0+sign*5.0)).abs() < 1.0e-8
+        let c = Canvas.new(28, 26)?
+        c.stroke_path(p, 0xffffffff, Stroke { width: 2.0 })
+        assert c.pixel(15, 12) != 0 && c.pixel(22, 12) == 0
+        assert c.pixel(20, if sign > 0.0 { 13 } else { 10 }) != 0
+    }
+    let p = Path.new()
+    p.move_to(0.0, 3.0)
+    p.arc_to(4.0, 3.0, 7.0, 3.0, 2.0)?
+    p.arc_to(8.0, 3.0, 8.0, 10.0, 0.0)?
+    assert current(p).x == 8.0 && p.contours[0].curves.len() == 0
+    assert (try p.arc_to(9.0, 3.0, 12.0, 5.0, -2.0)).is_err()
+}
+
+test "roundRect expands corner shorthand and mirrors radii with negative dimensions" {
+    let p = Path.new()
+    let r = Corner { x: 10.0, y: 6.0 }
+    let square = Corner { x: 0.0, y: 0.0 }
+    p.round_rect(2.0, 2.0, 28.0, 18.0, [r, square])?
+    p.round_rect(62.0, 2.0, -28.0, 18.0, [r, square, r, square])?
+    let c = Canvas.new(64, 22)?
+    c.fill_path(p, 0xffffffff, .NonZero)
+    assert c.pixel(2, 2) == 0 && c.pixel(29, 2) == 0xffffffff
+    for y in 0..22i64 {
+        for x in 0..32i64 { assert c.pixel(x, y) == c.pixel(63-x, y) }
+    }
+}
+
+test "oversized corners shrink proportionally and invalid radii leave the path alone" {
+    let p = Path.new()
+    let big = Corner { x: 80.0, y: 80.0 }
+    assert (try p.round_rect(0.0, 0.0, 20.0, 20.0, [])).is_err()
+    assert (try p.round_rect(0.0, 0.0, 20.0, 20.0, [Corner { x: -1.0, y: 2.0 }])).is_err()
+    assert p.contours.len() == 0
+    p.round_rect(0.0, 0.0, 20.0, 20.0, [big])?
+    let c = Canvas.new(20, 20)?
+    c.fill_path(p, 0xffffffff, .NonZero)
+    assert c.pixel(0, 0) == 0 && c.pixel(9, 1) == 0xffffffff
+    assert c.pixel(10, 10) == 0xffffffff && c.pixel(19, 19) == 0
+}

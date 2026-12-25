@@ -1,0 +1,245 @@
+namespace bediz
+
+@derive(Copy)
+priv enum Target { Surface { color: u32, clear: bool }, ClippedMask, UnclippedMask, FillCache, Glyph, LayerMask { bounds: Rect } }
+
+// Canvas leaves headroom for intermediate float32 products in device space.
+// Keep the original coordinates available to hit tests and serialization.
+@inline
+priv fn drawable_point(p: Point) -> bool {
+    let limit = std.f32.MAX.to_f64()*0.25
+    p.x.abs() <= limit && p.y.abs() <= limit
+}
+
+priv fn raster(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, target: Target, mut mask: Mask) {
+    let unused: Vec<u8> = []
+    raster_bands(mut c,path,rule,m,target,mut mask,false,mut unused)
+}
+
+priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, target: Target, mut mask: Mask,
+                     collect: bool, mut bands: Vec<u8>) {
+    let (color, clear, capture, clipped) = match target {
+        .Surface { color, clear } => (color, clear, false, true),
+        .ClippedMask => (0u32, false, true, true),
+        .FillCache => (0u32, false, true, true),
+        .Glyph => (0u32, false, true, false),
+        .LayerMask { bounds: _ } => (0u32, false, true, false),
+        .UnclippedMask => (0u32, false, true, false)
+    }
+    if determinant(m) == 0.0 { return }
+    if c.browser_coverage && !clear && !collect && !(target is .Glyph) && !(target is .LayerMask { bounds: _ }) &&
+        grid_ellipse(mut c,path,m,target,false,mut mask) { return }
+    let clip = if target is .LayerMask { bounds } { bounds } else if clipped { c.state.clip } else { full_rect(c) }
+    let left = clip.right
+    let right = clip.left
+    let top = clip.bottom
+    let bottom = clip.top
+    let edges: Vec<Edge> = []
+    let mapped: Vec<Point> = []
+    let tmp: Vec<Point> = []
+    // Limit the pairwise bounds check. Mask targets need a single coverage plane.
+    let separate = !capture && path.contours.len() > 1 && path.contours.len() <= 256
+    let starts = Vec.with_capacity<u64>(if separate { path.contours.len()+1 } else { 0u64 })
+    let tolerance = flatness(m)
+    let identity = m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 && m.e == 0.0 && m.f == 0.0
+    let rectangle = false
+    for contour in path.contours {
+        // Straight paths already in device space can be scanned in place.
+        let points = if identity && contour.curves.len() == 0 && (!clipped || c.planes.len() == 0) {
+            contour.points.view_of()
+        } else {
+            mapped.clear()
+            if contour.curves.len() == 0 {
+                for point in contour.points { mapped.push(map_point(m, point)) }
+            } else {
+                flatten(contour, tolerance, mut mapped)
+                for point in mut mapped { point = map_point(m, point) }
+            }
+            if clipped { for plane in c.planes { cut_polygon(mut mapped, mut tmp, plane) } }
+            mapped.view_of()
+        }
+        if points.len() < 3 { continue }
+        if path.contours.len() == 1 && points.len() == 4 {
+            if target is .FillCache { return }
+            if !capture {
+                let p = points
+                rectangle = (p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y)
+                    || (p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x)
+            }
+        }
+        if path.contours.len() == 1 && points.len() >= 128 && !(target is .Glyph) &&
+            paint_ribbon(mut c.surface, mut mask, points, clip, capture, color, clear) { return }
+        if path.contours.len() == 1 { edges.reserve(points.len()) }
+        if separate { starts.push(edges.len()) }
+        let a = points[points.len()-1]
+        for b in points {
+            if !drawable_point(b) { return }
+            left = std.num.min(left, b.x)
+            right = std.num.max(right, b.x)
+            top = std.num.min(top, b.y)
+            bottom = std.num.max(bottom, b.y)
+            if a.y < b.y { edges.push(Edge { a, b, winding: 1 }) }
+            if a.y > b.y { edges.push(Edge { a: b, b: a, winding: -1 }) }
+            a = b
+        }
+    }
+    let record = collect && left > 0.0 && right < clip.right && top > 0.0 && bottom < clip.bottom &&
+        right-left < 96.0 && bottom-top < 128.0 && right > left && bottom > top
+    if record {
+        bands.push_u64_be(left.to_bits())
+        bands.push_u64_be(right.to_bits())
+    }
+    left = std.num.max(left, clip.left)
+    right = std.num.min(right, clip.right)
+    top = std.num.max(top, clip.top)
+    bottom = std.num.min(bottom, clip.bottom)
+    if left >= right || top >= bottom { return }
+    let bounds = Rect { left, right, top, bottom }
+    if target is .FillCache {
+        // Keep the original rounding order for independent small contours.
+        // Reject large bounds before allocating a mask.
+        if (right.ceil()-left.floor())*(bottom.ceil()-top.floor()) > 131072.0 ||
+            (path.contours.len() > 1 && edges.len() <= 32*path.contours.len()) { return }
+    }
+    // A single closed rectangle has no winding ambiguity. Use the same
+    // clipped bounds as the general path, including fractional edges.
+    if capture { mask = new_mask(bounds, target is .Glyph) }
+    if !capture && rectangle {
+        draw_rect(mut c.surface, bounds, color, clear)
+        return
+    }
+    if separate && starts.len() > 1 {
+        starts.push(edges.len())
+        if paint_separate(mut c.surface, edges.view_of(), starts.view_of(), bounds, rule, color, clear) { return }
+    }
+    let x0 = left.to_u64()
+    let row = Vec.filled<f64>(right.ceil().to_u64()-x0, 0.0)
+    let hits: Vec<Hit> = []
+    let active: Vec<Edge> = []
+    let cursor: u64 = 0
+    let indexed = edges.len() > 32 || (!capture && edges.len() > 2 && bottom-top >= 8.0)
+    if indexed {
+        edges.sort_by { a, b =>
+            if a.a.y < b.a.y { .Less } else if a.a.y > b.a.y { .Greater } else { .Equal }
+        }
+    }
+    let next_y = top.to_u64()
+    let stop_y = bottom.ceil().to_u64()
+    while next_y < stop_y {
+        let y = next_y
+        next_y += 1
+        let y0 = std.num.max(y.to_f64(), top)
+        let y1 = std.num.min((y+1).to_f64(), bottom)
+        if indexed {
+            // Sweep to the next edge start, even inside a pixel. Dense
+            // polylines can have thousands of vertices on the same row.
+            let at = y0
+            let pending = false
+            while at < y1 {
+                let kept = 0u64
+                for j in 0..active.len() {
+                    let e = active[j]
+                    if e.b.y > at { active[kept] = e; kept += 1 }
+                }
+                active.truncate(kept)
+                while cursor < edges.len() && edges[cursor].a.y <= at {
+                    if edges[cursor].b.y > at { active.push(edges[cursor]) }
+                    cursor += 1
+                }
+                let event = if cursor < edges.len() { std.num.min(bottom, edges[cursor].a.y) } else { bottom }
+                let until = std.num.min(y1,event)
+                if active.len() != 0 {
+                    if at == y0 && until == y1 && !(target is .Glyph) {
+                        if active.len() == 2 {
+                            let done = direct_rows(mut c.surface, mut mask, target, active.view_of(), bounds, y, event)
+                            if done > y { next_y = done; break }
+                        } else if active.len() <= 32 && direct_spans(mut c.surface, target, bounds, y,
+                                   active.view_of(), mut hits, rule, mut mask) { break }
+                    }
+                    scan_bands(mut row, x0, bounds, active.view_of(), mut hits, rule, at, until,record,mut bands)
+                    pending = true
+                }
+                at = until
+            }
+            if !pending { continue }
+        } else {
+            if edges.len() == 2 && !capture {
+                let done = direct_rows(mut c.surface, mut mask, target, edges.view_of(), bounds, y, bottom)
+                if done > y { next_y = done; continue }
+            }
+            scan_bands(mut row, x0, bounds, edges.view_of(), mut hits, rule, y0, y1,record,mut bands)
+        }
+        if capture {
+            store_row(mut mask,mut row,y,target is .Glyph)
+            continue
+        }
+        let buf = row.view_of_mut()
+        flush_row(mut c.surface, mut buf, y, x0, color, clear)
+    }
+}
+
+priv fn flush_row(mut surface: Surface, mut row: [f64], y: u64, x0: u64, color: u32, clear: bool) {
+    let i: u64 = 0
+    while i < row.len() {
+        // Blend sloped edges four pixels at a time. Keep long constant runs as spans.
+        if i+4 <= row.len() && row[i] != row[i+1] && !clear {
+            let a = std.simd.u32x4.from_array([weight(row[i]), weight(row[i+1]), weight(row[i+2]), weight(row[i+3])])
+            std.simd.f64x4.store_slice(std.simd.f64x4.splat(0.0), mut row, i)
+            let pos = y*surface.width.to_u64()+x0+i
+            let pixels = surface.pixels.view_of_mut()
+            let d = std.simd.u32x4.load_slice(pixels, pos)
+            std.simd.u32x4.store_slice(over4(color, a, d), mut pixels, pos)
+            i += 4
+            continue
+        }
+        let start = i
+        let coverage = row[i]
+        row[i] = 0.0
+        i += 1
+        while i+4 <= row.len() && (std.simd.f64x4.load_slice(row, i) == coverage).bitmask() == 15 {
+            std.simd.f64x4.store_slice(std.simd.f64x4.splat(0.0), mut row, i)
+            i += 4
+        }
+        while i < row.len() && row[i] == coverage {
+            row[i] = 0.0
+            i += 1
+        }
+        span(mut surface, y, x0+start, x0+i, color, weight(coverage), clear)
+    }
+}
+
+priv fn store_row(mut mask: Mask, mut row: Vec<f64>, y: u64, glyph: bool) {
+    let base = (y-mask.y0)*row.len()
+    let buf = row.view_of_mut()
+    let bytes = mask.bytes.view_of_mut()
+    if glyph {
+        // One byte per row after the A8 plane. Count empty columns
+        // before rounding, so even sub-1/255 ink remains protected.
+        let first = 0u64
+        let last = 0u64
+        let limit = std.num.min(buf.len(), 15u64)
+        while first < limit && buf[first] == 0.0 { first += 1 }
+        while last < limit && buf[buf.len()-1-last] == 0.0 { last += 1 }
+        bytes[bytes.len()-(mask.y1-y)] = ((first << 4) | last).to_u8()
+    }
+    let j = 0u64
+    while j < buf.len() {
+        if j+4 <= buf.len() {
+            let pixels = std.simd.f64x4.load_slice(buf, j)
+            if (pixels == 0.0).bitmask() == 15 { j += 4; continue }
+            if (pixels >= 1.0).bitmask() == 15 {
+                std.bytes.store_u32_le_slice(mut bytes, base+j, 0xffffffff)
+                std.simd.f64x4.store_slice(std.simd.f64x4.splat(0.0), mut buf, j)
+                j += 4
+                continue
+            }
+        }
+        let w = weight(buf[j])
+        if glyph && (buf[j]*255.0-w.to_f64()).abs() >= 0.499999999 {
+            mask.tie = true
+        }
+        bytes[base+j] = w.to_u8()
+        buf[j] = 0.0
+        j += 1
+    }
+}

@@ -1,0 +1,303 @@
+namespace bediz
+
+@derive(Copy)
+pub struct InvalidSvg {}
+
+pub struct SvgImage {
+    priv width: f64 = -1.0
+    priv height: f64 = -1.0
+    priv view: ImageRect = ImageRect { x: 0.0, y: 0.0, w: -1.0, h: -1.0 }
+    priv align_x: f64 = 0.5
+    priv align_y: f64 = 0.5
+    priv radial: bool = false
+    priv shapes: bool = false
+    priv stretch: bool = false
+    priv slice: bool = false
+    priv clips: SvgClips = SvgClips { layers: [], defs: [], masks: [] }
+}
+
+priv fn svg_view(s: str) -> Option<ImageRect> {
+    let values = [0.0f64;4]
+    let i = 0u64
+    svg_spaces(s,mut i)
+    for k in 0..4u64 {
+        let .Some(v) = svg_number(s,mut i,false) else { return .None }
+        values[k] = v
+        let end = i
+        svg_spaces(s,mut i)
+        if k < 3 {
+            if svg_byte(s,i) == ',' { i += 1; svg_spaces(s,mut i) }
+            else if end == i { return .None }
+        }
+    }
+    if i != s.len() || values[2] < 0.0 || values[3] < 0.0 { return .None }
+    .Some(ImageRect { x: values[0], y: values[1], w: values[2], h: values[3] })
+}
+
+priv fn svg_root(token: xml.Token, buf: [u8], metrics: SvgFontMetrics) -> SvgImage {
+    let doc = SvgImage {}
+    if token.attr(buf,"width") is .Some(a) { doc.width = intrinsic_length(a.value(buf),metrics) }
+    if token.attr(buf,"height") is .Some(a) { doc.height = intrinsic_length(a.value(buf),metrics) }
+    if token.attr(buf,"viewBox") is .Some(a) {
+        if svg_view(a.value(buf)) is .Some(v) { doc.view = v }
+    }
+    if token.attr(buf,"preserveAspectRatio") is .Some(a) {
+        let words = std.text.split_whitespace(a.value(buf))
+        if words.len() > 0 {
+            let align = words[0]
+            doc.stretch = align == "none"
+            doc.slice = words.len() > 1 && words[1] == "slice"
+            if std.text.starts_with(align,"xMin") { doc.align_x = 0.0 }
+            if std.text.starts_with(align,"xMax") { doc.align_x = 1.0 }
+            if std.text.ends_with(align,"YMin") { doc.align_y = 0.0 }
+            if std.text.ends_with(align,"YMax") { doc.align_y = 1.0 }
+        }
+    }
+    doc
+}
+
+// Validate the whole XML document before retaining it for deferred draws.
+// Offsets in the scanner remain stable because there is only one push.
+pub fn SvgImage.parse(bytes: [u8], metrics: SvgFontMetrics = .System) -> SvgImage fails { InvalidSvg } {
+    let items: Vec<SvgEvent> = []
+    svg_scan(bytes,false,mut items,metrics)?
+}
+
+priv fn svg_scan(bytes: [u8], collect: bool, mut items: Vec<SvgEvent>, metrics: SvgFontMetrics) -> SvgImage fails { InvalidSvg } {
+    if bytes.len() > 16777216 { fail InvalidSvg {} }
+    let scan = xml.Scanner.new()
+    let bom = bytes.len() >= 3 && std.bytes.eq(bytes[0..3],[239,187,191])
+    scan.push(bytes[if bom { 3u64 } else { 0u64 }..bytes.len()])
+    scan.finish()
+    let clips = SvgClips { layers: [], defs: [], masks: [], bom: if bom { 3u64 } else { 0u64 } }
+    let stack: Vec<xml.Token> = []
+    let root: Option<SvgImage> = .None
+    let radial = false
+    let shapes = true
+    let events = 0u64
+    loop {
+        let .Ok(step) = try scan.next() else { fail InvalidSvg {} }
+        let .Token { token } = step else { break }
+        let buf = scan.buffer()
+        events += 1
+        if events > 262144 || token.attr_count > 4096 { fail InvalidSvg {} }
+        if collect { svg_event(token,buf,mut items,metrics)? }
+        if token.kind is .StartTag || token.kind is .EmptyTag {
+            if stack.len() == 0 {
+                if root is .Some(_) || !token.named(buf,"svg") { fail InvalidSvg {} }
+                root = .Some(svg_root(token,buf,metrics))
+            } else if stack.len() > 1 || !(token.named(buf,"rect") || token.named(buf,"circle") || token.named(buf,"ellipse") ||
+                token.named(buf,"line") || token.named(buf,"path") || token.named(buf,"polygon")) {
+                shapes = false
+            }
+            if token.named(buf,"radialGradient") { radial = true }
+            if stack.len() >= 256 { fail InvalidSvg {} }
+            if token.kind is .StartTag { stack.push(token) }
+            else if !collect { svg_part(mut clips,buf,stack.len(),token,token) }
+        } else if token.kind is .EndTag {
+            let .Ok(open) = try stack.pop() else { fail InvalidSvg {} }
+            if !std.bytes.eq(open.qualified(buf),token.qualified(buf)) { fail InvalidSvg {} }
+            if !collect { svg_part(mut clips,buf,stack.len(),open,token) }
+        } else if stack.len() == 0 && token.kind is .Text {
+            for b in token.content(buf) {
+                if b != 32 && b != 9 && b != 10 && b != 13 { fail InvalidSvg {} }
+            }
+        }
+    }
+    if stack.len() != 0 { fail InvalidSvg {} }
+    let .Some(doc) = root else { fail InvalidSvg {} }
+    doc.radial = radial
+    doc.shapes = shapes
+    doc.clips = move clips
+    move doc
+}
+
+pub fn SvgImage.size(doc: SvgImage, fallback_w: u32, fallback_h: u32) -> (u32,u32) {
+    let w = doc.width
+    let h = doc.height
+    let fw = fallback_w.to_f64()
+    let fh = fallback_h.to_f64()
+    if w < 0.0 || h < 0.0 {
+        if doc.stretch { w = fw; h = fh }
+        else if doc.view.w > 0.0 && doc.view.h > 0.0 {
+            let ratio = doc.view.w/doc.view.h
+            if w >= 0.0 { h = w/ratio }
+            else if h >= 0.0 { w = h*ratio }
+            else { w = std.num.min(fw,fh*ratio); h = std.num.min(fh,fw/ratio) }
+        } else {
+            if w < 0.0 { w = fw }
+            if h < 0.0 { h = fh }
+        }
+    }
+    ((std.num.min(w,33554432.0)+0.5).to_u32(),(std.num.min(h,33554432.0)+0.5).to_u32())
+}
+
+// The embedding viewport sets percentage lengths. Its transform to device
+// pixels is independent of the document's own preserveAspectRatio transform.
+priv fn svg_raster(bytes: [u8], doc: SvgImage, w: u32, h: u32, device: svg.Transform,
+                   width: u32, height: u32, browser: bool = false) -> svg.Canvas fails { InvalidSvg } {
+    if width.to_u64()*height.to_u64() > image.DEFAULT_MAX_PIXELS { fail InvalidSvg {} }
+    let .Ok(canvas) = try svg.canvas_try_new(width.to_u64(),height.to_u64()) else { fail InvalidSvg {} }
+    let view = doc.view
+    if view.w == 0.0 || view.h == 0.0 { return move canvas }
+    let ref_w = w.to_f64()
+    let ref_h = h.to_f64()
+    let root = device
+    if view.w > 0.0 {
+        let sx = ref_w/view.w
+        let sy = ref_h/view.h
+        if !doc.stretch {
+            sx = if doc.slice { std.num.max(sx,sy) } else { std.num.min(sx,sy) }
+            sy = sx
+        }
+        let x = (ref_w-view.w*sx)*doc.align_x-view.x*sx
+        let y = (ref_h-view.h*sy)*doc.align_y-view.y*sy
+        root = svg.tf_mul(device,svg.tf_mul(svg.tf_translate(x,y),svg.tf_scale(sx,sy)))
+        ref_w = view.w
+        ref_h = view.h
+    }
+    if !root.is_finite() { fail InvalidSvg {} }
+    let vp = svg.Viewport { width: width.to_u64(), height: height.to_u64(), root_tf: root, ref_w, ref_h }
+    if doc.clips.layers.len() > 0 && doc.clips.masks.len() > 0 {
+        svg_layers(bytes,doc.clips,vp,mut canvas)?
+        return move canvas
+    }
+    if browser && doc.shapes && bytes.len() <= 65536 {
+        if (try svg_shapes(bytes,vp,mut canvas)) is .Ok(_) { return move canvas }
+    }
+    if doc.radial {
+        if (try gradient_paths(bytes,vp,mut canvas)) is .Ok(_) { return move canvas }
+    }
+    let ctx = svg.svg_context_new()
+    svg.render_svg_into(bytes,vp,0,false,mut canvas,mut ctx)
+    move canvas
+}
+
+pub fn svg_tile(bytes: [u8], w: u32, h: u32, width: u32, height: u32, scale: bool, coverage_mode: CoverageMode = .Continuous) -> Vec<u8> fails { InvalidSvg } {
+    let doc = SvgImage.parse(bytes)?
+    if w == 0 || h == 0 { fail InvalidSvg {} }
+    let device = if scale { svg.tf_scale(width.to_f64()/w.to_f64(),height.to_f64()/h.to_f64()) } else { svg.tf_identity() }
+    let canvas = svg_raster(bytes,doc,w,h,device,width,height,coverage_mode == .Browser)?
+    svg.canvas_into_surface(move canvas).pixels
+}
+
+priv fn svg_outset(mut r: Rect, x: f64, y: f64, sigma: f64) {
+    let support = blur_support(sigma)
+    let other = shadow_input(r,x,y,support+2)
+    r.left = std.num.min(r.left,other.left)
+    r.top = std.num.min(r.top,other.top)
+    r.right = std.num.max(r.right,other.right)
+    r.bottom = std.num.max(r.bottom,other.bottom)
+}
+
+// Rasterize only the part of the transformed viewport needed by the
+// destination and the inputs to its shadows and filters.
+pub fn Canvas.draw_svg(mut c: Canvas, bytes: [u8], args: [f64], p3: bool = false, metrics: SvgFontMetrics = .System) fails { InvalidSvg } {
+    if args.len() != 2 && args.len() != 4 && args.len() != 8 { fail InvalidSvg {} }
+    let doc = SvgImage.parse(bytes,metrics)?
+    let (w,h) = doc.size(c.surface.width,c.surface.height)
+    if w == 0 || h == 0 { return }
+    let src = ImageRect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() }
+    let dst = src
+    if args.len() == 8 {
+        src = normalized(ImageRect { x: args[0], y: args[1], w: args[2], h: args[3] })
+    }
+    let i = if args.len() == 8 { 4u64 } else { 0u64 }
+    dst.x = args[i]
+    dst.y = args[i+1]
+    if args.len() > 2 { dst.w = args[i+2]; dst.h = args[i+3] }
+    else if doc.width > 0.0 && doc.height > 0.0 {
+        // The viewport rounds to pixels, but the destination clip is fractional.
+        dst.w = doc.width
+        dst.h = doc.height
+    }
+    if !valid(src) || !valid(dst) { return }
+    dst = normalized(dst)
+    let x0 = std.num.max(0.0,src.x)
+    let y0 = std.num.max(0.0,src.y)
+    let x1 = std.num.min(w.to_f64(),src.x+src.w)
+    let y1 = std.num.min(h.to_f64(),src.y+src.h)
+    let m = c.state.matrix
+    if x1 <= x0 || y1 <= y0 || determinant(m) == 0.0 { return }
+    let sx = dst.w/src.w
+    let sy = dst.h/src.h
+    let e = dst.x-src.x*sx
+    let f = dst.y-src.y*sy
+    let device = svg.Transform { a: m.a*sx, b: m.b*sx, c: m.c*sy, d: m.d*sy,
+        e: m.a*e+m.c*f+m.e, f: m.b*e+m.d*f+m.f }
+    if !device.is_finite() { return }
+    let points = [device.apply(x0,y0),device.apply(x1,y0),device.apply(x1,y1),device.apply(x0,y1)]
+    let left = points[0].x
+    let top = points[0].y
+    let right = left
+    let bottom = top
+    for point in points {
+        if !point.x.is_finite() || !point.y.is_finite() { return }
+        left = std.num.min(left,point.x)
+        right = std.num.max(right,point.x)
+        top = std.num.min(top,point.y)
+        bottom = std.num.max(bottom,point.y)
+    }
+    let area = full_rect(c)
+    if casts_shadow(c) {
+        let s = c.state.shadow
+        svg_outset(mut area,s.offset_x,s.offset_y,s.blur*0.5)
+    }
+    for filter in c.state.filters {
+        if filter is .Blur(sigma) { svg_outset(mut area,0.0,0.0,sigma) }
+        if filter is .DropShadow { x,y,sigma,color: _ } { svg_outset(mut area,x,y,sigma) }
+    }
+    // Keep one raster origin while a small effect moves. Rounding its
+    // input outwards avoids color changes from translating large gradients.
+    // Only expand when the padded tile fits the same pixel budget.
+    let view = full_rect(c)
+    if (right-left)*(bottom-top) > 1048576.0 && m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 {
+        let l = std.num.max(1.0,(-area.left/256.0).ceil())*256.0
+        let t = std.num.max(1.0,(-area.top/256.0).ceil())*256.0
+        let r = std.num.max(1.0,((area.right-view.right)/256.0).ceil())*256.0
+        let b = std.num.max(1.0,((area.bottom-view.bottom)/256.0).ceil())*256.0
+        let wide = view.right+l+r
+        let high = view.bottom+t+b
+        if wide <= 32768.0 && high <= 32768.0 && wide*high <= image.DEFAULT_MAX_PIXELS.to_f64() {
+            area = Rect { left: -l, top: -t, right: view.right+r, bottom: view.bottom+b }
+        }
+    }
+    let x = std.num.max(left.floor(),area.left)
+    let y = std.num.max(top.floor(),area.top)
+    let width = std.num.min(right.ceil(),area.right)-x
+    let height = std.num.min(bottom.ceil(),area.bottom)-y
+    if width <= 0.0 || height <= 0.0 { return }
+    if width > 32768.0 || height > 32768.0 { fail InvalidSvg {} }
+    device.e -= x
+    device.f -= y
+    let raster = svg_raster(bytes,doc,w,h,device,width.to_u32(),height.to_u32(),c.browser_coverage)?
+    let count = raster.width*raster.height
+    let pixels = Vec.with_capacity<u32>(count)
+    for j in 0..count {
+        let pixel = std.bytes.load_u32_be(raster.pixels,j*4)
+        pixels.push(if p3 { premul(srgb_to_p3(straight(pixel)),255) } else { pixel })
+    }
+    let tile = Surface { width: width.to_u32(), height: height.to_u32(), pixels: move pixels }
+    c.reset_transform()
+    if axis_aligned(m) && left == left.floor() && top == top.floor() && right == right.floor() && bottom == bottom.floor() {
+        c.draw_image(tile,x,y)
+    } else {
+        // The analytic viewport clip uses quarter scanlines. Keep the
+        // actual SVG transform and horizontal coverage at full precision.
+        if axis_aligned(m) {
+            // A quarter scanline contributes 64 units on the A8 grid.
+            let y0 = top.ceil()-std.num.min(255.0,((top.ceil()-top)*4.0+0.5).floor()*64.0)/255.0
+            let y1 = bottom.floor()+std.num.min(255.0,((bottom-bottom.floor())*4.0+0.5).floor()*64.0)/255.0
+            if y1 <= y0 { c.set_transform(m); return }
+            for p in mut points { p.y = if p.y == top { y0 } else { y1 } }
+        }
+        let path = Path.new()
+        path.move_to(points[0].x,points[0].y)
+        for j in 1..4u64 { path.line_to(points[j].x,points[j].y) }
+        path.close()
+        composite_source(mut c,path,.NonZero,.Image,{ u,v,a,_dx,_dy =>
+            scale_pixel(texel(tile,(u-x).floor().to_i64(),(v-y).floor().to_i64(),.None),a)
+        })
+    }
+    c.set_transform(m)
+}

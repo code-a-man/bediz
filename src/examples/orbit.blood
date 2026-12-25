@@ -1,0 +1,104 @@
+namespace orbit
+
+priv fn moon(mut c: bediz.Canvas, x: f64, y: f64, r: f64) fails { bediz.InvalidRadius, bediz.InvalidStop } {
+    let disk = bediz.Path.new()
+    disk.circle(x, y, r)?
+    let light = bediz.Paint.radial(x-r*0.52, y-r*0.63, 0.0, x, y, r*1.1)?
+    light.add_stop(0.0, 0xfff3b9ff)?
+    light.add_stop(0.45, 0xff936aff)?
+    light.add_stop(0.82, 0x923277ff)?
+    light.add_stop(1.0, 0x301956ff)?
+    c.fill_paint(disk, light, .NonZero)
+}
+
+priv fn rings(mut c: bediz.Canvas, front: bool) fails { bediz.InvalidStop, bediz.InvalidRadius } {
+    c.save()
+    c.scale(1.0, 0.24)
+    let glow = bediz.Paint.conic(0.0, 0.0, 0.0)
+    glow.add_stop(0.0, 0xffbf89ff)?
+    glow.add_stop(0.2, 0xff794aff)?
+    glow.add_stop(0.45, 0xffefb8ff)?
+    glow.add_stop(0.8, 0xad5898ff)?
+    glow.add_stop(1.0, 0xffbf89ff)?
+    // Overlap the arcs by a few pixels so antialiased caps leave no seam.
+    let start = if front { 0.0 } else { std.f64.PI-0.03 }
+    let end = if front { std.f64.PI } else { 2.0*std.f64.PI+0.03 }
+    for radius in [229.0f64, 257.0, 285.0, 309.0, 323.0] {
+        let arc = bediz.Path.new()
+        arc.arc(0.0, 0.0, radius, start, end, false)?
+        let width = if radius == 257.0 { 42.0 } else if radius == 285.0 { 8.0 } else { 3.0 }
+        c.stroke_paint(arc, glow, bediz.Stroke { width })
+    }
+    c.restore()
+}
+
+pub fn main() fails { std.sys.IoError, image.Error, bediz.InvalidStop, bediz.InvalidRadius, bediz.DashError } {
+    provide { std.sys.Host } {
+        let c = bediz.Canvas.new(960, 480)?
+        let sky = bediz.Path.new()
+        sky.rect(0.0, 0.0, 960.0, 480.0)
+        let haze = bediz.Paint.radial(430.0, 251.0, 10.0, 465.0, 195.0, 500.0)?
+        haze.add_stop(0.0, 0x974380ff)?
+        haze.add_stop(0.5, 0x362058ff)?
+        haze.add_stop(1.0, 0x0a0e29ff)?
+        c.fill_paint(sky, haze, .NonZero)
+        let seed: u64 = 123
+        for i in 0..280u64 {
+            seed = (1664525*seed+1013904223)%4294967296
+            let x = (seed%960).to_f64()
+            seed = (1664525*seed+1013904223)%4294967296
+            let y = (seed%480).to_f64()
+            let size = if i%6 == 0 { 2.0 } else { 1.0 }
+            c.fill_rect(x, y, size, size, 0xffedc99a)
+        }
+
+        c.save()
+        c.translate(478.0, 237.0)
+        c.rotate(-0.33)
+        c.save()
+        c.scale(1.0, 0.39)
+        let orbit = bediz.Path.new()
+        orbit.circle(0.0, 0.0, 409.0)?
+        c.stroke_dashed(orbit, 0xfbc3bdad, bediz.Stroke { width: 2.0, cap: .Round }, [6.0, 12.0], 3.0)?
+        c.restore()
+
+        rings(mut c, false)?
+        let disk = bediz.Path.new()
+        disk.circle(0.0, 0.0, 169.0)?
+        let sunset = bediz.Paint.linear(-90.0, -144.0, 44.0, 167.0)
+        sunset.add_stop(0.0, 0xffe69eff)?
+        sunset.add_stop(0.28, 0xff925aff)?
+        sunset.add_stop(0.55, 0xe44467ff)?
+        sunset.add_stop(0.83, 0x782365ff)?
+        sunset.add_stop(1.0, 0x291a4bff)?
+        c.fill_paint(disk, sunset, .NonZero)
+        c.save()
+        c.clip_path(disk, .NonZero)
+        c.set_composite(.Screen)
+        c.set_global_alpha(0.42)
+        for i in 0..18u64 {
+            let y = i.to_f64()*18.0-152.0
+            let stripe = bediz.Path.new()
+            stripe.move_to(-186.0, y)
+            stripe.cubic_to(-62.0, y+74.0, 80.0, y+29.0, 186.0, y-13.0)
+            let width = if i%4 == 0 { 13.0 } else if i%3 == 0 { 5.0 } else { 1.5 }
+            c.stroke_path(stripe, 0xffab66ff, bediz.Stroke { width })
+        }
+        c.set_composite(.Multiply)
+        c.set_global_alpha(0.74)
+        let shade = bediz.Paint.radial(-57.0, -67.0, 21.0, -25.0, -39.0, 214.0)?
+        shade.add_stop(0.0, 0xffffffff)?
+        shade.add_stop(0.56, 0xffdbbfff)?
+        shade.add_stop(0.84, 0x36135aff)?
+        shade.add_stop(1.0, 0x110d31ff)?
+        c.fill_paint(disk, shade, .NonZero)
+        c.restore()
+        rings(mut c, true)?
+        c.restore()
+
+        moon(mut c, 792.0, 69.0, 30.0)?
+        moon(mut c, 209.0, 424.0, 16.0)?
+        moon(mut c, 123.0, 110.0, 7.0)?
+        std.sys.Fs.write("out/orbit.png", c.png()?)?
+    }
+}

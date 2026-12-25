@@ -1,0 +1,61 @@
+namespace bediz
+
+// Three box sums fit in 32 bits up to sigma 135. For larger radii,
+// resample before convolution. With a 512px tile and a 3-sigma halo,
+// 256 keeps the source within the four-megapixel filter budget.
+priv const MAX_LAYER_SIGMA: f64 = 256.0
+priv const MAX_BOX_SIGMA: f64 = 135.0
+
+priv fn blur_support(sigma: f64) -> u64 {
+    if sigma > MAX_BOX_SIGMA { return (3.0*std.num.min(sigma,MAX_LAYER_SIGMA)).ceil().to_u64() }
+    let (_,support) = box_kernel(std.num.max(0.0,sigma))
+    support
+}
+
+// Keep the sampling lattice fixed across tiles. Interpolate transparent
+// texels beyond the cropped input so that image boundaries fade naturally.
+priv fn large_blur(move source: Layer, area: Rect, center: Point, sigma: f64, shadow: Option<Shadow>) -> Layer {
+    if source.w == 0 || source.h == 0 { return Layer { pixels: [] } }
+    let scale = (MAX_BOX_SIGMA/std.num.min(MAX_LAYER_SIGMA,sigma)).to_f32().to_f64()
+    let dx = if shadow is .Some(s) { s.offset_x } else { 0.0 }
+    let dy = if shadow is .Some(s) { s.offset_y } else { 0.0 }
+    let l = ((source.x.to_f64()+dx-center.x)*scale).floor()
+    let t = ((source.y.to_f64()+dy-center.y)*scale).floor()
+    let r = (((source.x+source.w.to_i64()).to_f64()+dx-center.x)*scale).ceil()
+    let b = (((source.y+source.h.to_i64()).to_f64()+dy-center.y)*scale).ceil()
+    let w = (r-l).to_u64()
+    let h = (b-t).to_u64()
+    let left = source.x.to_f64()+dx-center.x
+    let top = source.y.to_f64()+dy-center.y
+    let image = Surface { width: source.w.to_u32(),height: source.h.to_u32(),pixels: move source.pixels }
+    let low = Layer { w,h,pixels: Vec.with_capacity<u32>(w*h) }
+    for j in 0..h {
+        let y = (t+j.to_f64()+0.5)/scale-top
+        for i in 0..w {
+            let x = (l+i.to_f64()+0.5)/scale-left
+            low.pixels.push(level_pixel(image,Levels {},x,y,.None,true))
+        }
+    }
+    blur_layer(mut low,MAX_BOX_SIGMA)
+    let offset_x = -center.x*scale-l
+    let offset_y = -center.y*scale-t
+    let blurred = Surface { width: low.w.to_u32(),height: low.h.to_u32(),pixels: move low.pixels }
+    let width = (area.right-area.left).to_u64()
+    let height = (area.bottom-area.top).to_u64()
+    let out = Layer { x: area.left.to_i64(),y: area.top.to_i64(),w: width,h: height,
+                      pixels: Vec.with_capacity<u32>(width*height) }
+    let start = ((area.left+0.5)*scale+offset_x).to_f32().to_f64()-low.x.to_f64()
+    for j in 0..height {
+        let y = ((area.top+j.to_f64()+0.5)*scale+offset_y).to_f32().to_f64()-low.y.to_f64()
+        for i in 0..width {
+            let x = start+i.to_f64()*scale
+            if shadow is .Some(s) {
+                let color = level_pixel(blurred,Levels {},x,y,.None,true)
+                out.pixels.push(premul(s.color,color&255))
+            } else {
+                out.pixels.push(canvas_sample(blurred,x,y))
+            }
+        }
+    }
+    move out
+}

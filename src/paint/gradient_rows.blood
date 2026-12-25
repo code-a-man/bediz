@@ -1,0 +1,248 @@
+namespace bediz
+
+// Four lanes of Blood's std.f64.atan reduction (see packages/bediz/vendor/atan.LICENSE).
+// Keep each operation in the same order as the scalar polynomial.
+@inline(always)
+priv fn atan_reduced(z: simd<f64, 4>, hi: f64, lo: f64) -> simd<f64, 4> {
+    let w = z*z
+    let w2 = w*w
+    let s1 = w*(((((w2*1.6285820115365782e-2+4.9768779946159324e-2)*w2+6.661073137387531e-2)*w2
+        +9.090887133436507e-2)*w2+1.4285714272503466e-1)*w2+3.333333333333293e-1)
+    let s2 = w2*((((w2*(-3.6531572744216916e-2)-5.8335701337905735e-2)*w2-
+        7.69187620504483e-2)*w2-1.1111110405462356e-1)*w2-1.9999999999876483e-1)
+    std.simd.f64x4.splat(hi)-((z*(s1+s2)-lo)-z)
+}
+
+@inline(never)
+priv fn scalar_angles(y: f64, x: simd<f64, 4>) -> simd<f64, 4> {
+    let xs = std.simd.f64x4.to_array(x)
+    std.simd.f64x4.from_array([y.atan2(xs[0]),y.atan2(xs[1]),y.atan2(xs[2]),y.atan2(xs[3])])
+}
+
+// Adjacent pixels usually share a quadrant and reduction interval.
+@inline(always)
+priv fn angles4(y: f64, x: simd<f64, 4>) -> simd<f64, 4> {
+    let pi = std.f64.PI
+    let first = std.simd.f64x4.lane(x, 0)
+    let last = std.simd.f64x4.lane(x, 3)
+    if !(first > 0.0 || last < 0.0) {
+        return scalar_angles(y,x)
+    }
+    let r = std.simd.f64x4.splat(y.abs())/std.simd.f64x4.abs(x)
+    let low = std.simd.f64x4.lane(r, if first > 0.0 { 3 } else { 0 })
+    let high = std.simd.f64x4.lane(r, if first > 0.0 { 0 } else { 3 })
+    let (z, hi, lo): (simd<f64, 4>, f64, f64) = if high < 0.4375 && low >= 1.0e-8 {
+        (r, 0.0, 0.0)
+    } else if low >= 0.4375 && high < 0.6875 {
+        ((r*2.0-1.0)/(r+2.0), 0.4636476090008061, 2.2698777452961687e-17)
+    } else if low >= 0.6875 && high < 1.1875 {
+        ((r-1.0)/(r+1.0), pi*0.25, 3.061616997868383e-17)
+    } else if low >= 1.1875 && high < 2.4375 {
+        ((r-1.5)/(r*1.5+1.0), 0.982793723247329, 1.3903311031230998e-17)
+    } else if low >= 2.4375 && high < 1.0e18 {
+        (std.simd.f64x4.splat(-1.0)/r, pi*0.5, 6.123233995736766e-17)
+    } else { return scalar_angles(y,x) }
+    let a = atan_reduced(z, hi, lo)
+    if first < 0.0 { a = std.simd.f64x4.splat(pi)-a }
+    if y < 0.0 { a = std.simd.f64x4.neg(a) }
+    a
+}
+
+@inline(always)
+priv fn turns4(a: simd<f64, 4>, angle: f64) -> simd<f64, 4> {
+    let t = a-angle
+    let turn = 2.0*std.f64.PI
+    if (std.simd.f64x4.abs(t) >= turn).bitmask() != 0 {
+        if (std.simd.f64x4.abs(t) >= 2.0*turn).bitmask() != 0 {
+            let v = std.simd.f64x4.to_array(t)
+            for u in mut v { u = u.rem_euclid(turn)/turn }
+            return std.simd.f64x4.from_array(v)
+        }
+        t = std.simd.f64x4.select(t >= turn, t-turn, t)
+        t = std.simd.f64x4.select(t <= -turn, t+turn, t)
+    }
+    std.simd.f64x4.select(t < 0.0, t+turn, t)/turn
+}
+
+@inline(always)
+priv fn gradient_positions(shader: Shader, x: u64, e: f64, v: f64) -> simd<f64, 4> {
+    let offset_x = std.simd.f64x4.from_array([0.5, 1.5, 2.5, 3.5])
+    let u = offset_x+x.to_f64()-e
+    match shader {
+        .Linear { start, dx, dy } => ((u-start.x)*dx+(v-start.y)*dy)/(dx*dx+dy*dy),
+        .Radial { start, radius, dx: _, dy: _, dr } => {
+            let px = u-start.x
+            let py = v-start.y
+            (std.simd.f64x4.sqrt(px*px+py*py)-radius)/dr
+        },
+        .Conic { center, angle } => turns4(angles4(v-center.y,u-center.x),angle),
+        _ => std.simd.f64x4.splat(std.f64.NAN)
+    }
+}
+
+@inline(always)
+priv fn interpolate4(a: Stop,b: Stop,t: simd<f64,4>,d: simd<f64,4>) -> simd<u32,4> {
+    let f = (t-a.t)/(b.t-a.t)
+    let rgb = (channel4(a.color>>24, b.color>>24, f, d)<<word4(24)) |
+        (channel4(a.color>>16, b.color>>16, f, d)<<word4(16)) |
+        (channel4(a.color>>8, b.color>>8, f, d)<<word4(8))
+    rgb | word4(255)
+}
+
+// The upper row has negative dy. Reflection across the horizontal axis
+// negates the angle. For an exactly centered span the left half also
+// follows from atan2(dy,-x) = -pi - atan2(dy,x), in reverse pixel order.
+// Only angles are shared. Each run resolves its own stops and dither.
+priv fn conic_pair(mut dst: [u32], stride: u64, paint: Paint, shape: Mask, m: Matrix, center: Point,
+                   angle: f64, y: u64, other: u64, dy: f64) {
+    let left = shape.x0
+    let right = shape.x1
+    let symmetric = m.e == 0.0 && center.x*2.0 == (left+right).to_f64()
+    let sides = if symmetric { 2u64 } else { 1u64 }
+    let offset = std.simd.f64x4.from_array([0.5,1.5,2.5,3.5])
+    let buf = [0.0f64;512]
+    while right-left >= 4*sides {
+        // Each side occupies n entries, rounded down to whole SIMD blocks.
+        let n = std.num.min(right-left,buf.len())/(4*sides)*4
+        for j in 0..n/4 {
+            let i = j*4
+            let u = offset+(right-n+i).to_f64()-m.e-center.x
+            let a = angles4(dy,u)
+            std.simd.f64x4.store_slice(a,mut buf,i)
+            if symmetric {
+                let v = std.simd.f64x4.to_array(std.simd.f64x4.splat(-std.f64.PI)-a)
+                std.simd.f64x4.store_slice(std.simd.f64x4.from_array([v[3],v[2],v[1],v[0]]),mut buf,2*n-4-i)
+            }
+        }
+        for side in 0..sides {
+            let x = if side == 0 { right-n } else { left }
+            let block = buf[side*n..side*n+n]
+            for row in [y,other] {
+                let at = row*stride+x
+                let sign = if row == y { 1.0f64 } else { -1.0f64 }
+                let _ = gradient_span(mut dst[at..at+n],x,row,paint,.Reflected { angle,sign },block)
+            }
+        }
+        right -= n
+        if symmetric { left += n }
+    }
+    for i in left..right {
+        for row in [y,other] { dst[row*stride+i] = sample(paint,i.to_f64()+0.5-m.e,row.to_f64()+0.5-m.f,i,row) }
+    }
+}
+
+@derive(Copy)
+priv enum GradientRow {
+    Direct { e: f64, v: f64 },
+    Reflected { angle: f64, sign: f64 }
+}
+
+@inline(always)
+priv fn positions4(shader: Shader, row: GradientRow, x0: u64, i: u64, angles: [f64]) -> simd<f64,4> {
+    match row {
+        .Direct { e,v } => gradient_positions(shader,x0+i,e,v),
+        .Reflected { angle,sign } => turns4(std.simd.f64x4.load_slice(angles,i)*sign,angle)
+    }
+}
+
+// Fully covered pixels between the same two stops share the interpolation
+// coefficients. The scalar sampler handles boundaries and partial pixels.
+@inline(always)
+priv fn gradient_span(mut dst: [u32], x0: u64, y: u64, paint: Paint, row: GradientRow, angles: [f64]) -> u64 {
+    let bias = [0.5f64; 8]
+    if paint.dither { for j in 0..8u64 { bias[j] = threshold(x0+j, y) } }
+    let i = 0u64
+    if dst.len() < 4 { return 0 }
+    let t = positions4(paint.shader,row,x0,0,angles)
+    loop {
+        let hi = upper_stop(paint.stops, std.simd.f64x4.lane(t, 0))
+        if hi < paint.stops.len() {
+            let a = paint.stops[hi-1]
+            let b = paint.stops[hi]
+            while (t >= a.t).bitmask() == 15 && (t < b.t).bitmask() == 15 {
+                let rgb = interpolate4(a,b,t,std.simd.f64x4.load_slice(bias,i%8))
+                std.simd.u32x4.store_slice(rgb, mut dst, i)
+                i += 4
+                if i+4 > dst.len() { return i }
+                t = positions4(paint.shader,row,x0,i,angles)
+            }
+        }
+        for k in 0..4u64 {
+            let color = ramp(paint.stops, std.simd.f64x4.lane(t, k), bias[(i+k)%8])
+            if color != 0 { dst[i+k] = color }
+        }
+        i += 4
+        if i+4 > dst.len() { return i }
+        t = positions4(paint.shader,row,x0,i,angles)
+    }
+}
+
+// Empty coverage storage represents a fully covered rectangle.
+priv fn gradient_rows(mut c: Canvas, paint: Paint, shape: Mask) {
+    let m = c.state.matrix
+    let det = determinant(m)
+    let stride = c.surface.width.to_u64()
+    let alpha = c.state.alpha
+    let vector = !paint.display_p3 && m.a == 1.0 && m.d == 1.0 && alpha == 255 && paint.stops.len() >= 2 && match paint.shader {
+        .Linear { start: _, dx, dy } => dx*dx+dy*dy > 0.0,
+        .Radial { start: _, radius: _, dx, dy, dr } => dx == 0.0 && dy == 0.0 && dr != 0.0,
+        .Conic { center: _, angle: _ } => true,
+        _ => false
+    }
+    if vector {
+        for stop in paint.stops { if (stop.color & 255) != 255 { vector = false; break } }
+    }
+    let dst = c.surface.pixels.view_of_mut()
+    for y in shape.y0..shape.y1 {
+        let v = m.a*(y.to_f64()+0.5-m.f)/det
+        if vector && shape.bytes.len() == 0 && det == 1.0 && shape.x1-shape.x0 >= 8 &&
+           paint.shader is .Conic { center, angle } {
+            let dy = v-center.y
+            let mirror = center.y+m.f-0.5-dy
+            if mirror >= shape.y0.to_f64() && mirror < shape.y1.to_f64() {
+                let other = mirror.to_u64()
+                if other != y && other.to_f64()+0.5-m.f-center.y == -dy {
+                    if other > y { conic_pair(mut dst,stride,paint,shape,m,center,angle,y,other,dy) }
+                    continue
+                }
+            }
+        }
+        let at = y*stride
+        let base = (y-shape.y0)*(shape.x1-shape.x0)
+        let x = shape.x0
+        while x < shape.x1 {
+            if vector && x+4 <= shape.x1 {
+                // Process complete A8 blocks before the four-pixel tail.
+                let end = if shape.bytes.len() == 0 { shape.x1 } else { x }
+                while end+16 <= shape.x1 {
+                    let mask = std.simd.u8x16.load(shape.bytes, base+end-shape.x0)
+                    if (mask != 255u8).bitmask() != 0 { break }
+                    end += 16
+                }
+                while end+4 <= shape.x1 && std.bytes.load_u32_le(shape.bytes, base+end-shape.x0) == 0xffffffff { end += 4 }
+                if end-x >= 4 {
+                    x += gradient_span(mut dst[at+x..at+end], x, y, paint, .Direct { e:m.e,v }, [])
+                    if x == shape.x1 { break }
+                }
+            }
+            if shape.bytes.len() > 0 {
+                while x+16 <= shape.x1 && (std.simd.u8x16.load(shape.bytes, base+x-shape.x0) != 0u8).bitmask() == 0 {
+                    x += 16
+                }
+                if x == shape.x1 { break }
+            }
+            let a = if shape.bytes.len() == 0 { alpha } else {
+                scale_byte(alpha, shape.bytes[base+x-shape.x0].to_u32())
+            }
+            if a == 0 { x += 1; continue }
+            let u = m.d*(x.to_f64()+0.5-m.e)/det
+            let color = sample(paint, u, v, x, y)
+            if (color & 255) == 255 && a == 255 { dst[at+x] = color }
+            else {
+                let src = premul(color, a)
+                dst[at+x] = src + scale_pixel(dst[at+x], 255-(src & 255))
+            }
+            x += 1
+        }
+    }
+}

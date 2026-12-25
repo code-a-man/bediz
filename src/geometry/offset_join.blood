@@ -1,0 +1,130 @@
+namespace bediz
+
+// Connect adjacent offsets before emitting either side of the stroke.
+// At nearly tangent joins, continue from the previous endpoint. A separate
+// pair of lines through the pivot would introduce a spike in the contour.
+priv fn connect_offset(mut pieces: Vec<ParallelSegment>, pivot: Point, prev: Point, next: Point,
+                       first: u64, radius: f64, style: Stroke) -> bool {
+    let last = if first == 0 { pieces.len()-1 } else { first-1 }
+    let a = pieces[last].b
+    let b = pieces[first].a
+    let turn = det2(prev,next)
+    let dot = prev.x*next.x+prev.y*next.y
+    if (1.0-dot).abs() <= 1.0/4096.0 {
+        if first == 0 || pieces[first].control is .None || (pieces[last].control is .None && turn*radius < 0.0) {
+            pieces[last].b = b
+        } else { pieces[first].a = a }
+        return true
+    }
+    if turn*radius < 0.0 {
+        // Preserve winding through the inside corner, even for short edges.
+        pieces[first].pivot = .Some(pivot)
+        return true
+    }
+    if style.join != .Miter || turn == 0.0 || 2.0 > style.miter_limit*style.miter_limit*(1.0+dot) { return true }
+    let k = radius/(1.0+dot)
+    let tip = single_point(pivot.x+(prev.y+next.y)*k,pivot.y-(prev.x+next.x)*k)
+    if !drawable_point(tip) { return false }
+    if pieces[last].control is .None { pieces[last].b = tip }
+    if first != 0 && pieces[first].control is .None { pieces[first].a = tip }
+    if pieces[last].control is .Some(_) && (first == 0 || pieces[first].control is .Some(_)) {
+        pieces[first].pivot = .Some(tip)
+    }
+    true
+}
+
+priv fn offset_side(mut pieces: Vec<ParallelSegment>, part: Contour, style: Stroke,
+                    radius: f64, tolerance: f64) -> bool {
+    let n = part.points.len()
+    let count = if part.closed && !same(part.points[0],part.points[n-1]) { n+1 } else { n }
+    let curve = 0u64
+    let previous = Point { x: 0.0,y: 0.0 }
+    let initial = previous
+    for i in 1..count {
+        let a = part.points[i-1]
+        let d = part.points[i%n]
+        let start = pieces.len()
+        if start >= 65536 { return false }
+        let from = previous
+        let to = previous
+        let line = true
+        if curve < part.curves.len() && part.curves[curve].index == i {
+            let bend = part.curves[curve].bend
+            let svg = part.curves[curve].svg_arc
+            if svg { bend = browser_arc(a,d,bend) }
+            curve += 1
+            line = if bend is .Quad { control } { same(a,control) || same(control,d) } else { false }
+            if !line {
+                let src = OffsetSource { a,d,bend,svg }
+                let .Some(left) = offset_ray(src,0.0,radius) else { return false }
+                let .Some(right) = offset_ray(src,1.0,radius) else { return false }
+                from = Point { x: left.tangent.x/radius,y: left.tangent.y/radius }
+                if bend is .Quad { control } { from = direction(a,control) }
+                to = Point { x: right.tangent.x/radius,y: right.tangent.y/radius }
+                if !parallel_curve(mut pieces,src,radius,tolerance,0.0,1.0,left,right) { return false }
+                // Join normals are rounded to unit length before scaling.
+                if bend is .Quad { control: _ } {
+                    let dx = (from.y.to_f32()*radius.to_f32()).to_f64()
+                    let dy = (from.x.to_f32()*radius.to_f32()).to_f64()
+                    pieces[start].a = single_point(a.x+dx,a.y-dy)
+                }
+            }
+        }
+        if line {
+            if same(a,d) { continue }
+            let delta = single_point(d.x-a.x,d.y-a.y)
+            from = direction(Point { x: 0.0,y: 0.0 },delta)
+            to = from
+            let x = (from.y.to_f32()*radius.to_f32()).to_f64()
+            let y = (from.x.to_f32()*radius.to_f32()).to_f64()
+            pieces.push(ParallelSegment { a: single_point(a.x+x,a.y-y),b: single_point(d.x+x,d.y-y) })
+        }
+        if start == 0 { initial = from }
+        else if !connect_offset(mut pieces,a,previous,from,start,radius,style) { return false }
+        previous = to
+    }
+    if pieces.len() == 0 { return false }
+    !part.closed || connect_offset(mut pieces,part.points[0],previous,initial,0,radius,style)
+}
+
+priv fn parallel_outline(mut out: Path, part: Contour, style: Stroke, tolerance: f64, mut budget: u64) -> bool {
+    if part.curves.len() == 0 || style.cap != .Butt || style.join == .Round { return false }
+    let outer: Vec<ParallelSegment> = []
+    let inner: Vec<ParallelSegment> = []
+    let r = style.width*0.5
+    if !offset_side(mut outer,part,style,r,tolerance) || !offset_side(mut inner,part,style,-r,tolerance) { return false }
+    let count = 3*(outer.len()+inner.len())+2
+    if count > budget { return false }
+    budget -= count
+    out.move_to(outer[0].a.x,outer[0].a.y)
+    for i in 0..outer.len() {
+        let p = outer[i]
+        if i > 0 {
+            if p.pivot is .Some(v) { out.line_to(v.x,v.y) }
+            if !same(outer[i-1].b,p.a) { out.line_to(p.a.x,p.a.y) }
+        }
+        if p.control is .Some(q) { out.quad_to(q.x,q.y,p.b.x,p.b.y) }
+        else { out.line_to(p.b.x,p.b.y) }
+    }
+    let end = inner[inner.len()-1].b
+    let miter_end = part.closed && inner[0].pivot is .None && !same(inner[0].a,end)
+    if part.closed {
+        if outer[0].pivot is .Some(v) { out.line_to(v.x,v.y) }
+        out.close()
+        let start = if miter_end { end } else { inner[0].a }
+        out.move_to(start.x,start.y)
+    } else { out.line_to(end.x,end.y) }
+    for i in 0..inner.len() {
+        let p = inner[inner.len()-1-i]
+        if i > 0 || (part.closed && !miter_end) {
+            let next = inner[(inner.len()-i)%inner.len()]
+            if next.pivot is .Some(v) { out.line_to(v.x,v.y) }
+            if !same(next.a,p.b) { out.line_to(p.b.x,p.b.y) }
+        }
+        if p.control is .Some(q) { out.quad_to(q.x,q.y,p.a.x,p.a.y) }
+        else { out.line_to(p.a.x,p.a.y) }
+    }
+    if miter_end { out.line_to(end.x,end.y) }
+    out.close()
+    true
+}

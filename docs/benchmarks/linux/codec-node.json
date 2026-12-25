@@ -1,0 +1,481 @@
+{
+  "width": 320,
+  "height": 240,
+  "warmup": 2,
+  "frames": 12,
+  "rounds": 4,
+  "cases": {
+    "avif-q80": {
+      "format": "avif",
+      "options": {
+        "quality": 80,
+        "chromaSubsampling": 0,
+        "speed": 8,
+        "threads": 1
+      }
+    },
+    "webp-q80": {
+      "format": "webp",
+      "options": 80
+    },
+    "avif-q100": {
+      "format": "avif",
+      "options": {
+        "quality": 100,
+        "chromaSubsampling": 0,
+        "speed": 8,
+        "threads": 1
+      }
+    },
+    "webp-q100": {
+      "format": "webp",
+      "options": 100
+    }
+  },
+  "summary": {
+    "avif-q80 bediz": {
+      "fps": 20.6346,
+      "cpu": 0.5838,
+      "rss": 78.1504,
+      "bytes": 24506
+    },
+    "avif-q80 napi": {
+      "fps": 30.8533,
+      "cpu": 0.3911,
+      "rss": 98.0957,
+      "bytes": 19220
+    },
+    "webp-q80 bediz": {
+      "fps": 202.5845,
+      "cpu": 0.0627,
+      "rss": 72.3047,
+      "bytes": 9568
+    },
+    "webp-q80 napi": {
+      "fps": 69.8066,
+      "cpu": 0.1743,
+      "rss": 92.793,
+      "bytes": 7750
+    },
+    "avif-q100 bediz": {
+      "fps": 15.9746,
+      "cpu": 0.7488,
+      "rss": 78.2051,
+      "bytes": 78531
+    },
+    "avif-q100 napi": {
+      "fps": 22.4416,
+      "cpu": 0.538,
+      "rss": 99.9102,
+      "bytes": 78754
+    },
+    "webp-q100 bediz": {
+      "fps": 294.6151,
+      "cpu": 0.0436,
+      "rss": 71.8262,
+      "bytes": 82642
+    },
+    "webp-q100 napi": {
+      "fps": 82.3517,
+      "cpu": 0.1467,
+      "rss": 93.4082,
+      "bytes": 60968
+    }
+  },
+  "quality": {
+    "avif-q80 bediz": {
+      "bediz": {
+        "mae": 1.0801,
+        "max": 48,
+        "alphaMax": 2,
+        "psnr": 41.9
+      },
+      "napi": {
+        "mae": 1.0801,
+        "max": 48,
+        "alphaMax": 2,
+        "psnr": 41.9
+      },
+      "decoderDelta": {
+        "mae": 0,
+        "max": 0,
+        "alphaMax": 0,
+        "psnr": null
+      }
+    },
+    "avif-q80 napi": {
+      "bediz": {
+        "mae": 1.8204,
+        "max": 99,
+        "alphaMax": 1,
+        "psnr": 35.79
+      },
+      "napi": {
+        "mae": 1.8204,
+        "max": 99,
+        "alphaMax": 1,
+        "psnr": 35.79
+      },
+      "decoderDelta": {
+        "mae": 0,
+        "max": 0,
+        "alphaMax": 0,
+        "psnr": null
+      }
+    },
+    "webp-q80 bediz": {
+      "bediz": {
+        "mae": 3.8954,
+        "max": 117,
+        "alphaMax": 0,
+        "psnr": 28.46
+      },
+      "napi": {
+        "mae": 3.9113,
+        "max": 117,
+        "alphaMax": 0,
+        "psnr": 28.46
+      },
+      "decoderDelta": {
+        "mae": 0.0733,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 59.48
+      }
+    },
+    "webp-q80 napi": {
+      "bediz": {
+        "mae": 3.8382,
+        "max": 126,
+        "alphaMax": 0,
+        "psnr": 28.26
+      },
+      "napi": {
+        "mae": 3.8623,
+        "max": 126,
+        "alphaMax": 0,
+        "psnr": 28.26
+      },
+      "decoderDelta": {
+        "mae": 0.0741,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 59.43
+      }
+    },
+    "avif-q100 bediz": {
+      "bediz": {
+        "mae": 0.0154,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 66.25
+      },
+      "napi": {
+        "mae": 0.0154,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 66.25
+      },
+      "decoderDelta": {
+        "mae": 0,
+        "max": 0,
+        "alphaMax": 0,
+        "psnr": null
+      }
+    },
+    "avif-q100 napi": {
+      "bediz": {
+        "mae": 0.0154,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 66.25
+      },
+      "napi": {
+        "mae": 0.0154,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 66.25
+      },
+      "decoderDelta": {
+        "mae": 0,
+        "max": 0,
+        "alphaMax": 0,
+        "psnr": null
+      }
+    },
+    "webp-q100 bediz": {
+      "bediz": {
+        "mae": 0,
+        "max": 0,
+        "alphaMax": 0,
+        "psnr": null
+      },
+      "napi": {
+        "mae": 0.0663,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 59.91
+      },
+      "decoderDelta": {
+        "mae": 0.0663,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 59.91
+      }
+    },
+    "webp-q100 napi": {
+      "bediz": {
+        "mae": 0,
+        "max": 0,
+        "alphaMax": 0,
+        "psnr": null
+      },
+      "napi": {
+        "mae": 0.0689,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 59.75
+      },
+      "decoderDelta": {
+        "mae": 0.0689,
+        "max": 1,
+        "alphaMax": 0,
+        "psnr": 59.75
+      }
+    }
+  },
+  "results": {
+    "avif-q80": [
+      {
+        "bediz": {
+          "fps": 22.084261838517005,
+          "cpu": 0.547194,
+          "rss": 78.3203125,
+          "bytes": 24506
+        },
+        "napi": {
+          "fps": 33.11012638284236,
+          "cpu": 0.363583,
+          "rss": 98.0859375,
+          "bytes": 19220
+        }
+      },
+      {
+        "napi": {
+          "fps": 30.478281731396923,
+          "cpu": 0.397429,
+          "rss": 98.10546875,
+          "bytes": 19220
+        },
+        "bediz": {
+          "fps": 20.1328816156714,
+          "cpu": 0.59881,
+          "rss": 78.02734375,
+          "bytes": 24506
+        }
+      },
+      {
+        "bediz": {
+          "fps": 21.13625691988282,
+          "cpu": 0.568803,
+          "rss": 78.2734375,
+          "bytes": 24506
+        },
+        "napi": {
+          "fps": 31.228395642891407,
+          "cpu": 0.384811,
+          "rss": 97.06640625,
+          "bytes": 19220
+        }
+      },
+      {
+        "napi": {
+          "fps": 29.204217490076818,
+          "cpu": 0.412175,
+          "rss": 98.2265625,
+          "bytes": 19220
+        },
+        "bediz": {
+          "fps": 18.262520981467933,
+          "cpu": 0.662332,
+          "rss": 76.6640625,
+          "bytes": 24506
+        }
+      }
+    ],
+    "webp-q80": [
+      {
+        "bediz": {
+          "fps": 211.30530577409712,
+          "cpu": 0.059999,
+          "rss": 72.16796875,
+          "bytes": 9568
+        },
+        "napi": {
+          "fps": 69.10578610077629,
+          "cpu": 0.17608,
+          "rss": 92.59765625,
+          "bytes": 7750
+        }
+      },
+      {
+        "napi": {
+          "fps": 70.50742466096594,
+          "cpu": 0.172607,
+          "rss": 92.71484375,
+          "bytes": 7750
+        },
+        "bediz": {
+          "fps": 193.86369388754713,
+          "cpu": 0.065368,
+          "rss": 72.26953125,
+          "bytes": 9568
+        }
+      },
+      {
+        "bediz": {
+          "fps": 162.44891083284872,
+          "cpu": 0.076304,
+          "rss": 72.33984375,
+          "bytes": 9568
+        },
+        "napi": {
+          "fps": 67.7958690112625,
+          "cpu": 0.178146,
+          "rss": 92.87109375,
+          "bytes": 7750
+        }
+      },
+      {
+        "napi": {
+          "fps": 78.22769473042409,
+          "cpu": 0.155234,
+          "rss": 92.8828125,
+          "bytes": 7750
+        },
+        "bediz": {
+          "fps": 234.24582623714878,
+          "cpu": 0.053696,
+          "rss": 72.45703125,
+          "bytes": 9568
+        }
+      }
+    ],
+    "avif-q100": [
+      {
+        "bediz": {
+          "fps": 15.676018316011335,
+          "cpu": 0.757815,
+          "rss": 78.16015625,
+          "bytes": 78531
+        },
+        "napi": {
+          "fps": 23.622537458247802,
+          "cpu": 0.509467,
+          "rss": 99.95703125,
+          "bytes": 78754
+        }
+      },
+      {
+        "napi": {
+          "fps": 21.26070517698277,
+          "cpu": 0.566539,
+          "rss": 99.5703125,
+          "bytes": 78754
+        },
+        "bediz": {
+          "fps": 14.983286050764834,
+          "cpu": 0.804231,
+          "rss": 78.78515625,
+          "bytes": 78531
+        }
+      },
+      {
+        "bediz": {
+          "fps": 16.273181433427713,
+          "cpu": 0.739722,
+          "rss": 78.171875,
+          "bytes": 78531
+        },
+        "napi": {
+          "fps": 23.864228955830843,
+          "cpu": 0.504321,
+          "rss": 100.15625,
+          "bytes": 78754
+        }
+      },
+      {
+        "napi": {
+          "fps": 20.446665971673134,
+          "cpu": 0.588041,
+          "rss": 99.86328125,
+          "bytes": 78754
+        },
+        "bediz": {
+          "fps": 16.877985111650847,
+          "cpu": 0.713474,
+          "rss": 78.23828125,
+          "bytes": 78531
+        }
+      }
+    ],
+    "webp-q100": [
+      {
+        "bediz": {
+          "fps": 273.1701809251636,
+          "cpu": 0.046227,
+          "rss": 72.33984375,
+          "bytes": 82642
+        },
+        "napi": {
+          "fps": 68.91362923911566,
+          "cpu": 0.175799,
+          "rss": 92.98828125,
+          "bytes": 60968
+        }
+      },
+      {
+        "napi": {
+          "fps": 85.54752303919551,
+          "cpu": 0.141995,
+          "rss": 93.40625,
+          "bytes": 60968
+        },
+        "bediz": {
+          "fps": 295.0038443917655,
+          "cpu": 0.043854,
+          "rss": 72.0703125,
+          "bytes": 82642
+        }
+      },
+      {
+        "bediz": {
+          "fps": 296.80750875507937,
+          "cpu": 0.042799,
+          "rss": 71.484375,
+          "bytes": 82642
+        },
+        "napi": {
+          "fps": 85.99164747362951,
+          "cpu": 0.141691,
+          "rss": 93.41015625,
+          "bytes": 60968
+        }
+      },
+      {
+        "napi": {
+          "fps": 79.15580962283721,
+          "cpu": 0.151321,
+          "rss": 93.6328125,
+          "bytes": 60968
+        },
+        "bediz": {
+          "fps": 294.2263882281395,
+          "cpu": 0.043297,
+          "rss": 71.58203125,
+          "bytes": 82642
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,211 @@
+namespace bediz
+
+test "atop and xor round once after combining premultiplied products" {
+    let half = 0x80808080u32
+    assert composite(half, half, .Xor) == 0x7f7f7f7f
+    assert composite(0x01010102, half, .SourceAtop) == 0x7f7f7f80
+    assert composite(half, 0x01010102, .DestinationAtop) == 0x7f7f7f80
+}
+
+// Opaque drawImage vectors measured with @napi-rs/canvas 1.2.1.
+test "artistic modes preserve source and backdrop order" {
+    let modes = [Composite.Darken, .Lighten, .Difference, .Exclusion, .Overlay, .HardLight,
+                 .SoftLight, .ColorDodge, .ColorBurn, .Hue, .Saturation, .Color, .Luminosity]
+    let expected = [0x307031ffu32, 0xda84d0ff, 0xaa149fff, 0xb880b1ff, 0x5274b3ff, 0xc37550ff,
+                    0x5d72b8ff, 0xffe8ffff, 0x0d000aff, 0xa95809ff, 0x2d70d6ff, 0xad5704ff, 0x5d9dfdff]
+    for i in 0..modes.len() {
+        assert composite(0xda8431ff, 0x3070d0ff, modes[i]) == expected[i]
+        assert composite(0, 0x10203070, modes[i]) == 0x10203070
+        assert composite(0x10203070, 0, modes[i]) == 0x10203070
+    }
+}
+
+test "singular blend channels and achromatic colors remain defined" {
+    assert composite(0xffffffff, 0x000000ff, .ColorDodge) == 0x000000ff
+    assert composite(0x000000ff, 0xffffffff, .ColorBurn) == 0xffffffff
+    assert composite(0x888888ff, 0xff0000ff, .Hue) == 0x4c4c4cff
+    assert composite(0x00ff00ff, 0x555555ff, .Saturation) == 0x555555ff
+}
+
+test "clear mode ignores paint alpha but respects shape bounds, mask and restore" {
+    let c = Canvas.new(8, 1)?
+    c.fill_rect(0.0, 0.0, 8.0, 1.0, 0xffffffff)
+    c.save()
+    let p = Path.new()
+    p.rect(2.0, 0.0, 3.0, 1.0)
+    c.clip_path(p, .NonZero)
+    c.set_composite(.Clear)
+    c.set_global_alpha(0.0)
+    c.fill_rect(1.0, 0.0, 3.0, 1.0, 0)
+    assert c.pixel(1, 0) == 0xffffffff && c.pixel(2, 0) == 0
+    assert c.pixel(3, 0) == 0 && c.pixel(4, 0) == 0xffffffff
+    c.restore()
+    c.fill_rect(3.0, 0.0, 1.0, 1.0, 0xff0000ff)
+    assert c.pixel(3, 0) == 0xff0000ff
+}
+
+test "one-to-one image blends match scalar calculations for cropped rows, masks and tails" {
+    for op in [Composite.SourceOver, .Screen, .Multiply, .Darken, .Lighten, .Difference,
+               .Exclusion, .Overlay, .HardLight, .SoftLight, .ColorDodge, .ColorBurn,
+               .Hue, .Saturation, .Color, .Luminosity, .Xor, .Clear] {
+        for width in 1..35u32 {
+            let c = Canvas.new(width+5, 4)?
+            let s = Surface.new(width+2, 2)?
+            for i in 0..s.pixels.len() {
+                let a = (i*127%256).to_u32()
+                s.pixels[i] = premul(0x70ff3600 | a, 255)
+            }
+            let mask = Path.new()
+            mask.rect(2.25, 2.0, width.to_f64()-0.5, 1.0)
+            let back = 0x75e3c9c2u32
+            let dst = premul(back, 255)
+            c.fill_rect(0.0, 0.0, (width+5).to_f64(), 4.0, back)
+            c.set_composite(op)
+            let from = ImageRect { x: 1.0, y: 0.0, w: width.to_f64(), h: 1.0 }
+            let to = ImageRect { x: 2.0, y: 1.0, w: width.to_f64(), h: 1.0 }
+            c.draw_image_rect(s, from, to)
+            c.clip_path(mask, .NonZero)
+            to.y = 2.0
+            c.draw_image_rect(s, from, to)
+            for y in 0..4u64 {
+                for x in 0..(width+5).to_u64() {
+                    let expected = dst
+                    if x >= 2 && x < width.to_u64()+2 && (y == 1 || y == 2) {
+                        let a = if y == 1 { 255u32 } else { coverage(c.masks[0], x, y) }
+                        expected = masked_composite(s.pixels[x-1], dst, op, a)
+                    }
+                    assert c.surface.pixels[y*(width+5).to_u64()+x] == expected
+                }
+            }
+        }
+    }
+}
+
+test "artistic image rows agree with scalar blending across the unsigned product range" {
+    let src = [0u32; 256]
+    let dst = [0u32; 256]
+    for i in 0..256u64 {
+        src[i] = premul(0xff007f00 | i.to_u32(), 255)
+    }
+    for op in [Composite.Darken, .Lighten, .Difference, .Exclusion, .Overlay, .HardLight] {
+        for a in 0..256u32 {
+            let back = premul(0xc8ff8000 | a, 255)
+            for i in 0..256u64 { dst[i] = back }
+            blend_row(src, mut dst, op)
+            for i in 0..256u64 { assert dst[i] == composite(src[i], back, op) }
+        }
+    }
+}
+
+test "float blends match scalar rows for all alpha pairs, grays and raw opaque destinations" {
+    let src = [0u32; 256]
+    let dst = [0u32; 256]
+    let expected = [0u32; 256]
+    for op in [Composite.SoftLight, .ColorDodge, .ColorBurn, .Hue, .Saturation, .Color, .Luminosity] {
+        for a in 0..257u32 {
+            for i in 0..256u64 {
+                let b = i.to_u32()
+                let shade = (a*127+b*83)%256
+                let color = if b%5 == 0 { shade*0x01010100 } else { (shade<<24) | ((255-shade)<<8) | 0xff0000 }
+                src[i] = premul(color | b, 255)
+                dst[i] = if a == 256 { 0xff8c3700 | b } else { premul(0x00ff0000 | (shade<<8) | a, 255) }
+                expected[i] = composite(src[i], dst[i], op)
+            }
+            blend_row(src, mut dst, op)
+            for i in 0..256u64 { assert dst[i] == expected[i] }
+        }
+    }
+}
+
+test "a half-covered source-over uses one fixed-point blend for translucent pixels" {
+    let c = Canvas.new(2, 1)?
+    c.fill_rect(0.0, 0.0, 2.0, 1.0, 0x00ff0024)
+    let p = Path.new()
+    p.rect(0.5, 0.0, 1.0, 1.0)
+    c.clip_path(p, .NonZero)
+    let s = Surface.new(1, 1)?
+    s.put_pixel(0, 0, 0xff000004)
+    c.draw_image(s, 0.0, 0.0)
+    c.fill_rect(1.0, 0.0, 1.0, 1.0, 0xff000004)
+    assert c.pixel(0, 0) == 0x0ef10025
+    assert c.pixel(1, 0) == 0x0ef10025
+}
+
+test "Porter-Duff image rows follow the scalar formulas for every alignment and tail" {
+    let ops = [Composite.SourceOver, .SourceIn, .SourceOut, .SourceAtop, .DestinationOver,
+               .DestinationIn, .DestinationOut, .DestinationAtop, .Copy, .Xor, .Lighter, .Clear]
+    for n in 1..35u32 {
+        let src = Surface.new(n+2, 3)?
+        for i in 0..src.pixels.len() {
+            src.pixels[i] = premul(0xbdf21700 | (i*199%256).to_u32(), 255)
+        }
+        for op in ops {
+            let c = Canvas.new(n+4, 3)?
+            c.fill_rect(0.0, 0.0, (n+4).to_f64(), 3.0, 0x20ad4d83)
+            c.clip_rect(3.0, 0.0, n.to_f64(), 3.0)
+            c.set_composite(op)
+            c.draw_image(src, 2.0, 0.0)
+            for i in 0..c.surface.pixels.len() {
+                let x = i%(n+4).to_u64()
+                let y = i/(n+4).to_u64()
+                let expected = premul(0x20ad4d83, 255)
+                if x >= 3 && x < n.to_u64()+3 {
+                    expected = composite(src.pixels[y*(n+2).to_u64()+x-2], expected, op)
+                }
+                assert c.surface.pixels[i] == expected
+            }
+        }
+    }
+}
+
+test "partially covering an integer clip still clears the uncovered portion for wide modes" {
+    let src = Surface.new(9, 1)?
+    src.put_pixel(0, 0, 0x80fc11be)
+    for op in [Composite.Copy, .SourceIn, .SourceOut, .DestinationIn, .DestinationAtop] {
+        let c = Canvas.new(12, 1)?
+        c.fill_rect(0.0, 0.0, 12.0, 1.0, 0x91272fcc)
+        c.clip_rect(1.0, 0.0, 10.0, 1.0)
+        c.set_composite(op)
+        c.draw_image(src, 2.0, 0.0)
+        assert c.pixel(1, 0) == 0 && c.pixel(0, 0) != 0 && c.pixel(11, 0) != 0
+    }
+}
+
+test "masked gradients scale the source before source-over" {
+    let c = Canvas.new(2, 1)?
+    c.fill_rect(0.0, 0.0, 2.0, 1.0, 0x00ff0024)
+    let clip = Path.new()
+    clip.rect(0.5, 0.0, 1.0, 1.0)
+    c.clip_path(clip, .NonZero)
+    let p = Path.new()
+    p.rect(0.0, 0.0, 2.0, 1.0)
+    let g = Paint.linear(0.0, 0.0, 1.0, 0.0)
+    g.add_stop(0.0, 0xff000004)?
+    g.add_stop(1.0, 0xff000004)?
+    c.fill_paint(p, g, .NonZero)
+    assert c.pixel(0, 0) == 0x0df20026
+}
+
+test "solid float rectangles match path fills across opaque and translucent runs" {
+    for op in [Composite.SoftLight, .ColorDodge, .ColorBurn, .Hue, .Saturation, .Color, .Luminosity] {
+        let c = Canvas.new(529, 17)?
+        let ref = Canvas.new(529, 17)?
+        for i in 0..c.surface.pixels.len() {
+            let a = if i%1031 == 1 || i%1031 == 1029 { 111u32 } else { 255u32 }
+            let pixel = premul(((i%256).to_u32()*0x01010100 ^ 0x00e31500) | a,255)
+            c.surface.pixels[i] = pixel
+            ref.surface.pixels[i] = pixel
+        }
+        c.set_composite(op)
+        ref.set_composite(op)
+        c.set_global_alpha(0.61)
+        ref.set_global_alpha(0.61)
+        c.clip_rect(1.0,0.0,527.0,17.0)
+        ref.clip_rect(1.0,0.0,527.0,17.0)
+        c.fill_rect(529.0,0.0,-529.0,17.0,0xda8431bf)
+        let p = Path.new()
+        p.rect(529.0,0.0,-529.0,17.0)
+        ref.fill_path(p,0xda8431bf,.NonZero)
+        for i in 0..c.surface.pixels.len() { assert c.surface.pixels[i] == ref.surface.pixels[i] }
+    }
+}

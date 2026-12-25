@@ -1,0 +1,394 @@
+namespace bediz
+
+// The length table locates a cut on the original verb. Keep the verb in
+// the result so later transforms and strokes can still use its geometry.
+@derive(Copy)
+priv struct PathStep { distance: f64, edge: u64, curve: u64, t: f64, scalar: bool = false }
+
+priv fn mix_point(a: Point, b: Point, t: f64) -> Point {
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    Point { x: a.x+(b.x-a.x)*t, y: a.y+(b.y-a.y)*t }
+}
+
+// de Casteljau with independent parameters. On [u,v] the cubic controls
+// are evaluated at (u,u,v) and (u,v,v), the quadratic control at (u,v).
+priv fn quad_at(a: Point, b: Point, c: Point, u: f64, v: f64) -> Point {
+    mix_point(mix_point(a,b,u), mix_point(b,c,u), v)
+}
+
+priv fn cubic_at(a: Point, b: Point, c: Point, d: Point, u: f64, v: f64, w: f64) -> Point {
+    mix_point(quad_at(a,b,c,u,v), quad_at(b,c,d,u,v), w)
+}
+
+// Arc distances interpolate the parameter of a rational quadratic, not
+// its polar angle. Each integer interval of t represents one conic.
+priv fn arc_offset(sweep: f64, svg: bool, t: f64) -> f64 {
+    let pi = std.f64.PI
+    let n = (sweep.abs()/(if svg { 2.0*pi/3.0 } else { pi*0.5 })).ceil()
+    if t >= n { return sweep }
+    let step = if svg { sweep/n } else { (pi*0.5).copysign(sweep) }
+    let base = t.floor()*step
+    let span = if t.floor()+1.0 == n { sweep-base } else { step }
+    let k = t-t.floor()
+    let (s,c) = (span*0.5).sin_cos()
+    base+2.0*(s*k).atan2(1.0-k+c*k)
+}
+
+priv fn path_sample(a: Point, d: Point, curve: Curve, t: f64) -> Point {
+    match curve.bend {
+        .Quad { control } => quad_at(a, control, d, t, t),
+        .Cubic { first, second } => cubic_at(a, first, second, d, t, t, t),
+        .Arc { center, rx, ry, rotation, start, sweep } => {
+            let (s,c) = rotation.sin_cos()
+            let angle = arc_offset(sweep, curve.svg_arc, t)
+            if t == 0.0 { a } else if angle == sweep { d }
+            else { polar(center, rx, ry, start+angle, s, c) }
+        }
+    }
+}
+
+priv fn chord_step(mut steps: Vec<PathStep>, mut length: f64, a: Point, b: Point, edge: u64,
+                   curve: u64, t: f64, mut budget: u64, scalar: bool = false) fails { DashError } {
+    if budget == 0 { fail DashError.TooManySegments }
+    budget -= 1
+    let next = if scalar {
+        let x = b.x.to_f32()-a.x.to_f32()
+        let y = b.y.to_f32()-a.y.to_f32()
+        (length.to_f32()+(x*x+y*y).sqrt()).to_f64()
+    } else { length+(b.x-a.x).hypot(b.y-a.y) }
+    if !next.is_finite() { fail DashError.TooManySegments }
+    if next > length {
+        length = next
+        steps.push(PathStep { distance: next, edge, curve, t, scalar })
+    }
+}
+
+priv fn far_from_chord(p: Point, q: Point) -> bool {
+    (p.x-q.x).abs() > 0.5 || (p.y-q.y).abs() > 0.5
+}
+
+priv fn curve_steps(mut steps: Vec<PathStep>, mut length: f64, part: Contour, index: u64,
+                    u: f64, v: f64, left: Point, right: Point, depth: u32, mut budget: u64) fails { DashError } {
+    let curve = part.curves[index]
+    let a = part.points[curve.index-1]
+    let d = part.points[curve.index]
+    let t = (u+v)*0.5
+    let mid = path_sample(a,d,curve,t)
+    let split = if curve.bend is .Cubic { first, second } {
+        far_from_chord(cubic_at(a,first,second,d,u,u,v), mix_point(left,right,1.0/3.0)) ||
+        far_from_chord(cubic_at(a,first,second,d,u,v,v), mix_point(left,right,2.0/3.0))
+    } else { far_from_chord(mid, midpoint(left,right)) }
+    if split && depth < 8 {
+        curve_steps(mut steps,mut length,part,index,u,t,left,mid,depth+1,mut budget)?
+        curve_steps(mut steps,mut length,part,index,t,v,mid,right,depth+1,mut budget)?
+    } else {
+        chord_step(mut steps,mut length,left,right,curve.index,index,v,mut budget)?
+    }
+}
+
+priv fn edge_count(part: Contour) -> u64 {
+    let n = part.points.len()
+    if part.closed && !same(part.points[0],part.points[n-1]) { n } else { n-1 }
+}
+
+priv fn measure_contour(part: Contour, mut steps: Vec<PathStep>, mut budget: u64, dash: bool = false) -> f64 fails { DashError } {
+    let length = 0.0
+    let k = 0u64
+    for i in 1..edge_count(part)+1 {
+        let a = part.points[i-1]
+        let b = part.points[i%part.points.len()]
+        if k == part.curves.len() || part.curves[k].index != i {
+            chord_step(mut steps,mut length,a,b,i,part.curves.len(),1.0,mut budget,dash)?
+            continue
+        }
+        let curve = part.curves[k]
+        let n = if curve.bend is .Arc { center: _, rx: _, ry: _, rotation: _, start: _, sweep } {
+            (sweep.abs()/(if curve.svg_arc { 2.0*std.f64.PI/3.0 } else { std.f64.PI*0.5 })).ceil().to_u64()
+        } else { 1u64 }
+        let prev = a
+        for j in 0..n {
+            let next = if j+1 == n { b } else { path_sample(a,b,curve,(j+1).to_f64()) }
+            curve_steps(mut steps,mut length,part,k,j.to_f64(),(j+1).to_f64(),prev,next,0,mut budget)?
+            prev = next
+        }
+        k += 1
+    }
+    length
+}
+
+priv fn step_parameter(steps: [PathStep], i: u64, distance: f64) -> f64 {
+    let end = steps[i]
+    if distance >= end.distance { return end.t }
+    let start = if i == 0 { 0.0 } else { steps[i-1].distance }
+    let t = if i == 0 || steps[i-1].edge != end.edge { 0.0 } else { steps[i-1].t }
+    if end.scalar {
+        return ((distance.to_f32()-start.to_f32())/(end.distance.to_f32()-start.to_f32())).to_f64()
+    }
+    t+(end.t-t)*((distance-start)/(end.distance-start))
+}
+
+// Canvas dash cuts interpolate single-precision endpoints. Keep the
+// double-precision geometry for boolean operations and trimming.
+priv fn cut_point(a: Point, b: Point, t: f64, scalar: bool) -> Point {
+    if !scalar || t == 0.0 || t == 1.0 { return mix_point(a,b,t) }
+    let x = a.x.to_f32()
+    let y = a.y.to_f32()
+    Point { x: (x+(b.x.to_f32()-x)*t.to_f32()).to_f64(), y: (y+(b.y.to_f32()-y)*t.to_f32()).to_f64() }
+}
+
+priv fn emit_piece(mut out: Path, part: Contour, step: PathStep, u: f64, v: f64, begin: bool) {
+    let a = part.points[step.edge-1]
+    let d = part.points[step.edge%part.points.len()]
+    if step.curve == part.curves.len() {
+        if begin {
+            let first = cut_point(a,d,u,step.scalar)
+            out.move_to(first.x, first.y)
+        }
+        let last = cut_point(a,d,v,step.scalar)
+        out.line_to(last.x,last.y)
+        return
+    }
+    let curve = part.curves[step.curve]
+    if begin {
+        let first = path_sample(a,d,curve,u)
+        out.move_to(first.x,first.y)
+    }
+    let last = path_sample(a,d,curve,v)
+    if u == v { out.line_to(last.x,last.y); return }
+    match curve.bend {
+        .Quad { control } => segment(mut out,last,.Quad { control: quad_at(a,control,d,u,v) }),
+        .Cubic { first, second } => segment(mut out,last,.Cubic {
+            first: cubic_at(a,first,second,d,u,u,v), second: cubic_at(a,first,second,d,u,v,v)
+        }),
+        .Arc { center, rx, ry, rotation, start, sweep } => {
+            let delta = arc_offset(sweep,curve.svg_arc,u)
+            segment(mut out,last,.Arc { center, rx, ry, rotation, start: start+delta,
+                sweep: arc_offset(sweep,curve.svg_arc,v)-delta },curve.svg_arc)
+        }
+    }
+}
+
+// Distances advance monotonically within a contour, even with many dashes.
+priv fn emit_interval(mut out: Path, part: Contour, steps: [PathStep], mut i: u64,
+                      start: f64, end: f64, begin: bool) {
+    while i+1 < steps.len() && steps[i].distance < start { i += 1 }
+    let u = step_parameter(steps,i,start)
+    let move_first = begin
+    loop {
+        while i+1 < steps.len() && steps[i].distance < end && steps[i+1].edge == steps[i].edge { i += 1 }
+        let done = steps[i].distance >= end || i+1 == steps.len()
+        emit_piece(mut out,part,steps[i],u,step_parameter(steps,i,end),move_first)
+        if done { break }
+        i += 1
+        move_first = false
+        u = 0.0
+    }
+}
+
+priv fn trim_span(mut out: Path, path: Path, tables: Vec<Vec<PathStep>>, start: f64, end: f64, join: bool) {
+    let base = 0.0
+    for i in 0..tables.len() {
+        let steps = tables[i].view_of()
+        if steps.len() == 0 { continue }
+        let next = base+steps[steps.len()-1].distance
+        if next > start && base < end {
+            let cursor = 0u64
+            emit_interval(mut out,path.contours[i],steps,mut cursor,std.num.max(0.0,start-base),end-base,!join)
+        }
+        if next >= end { break }
+        base = next
+    }
+}
+
+pub fn Path.trim(mut path: Path, start: f64, end: f64, complement: bool = false) fails { DashError } {
+    if !start.is_finite() || !end.is_finite() { return }
+    let lo = std.num.clamp(start,0.0,1.0)
+    let hi = std.num.clamp(end,0.0,1.0)
+    if complement && lo >= hi || !complement && lo == 0.0 && hi == 1.0 { return }
+    if lo >= hi || complement && lo == 0.0 && hi == 1.0 { path = Path.new(); return }
+    let tables: Vec<Vec<PathStep>> = []
+    let budget = 1048576u64
+    let total = 0.0
+    for part in path.contours {
+        let steps: Vec<PathStep> = []
+        total += measure_contour(part,mut steps,mut budget)?
+        tables.push(move steps)
+    }
+    let out = Path.new()
+    if complement {
+        if hi < 1.0 { trim_span(mut out,path,tables,hi*total,total,false) }
+        if lo > 0.0 {
+            let join = out.contours.len() > 0 && path.contours.len() == 1 && path.contours[0].closed
+            trim_span(mut out,path,tables,0.0,lo*total,join)
+        }
+    } else { trim_span(mut out,path,tables,lo*total,hi*total,false) }
+    path = move out
+}
+
+pub fn Path.dash(mut path: Path, on: f64, off: f64, phase: f64) fails { DashError } {
+    let period = on+off
+    if on < 0.0 || off < 0.0 || period <= 0.0 || !period.is_finite() || !phase.is_finite() { return }
+    let shift = phase.rem_euclid(period)
+    let visible = shift < on || shift == 0.0
+    let first = if visible { on-shift } else { period-shift }
+    let out = Path.new()
+    let steps: Vec<PathStep> = []
+    let budget = 1048576u64
+    let runs = 65536u64
+    for part in path.contours {
+        steps.clear()
+        let length = measure_contour(part,mut steps,mut budget,true)?
+        if length == 0.0 { continue }
+        if length/period > runs.to_f64() { fail DashError.TooManySegments }
+        let cursor = 0u64
+        let join = false
+        // Defer the first run of a closed contour. If the last dash
+        // touches the seam we can continue it without a new move.
+        if visible && !part.closed {
+            if runs == 0 { fail DashError.TooManySegments }
+            runs -= 1
+            emit_interval(mut out,part,steps,mut cursor,0.0,first,true)
+        }
+        let pos = if visible { first+off } else { first }
+        while pos < length {
+            if runs == 0 { fail DashError.TooManySegments }
+            runs -= 1
+            emit_interval(mut out,part,steps,mut cursor,pos,pos+on,true)
+            join = pos+on >= length
+            pos += period
+        }
+        if part.closed && visible {
+            if runs == 0 { fail DashError.TooManySegments }
+            runs -= 1
+            cursor = 0
+            emit_interval(mut out,part,steps,mut cursor,0.0,first,!join)
+        }
+    }
+    path = move out
+}
+
+// Clip each straight edge by at most half its length at either end.
+// Quadratics use the old vertex as control, leaving curved verbs intact.
+pub fn Path.round(mut path: Path, radius: f64) fails { DashError } {
+    if radius <= 0.0 || !radius.is_finite() { return }
+    let out = Path.new()
+    let budget = 1048576u64
+    for part in path.contours {
+        let count = edge_count(part)
+        if count == 0 { continue }
+        if count > budget/2 { fail DashError.TooManySegments }
+        budget -= 2*count
+        let first = part.points[0]
+        let close_to = first
+        let k = 0u64
+        for i in 1..count+1 {
+            let a = part.points[i-1]
+            let b = part.points[i%part.points.len()]
+            if k < part.curves.len() && part.curves[k].index == i {
+                if i == 1 { out.move_to(a.x,a.y) }
+                segment(mut out,b,part.curves[k].bend,part.curves[k].svg_arc)
+                close_to = first
+                k += 1
+                continue
+            }
+            let length = (b.x-a.x).hypot(b.y-a.y)
+            let t = if length <= 2.0*radius { 0.5 } else { radius/length }
+            let start = mix_point(a,b,t)
+            if i == 1 && part.closed {
+                close_to = start
+                out.move_to(start.x,start.y)
+            } else {
+                if i == 1 { out.move_to(a.x,a.y) }
+                out.quad_to(a.x,a.y,start.x,start.y)
+            }
+            if t < 0.5 {
+                let end = mix_point(b,a,t)
+                out.line_to(end.x,end.y)
+            }
+        }
+        if part.closed {
+            if !same(first,close_to) { out.quad_to(first.x,first.y,close_to.x,close_to.y) }
+            out.close()
+        } else {
+            let last = part.points[count]
+            out.line_to(last.x,last.y)
+        }
+    }
+    path = move out
+}
+
+// A rectangular stroke has one continuous outside edge. Keep its hole
+// separate with opposite winding, including for counterclockwise input.
+priv fn stroke_rectangle(mut out: Path, part: Contour, style: Stroke) -> bool {
+    if !part.closed || part.curves.len() != 0 || edge_count(part) != 4 { return false }
+    let p = part.points.view_of()
+    let a = p[0]
+    let b = p[1]
+    let c = p[2]
+    let d = p[3]
+    if a.x == c.x || a.y == c.y { return false }
+    let horizontal = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x
+    if !horizontal && !(a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y) { return false }
+    let clockwise = horizontal == ((a.x < c.x) == (a.y < c.y))
+    let x = std.num.min(a.x,c.x)
+    let y = std.num.min(a.y,c.y)
+    let w = (c.x-a.x).abs()
+    let h = (c.y-a.y).abs()
+    let r = style.width*0.5
+    let corners = [Point { x,y }, Point { x: x+w,y }, Point { x: x+w,y: y+h }, Point { x,y: y+h }]
+    let normals = [Point { x: 0.0,y: -r }, Point { x: r,y: 0.0 }, Point { x: 0.0,y: r }, Point { x: -r,y: 0.0 }]
+    let miter = style.join == .Miter && style.miter_limit >= 2.0f64.sqrt()
+    for k in 0..4u64 {
+        let slot = if style.join == .Round { (k+3)%4 } else { k }
+        let i = if clockwise { slot } else { (4-slot)%4 }
+        let n = normals[if clockwise { i } else { (i+3)%4 }]
+        let prev = normals[if clockwise { (i+3)%4 } else { i }]
+        let pt = offset(corners[i],n,1.0)
+        if miter { pt = offset(pt,prev,1.0) }
+        if k == 0 { out.move_to(pt.x,pt.y) }
+        else if style.join != .Round { out.line_to(pt.x,pt.y) }
+        if !miter {
+            let j = if clockwise { (i+1)%4 } else { (i+3)%4 }
+            let end = offset(corners[j],n,1.0)
+            out.line_to(end.x,end.y)
+            if style.join == .Round {
+                let next = normals[if clockwise { j } else { (j+3)%4 }]
+                let sweep = if clockwise { std.f64.PI*0.5 } else { -std.f64.PI*0.5 }
+                segment(mut out,offset(corners[j],next,1.0),.Arc {
+                    center: corners[j], rx: r, ry: r, rotation: 0.0, start: n.y.atan2(n.x), sweep
+                })
+            }
+        }
+    }
+    out.close()
+    if style.width < std.num.min(w,h) {
+        if clockwise {
+            out.move_to(x+r,y+r)
+            out.line_to(x+r,y+h-r)
+            out.line_to(x+w-r,y+h-r)
+            out.line_to(x+w-r,y+r)
+            out.close()
+        } else { out.rect(x+r,y+r,w-2.0*r,h-2.0*r) }
+    }
+    true
+}
+
+pub fn Path.stroke(mut path: Path, style: Stroke) fails { DashError } {
+    if !(style.width > 0.0 && style.width.is_finite()) { return }
+    let out = Path.new()
+    let points: Vec<Point> = []
+    let budget = 1048576u64
+    for part in path.contours {
+        if budget < 16 { fail DashError.TooManySegments }
+        if stroke_rectangle(mut out,part,style) { budget -= 16; continue }
+        if parallel_outline(mut out,part,style,0.25,mut budget) { continue }
+        points.clear()
+        flatten(part,flatness(Matrix {}),mut points,budget/16,true)
+        // Bound expansion when chained effects turn each join into a contour.
+        if points.len() > budget/16 { fail DashError.TooManySegments }
+        budget -= points.len()*16
+        outline(mut out,mut points,part.closed,style)
+    }
+    path = move out
+}

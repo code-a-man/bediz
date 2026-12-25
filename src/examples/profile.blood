@@ -1,0 +1,89 @@
+namespace profile
+
+@derive(std.Json)
+priv struct Profile { name: str, level: u64, rank: u64, xp: u64, goal: u64 }
+
+@derive(std.Json)
+priv struct Scene { backdrop: Vec<example.Shape>, profiles: Vec<Profile> }
+
+priv fn number(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let part = n%1000+1000
+    let digits = "$part"
+    "${number(n/1000)},${digits[1..4]}"
+}
+
+priv fn label(mut c: bediz.Canvas, mut font: bediz.GlyphCache, text: str, x: f64, y: f64, size: f64,
+              max_width: f64, color: u32) fails { bediz.FontError } {
+    let width = font.measure_text(text, size)?
+    let fit = if width > max_width { size*max_width/width } else { size }
+    font.fill_text(mut c, text, x, y, fit, color)?
+}
+
+priv fn stats(mut c: bediz.Canvas, mut font: bediz.GlyphCache, p: Profile) fails { bediz.FontError } {
+    let ink = 0x172439ffu32
+    let red = 0xea512dffu32
+    let progress = p.xp.to_f64()/p.goal.to_f64()
+    let percent = (progress*100.0+0.5).to_u64()
+    c.fill_rect(44.0, 212.0, 470.0, 19.0, 0xe5d7beff)
+    c.fill_rect(44.0, 212.0, 470.0*progress, 19.0, red)
+    label(mut c, mut font, p.name, 218.0, 117.0, 69.0, 300.0, ink)?
+    label(mut c, mut font, "LEVEL ${p.level}", 221.0, 158.0, 24.0, 151.0, red)?
+    label(mut c, mut font, "RANK #${p.rank}", 388.0, 158.0, 24.0, 138.0, ink)?
+    label(mut c, mut font, "${number(p.xp)} / ${number(p.goal)} XP", 42.0, 273.0, 26.0, 365.0, ink)?
+    label(mut c, mut font, "${percent}%", 449.0, 273.0, 26.0, 70.0, ink)?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, image.Error, bediz.InvalidRadius, bediz.FontError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let rgba = false
+        let budget = 1048576u64
+        let options = bediz.PngOptions {}
+        for arg in args {
+            if arg == "--no-cache" { budget = 0 }
+            if arg == "--rgba" { rgba = true }
+            if arg == "--fast" {
+                rgba = true
+                options = bediz.PngOptions { compression_level: 1, filters: 8 }
+            }
+        }
+        let encoder = bediz.PngEncoder.new()
+        let scene = std.json.decode<Scene>(std.sys.Fs.read_text("out/scene.json")?)?
+        let bytes = std.sys.Fs.read("out/avatar.png")?
+        let face = bediz.Font.parse(std.sys.Fs.read("assets/SpaceGrotesk-Bold.ttf")?)?
+        let font = bediz.GlyphCache.new(move face, budget)
+        let layers: Vec<example.Layer> = []
+        example.append(mut layers, scene.backdrop)
+        let bg = bediz.Canvas.new(960, 320)?
+        for layer in layers { bg.fill_path(layer.path, layer.color, .NonZero) }
+        let background = bg.snapshot()
+        let render = 0u64
+        let encode = 0u64
+        let samples = Vec.with_capacity<u64>(300)
+        let start = 0u64
+        for i in 0..310u64 {
+            let t0 = std.perf.now_ns()
+            if i == 10 { start = t0 }
+            let icon = bediz.Surface.decode(bytes)?
+            let c = bediz.Canvas.new(960, 320)?
+            c.draw_image(background, 0.0, 0.0)
+            avatar.draw_icon(mut c, icon)?
+            stats(mut c, mut font, scene.profiles[i%scene.profiles.len()])?
+            let t1 = std.perf.now_ns()
+            let png = if rgba { encoder.encode(c, options) } else { c.png()? }
+            let t2 = std.perf.now_ns()
+            if i < 10 { std.sys.Fs.write("out/bediz-profile-$i.png", png)? }
+            else {
+                samples.push(t2-t0)
+                render += t1-t0
+                encode += t2-t1
+            }
+        }
+        let elapsed = std.perf.now_ns()-start
+        samples.sort_by { a, b =>
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        std.sys.Stdio.write_out("300 frames, avatar + drawing + text ${render/300000} us, PNG ${encode/300000} us, p50 ${samples[149]/1000} us, p99 ${samples[296]/1000} us, ${300000000000/elapsed} frames/s\n")?
+    }
+}

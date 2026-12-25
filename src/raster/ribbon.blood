@@ -1,0 +1,116 @@
+namespace bediz
+
+// A vertical ray through two x-monotone chains with disjoint height
+// ranges sees at most one interval. Signed area then works for both rules.
+priv fn ribbon_bounds(points: [Point], clip: Rect) -> Option<Rect> {
+    let lo = [clip.bottom;2]
+    let hi = [clip.top;2]
+    let left = clip.right
+    let right = clip.left
+    let top = clip.bottom
+    let bottom = clip.top
+    let prev = points[points.len()-1]
+    let last = 2u64
+    let runs = 0u64
+    for p in points {
+        if !(p.x >= clip.left && p.x <= clip.right && p.y >= clip.top && p.y <= clip.bottom) { return .None }
+        // The clip test excludes NaNs, so ordinary comparisons suffice.
+        if p.x < left { left = p.x }
+        if p.x > right { right = p.x }
+        if p.y < top { top = p.y }
+        if p.y > bottom { bottom = p.y }
+        if prev.x != p.x {
+            let side = if prev.x < p.x { 0u64 } else { 1u64 }
+            if side != last {
+                runs += 1
+                if runs > 3 { return .None }
+                last = side
+            }
+            let low = if prev.y < p.y { prev.y } else { p.y }
+            let high = if prev.y > p.y { prev.y } else { p.y }
+            lo[side] = if low < lo[side] { low } else { lo[side] }
+            hi[side] = if high > hi[side] { high } else { hi[side] }
+        }
+        prev = p
+    }
+    // The initial and final runs can be halves of the same chain.
+    if left >= right || top >= bottom || (hi[0] > lo[1] && hi[1] > lo[0]) { return .None }
+    .Some(Rect { left, right, top, bottom })
+}
+
+priv fn paint_ribbon(mut surface: Surface, mut mask: Mask, points: [Point], clip: Rect,
+                     capture: bool, color: u32, clear: bool) -> bool {
+    let .Some(r) = ribbon_bounds(points,clip) else { return false }
+    let x0 = r.left.to_u64()
+    let y0 = r.top.to_u64()
+    let width = r.right.ceil().to_u64()-x0
+    let height = r.bottom.ceil().to_u64()-y0
+    // Bound scratch space to 512 KiB. Sparse geometry uses the row sweep.
+    if width*height > 65536 || width*height > points.len()*64 { return false }
+    let out = Vec.filled<f64>(width*height,0.0)
+    // Record changes in signed area. A segment inside one pixel needs
+    // just two additions regardless of the length of the interior span.
+    let prev = points[points.len()-1]
+    for p in points {
+        let q = prev
+        prev = p
+        if p.y == q.y { continue }
+        let x = q.x.to_u64()
+        let y = q.y.to_u64()
+        if x == p.x.to_u64() && y == p.y.to_u64() && x-x0 < width {
+            let base = (y-y0)*width+(x-x0)
+            let dy = p.y-q.y
+            let part = dy*(1.0-((q.x-x.to_f64())+(p.x-x.to_f64()))*0.5)
+            out[base] += part
+            if x+1-x0 < width { out[base+1] += dy-part }
+            continue
+        }
+        let e = if p.y > q.y { Edge { a: q, b: p, winding: 1 } } else { Edge { a: p, b: q, winding: -1 } }
+        for j in e.a.y.to_u64()..e.b.y.ceil().to_u64() {
+            let t = std.num.max(j.to_f64(),e.a.y)
+            let u = std.num.min((j+1).to_f64(),e.b.y)
+            let dy = (u-t)*e.winding.to_f64()
+            let a = edge_x(e,t)
+            let b = edge_x(e,u)
+            let slope = Hit { top: a, bottom: b, winding: e.winding }
+            let start = std.num.max(std.num.min(a,b),r.left).to_u64()
+            let stop = std.num.min(std.num.max(a,b),r.right).ceil().to_u64()
+            let base = (j-y0)*width
+            let before = 0.0
+            for i in start..stop {
+                let part = dy*(1.0-area(slope,i.to_f64(),(i+1).to_f64()))
+                out[base+(i-x0)] += part-before
+                before = part
+            }
+            if stop-x0 < width { out[base+(stop-x0)] += dy-before }
+        }
+    }
+    for y in 0..height {
+        let sum = 0.0
+        let row = out.slice_mut(y*width,(y+1)*width)
+        let x = 0u64
+        while x < width {
+            if x+4 <= width && (std.simd.f64x4.load_slice(row,x) == 0.0).bitmask() == 15 {
+                std.simd.f64x4.store_slice(std.simd.f64x4.splat(sum.abs()),mut row,x)
+                x += 4
+                continue
+            }
+            sum += row[x]
+            let v = sum.abs()
+            // Defer half-byte ties to the original summation order.
+            if v > 0.001 && v < 0.999 && (v*255.0-weight(v).to_f64()).abs() >= 0.499999 { return false }
+            row[x] = v
+            x += 1
+        }
+    }
+    if capture {
+        mask = new_mask(r,false)
+        for i in 0..out.len() { mask.bytes[i] = weight(out[i]).to_u8() }
+    } else {
+        for y in 0..height {
+            let buf = out.slice_mut(y*width,(y+1)*width)
+            flush_row(mut surface,mut buf,y+y0,x0,color,clear)
+        }
+    }
+    true
+}

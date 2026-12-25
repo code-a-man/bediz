@@ -1,0 +1,163 @@
+namespace bediz
+
+test "shadow uses device offsets and captures outside the clip and surface" {
+    let c = Canvas.new(24, 16)?
+    c.set_shadow(Shadow { color: 0x0000ffff, offset_x: 12.0 })
+    c.save()
+    c.clip_rect(4.0, 0.0, 3.0, 8.0)
+    c.scale(2.0, 2.0)
+    c.fill_rect(-5.0, 0.0, 4.0, 4.0, 0xff0000ff)
+    c.restore()
+    assert c.pixel(3, 2) == 0
+    assert c.pixel(4, 2) == 0x0000ffff
+    assert c.pixel(7, 2) == 0
+    c.set_shadow(Shadow { color: 0x0000ffff, blur: 8.0 })
+    c.fill_rect(-10.0, 0.0, 10.0, 16.0, 0xff0000ff)
+    assert (c.pixel(0, 8) & 255) > 80
+    assert c.pixel(14, 8) == 0
+}
+
+test "shadow crosses tile boundaries with identical coverage to a translated crop" {
+    for blur in [0.0f64, 2.0, 4.0, 6.0, 20.0, 80.0] {
+        let big = Canvas.new(1064, 40)?
+        let small = Canvas.new(64, 40)?
+        let s = Shadow { color: 0x147ad3ab, blur, offset_x: -4.5, offset_y: 7.5 }
+        big.set_shadow(s)
+        small.set_shadow(s)
+        big.fill_rect(1017.25, 5.5, 30.0, 12.0, 0xffffffff)
+        small.fill_rect(17.25, 5.5, 30.0, 12.0, 0xffffffff)
+        for y in 0..40i64 {
+            for x in 0..64i64 { assert big.pixel(1000+x, y) == small.pixel(x, y) }
+        }
+    }
+}
+
+test "shadow triple box convolution agrees with direct sums for odd and even windows" {
+    let src = [0u8, 200, 255, 255, 0, 17, 85]
+    for w in [4u64, 5, 6, 19] {
+        let v = w | 1
+        let pad = (w+w+v-3)/2
+        let got = blur_axis(src[..], 7, 1, 2.0, w, pad, false)
+        let sums = Vec.filled<u64>(7+2*pad, 0)
+        for i in 0..7u64 {
+            for j in 0..w {
+                for k in 0..w {
+                    for l in 0..v { sums[i+j+k+l] += src[i].to_u64() }
+                }
+            }
+        }
+        let div = w*w*v
+        for i in 0..sums.len() { assert got[i].to_u64() == (sums[i]+div/2)/div }
+    }
+}
+
+test "gradient shadows composite before rounding global alpha and dithering" {
+    let p = Paint.linear(0.0,0.0,8.0,0.0)
+    p.set_dither(true)
+    p.add_stop(0.0,0xff0000ff)?
+    p.add_stop(1.0,0x0000ffff)?
+    let c = Canvas.new(16,8)?
+    c.fill_rect(0.0,0.0,16.0,4.0,0xffffffff)
+    c.set_global_alpha(0.5)
+    c.save()
+    c.set_global_alpha(0.25)
+    c.restore()
+    c.set_shadow(Shadow { color:0x00ff00ff,offset_x:8.0 })
+    c.fill_paint_rect(0.0,0.0,8.0,8.0,p)
+    assert c.pixel(8,0) == 0x80ff80ff
+    assert c.surface.pixels[4*16+8] == 0x007f0080
+    assert c.surface.pixels[4*16+9] == 0x00800080
+}
+
+test "gradient shadow runs preserve unaligned edges, tails and background changes" {
+    let paint = Paint.linear(1.0,0.0,33.0,0.0)
+    paint.set_dither(true)
+    paint.add_stop(0.0,0x9223ffff)?
+    paint.add_stop(1.0,0xff8a23ff)?
+    for width in [3u32,7,8,15,16,17,31,65] {
+        let c = Canvas.new(82,12,0x634729bc)?
+        c.fill_rect(25.0,0.0,1.0,12.0,0x47ab91ff)
+        let previous = c.snapshot()
+        c.set_global_alpha(0.5)
+        c.set_shadow(Shadow { color:0x1d824bff,offset_y:10.0 })
+        c.fill_paint_rect(3.0,-9.0,width.to_f64(),8.0,paint)
+        for y in 0..12u64 {
+            for x in 0..82u64 {
+                let i = y*82+x
+                let old = previous.pixels[i]
+                let covered = x >= 3 && x < 3+width.to_u64() && y >= 1 && y < 9
+                let expected = if covered { shadow_pixel(old,0x1d824bff,0.5,x,y) } else { old }
+                assert c.surface.pixels[i] == expected
+            }
+        }
+    }
+}
+
+test "a sharp shadow has the same clip coverage as a translated fill" {
+    let actual = Canvas.new(90,90,0xffffffff,false,.Browser)?
+    let expected = Canvas.new(90,90,0xffffffff,false,.Browser)?
+    let clip = Path.new()
+    clip.circle(43.25,41.5,31.0)?
+    actual.clip_path(clip,.NonZero)
+    expected.clip_path(clip,.NonZero)
+    let tile = Path.from_svg("M6 8L55 15L38 70Z")
+    actual.set_shadow(Shadow { color: 0x222222ff, offset_x: 15.0 })
+    actual.fill_path(tile,0xee3366ff,.NonZero)
+    expected.translate(15.0,0.0)
+    expected.fill_path(tile,0x222222ff,.NonZero)
+    expected.reset_transform()
+    expected.fill_path(tile,0xee3366ff,.NonZero)
+    assert actual.surface.pixels == expected.surface.pixels
+}
+
+test "translucent mask runs match scalar source over on unaligned slices" {
+    for n in [1u64,3,4,7,8,9,15,16,17,33,67] {
+        let bytes = Vec.filled<u8>(n+1,151)
+        let row = Vec.filled<u32>(n+1,0x41414188)
+        bytes[n] = 255
+        if n > 16 { row[16] = 0 }
+        blit_alpha(mut row.slice_mut(1,n+1),bytes.view_of()[1..n+1],0x18a4f189)
+        for i in 1..n+1 {
+            let src = premul(0x18a4f189,bytes[i].to_u32())
+            let dst = if n > 16 && i == 16 { 0u32 } else { 0x41414188u32 }
+            assert row[i] == src+scale_pixel(dst,255-(src&255))
+        }
+    }
+}
+
+test "mirrored shadow masks match independent rows including odd centers and asymmetric tails" {
+    for width in [1u64,7,8,9,15,16,17,31,32,33,79,128] {
+        for height in [6u64,7] {
+            let pixels = Vec.filled<u8>(width*height,0)
+            for y in 0..height {
+                let level = std.num.min(2u64,std.num.min(y,height-1-y))
+                for x in 0..width {
+                    let edge = std.num.min(x,width-1-x)
+                    pixels[y*width+x] = (level*42+std.num.min(edge,6u64)*25).to_u8()
+                }
+            }
+            for asymmetric in [false,true] {
+                if asymmetric { pixels[width*height-1] = 123 }
+                for w in [4u64,5,19] {
+                    let v = w | 1
+                    let pad = (w+w+v-3)/2
+                    let got = blur_axis(pixels.view_of(),width,height,2.0,w,pad,false)
+                    let sums = Vec.filled<u64>(width+2*pad,0)
+                    for y in 0..height {
+                        for x in 0..width { sums[x] = pixels[y*width+x].to_u64() }
+                        for x in width..sums.len() { sums[x] = 0 }
+                        for window in [w,w,v] {
+                            for k in 0..sums.len() {
+                                let x = sums.len()-1-k
+                                let sum = 0u64
+                                for j in 0..std.num.min(x+1,window) { sum += sums[x-j] }
+                                sums[x] = sum
+                            }
+                        }
+                        for x in 0..sums.len() { assert got[x*height+y].to_u64() == (sums[x]+w*w*v/2)/(w*w*v) }
+                    }
+                }
+            }
+        }
+    }
+}

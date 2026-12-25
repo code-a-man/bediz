@@ -1,0 +1,319 @@
+namespace bediz
+
+test "cached glyphs preserve fractional origins, Turkish accents, counters and color changes" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let cache = GlyphCache.new(move font, 262144)
+        let a = Canvas.new(490, 110)?
+        let b = Canvas.new(490, 110)?
+        for text in ["Mira", "Çağrı ŞÜÖ", "AVATAR", "7.480 / 10.000 XP", "İpek"] {
+            for color in [0x123456ffu32, 0xff97526e] {
+                a.fill_text(cache.font, text, 4.25, 77.5, 44.0, color)?
+                cache.fill_text(mut b, text, 4.25, 77.5, 44.0, color)?
+                assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+            }
+        }
+        assert cache.used > 0 && cache.used <= 262144
+        let n = cache.entries.len()
+        cache.fill_text(mut b, "Mira", 4.25, 77.5, 44.0, 0xffffffff)?
+        assert cache.entries.len() == n
+    }
+}
+
+test "a small cache falls back atomically and changing the surface resets clipped bounds" {
+    provide { std.sys.Host } {
+        for budget in [0u64, 800, 32768] {
+            let font = Font.parse(test_font_bytes()?)?
+            let cache = GlyphCache.new(move font, budget)
+            for width in [18u32, 192] {
+                let a = Canvas.new(width, 60)?
+                let b = Canvas.new(width, 60)?
+                a.fill_text(cache.font, "Bediz", 0.0, 46.0, 40.0, 0x456789a0)?
+                cache.fill_text(mut b, "Bediz", 0.0, 46.0, 40.0, 0x456789a0)?
+                assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+                assert cache.used <= budget
+            }
+        }
+    }
+}
+
+test "transformed and clipped text bypasses glyph masks" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let cache = GlyphCache.new(move font, 65536)
+        let a = Canvas.new(160, 60)?
+        let b = Canvas.new(160, 60)?
+        a.clip_rect(10.0, 1.0, 61.0, 55.0)
+        b.clip_rect(10.0, 1.0, 61.0, 55.0)
+        a.rotate(0.07)
+        b.rotate(0.07)
+        a.fill_text(cache.font, "Mira", 0.0, 40.0, 39.0, 0x12345678)?
+        cache.fill_text(mut b, "Mira", 0.0, 40.0, 39.0, 0x12345678)?
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        assert cache.used == 0
+    }
+}
+
+test "glyph masks survive a fresh call with the same face and reject invalid bounds" {
+    provide { std.sys.Host } {
+        let a = Canvas.new(128, 48)?
+        let b = Canvas.new(128, 48)?
+        let first = GlyphCache.new(Font.parse(test_font_bytes()?)?, 65536)
+        let second = GlyphCache.new(Font.parse(test_font_bytes()?)?, 65536)
+        first.fill_text(mut a, "İpek", 0.75, 35.0, 32.0, 0xab1234b0)?
+        let bytes = first.save_masks()
+        second.load_masks(b, bytes)
+        assert second.used > 0 && second.entries.len() == first.entries.len()
+        second.fill_text(mut b, "İpek", 0.75, 35.0, 32.0, 0xab1234b0)?
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        let small = Canvas.new(2, 2)?
+        second.load_masks(small, bytes)
+        assert second.used == 0
+        second.load_masks(b, bytes.view_of()[0..19])
+        assert second.used == 0
+        bytes[52] = 255
+        second.load_masks(b, bytes)
+        assert second.used == 0
+    }
+}
+
+test "A8 glyph rows match scalar compositing for short, unaligned and partial blocks" {
+    for width in 1..20u64 {
+        let mask = Mask { x0: 1, x1: 1+width, y0: 1, y1: 17, bytes: [] }
+        for i in 0..16*width {
+            mask.bytes.push(if i < width { 0u8 } else if i < 2*width { 255u8 } else { ((i*71)%256).to_u8() })
+        }
+        let s = Surface.new(23, 18)?
+        for color in [0x83f671ffu32, 0xf2e1947a, 0xffffff00, 0x00000001] {
+            let old = s.pixels.clone()
+            blit_mask(mut s, mask, color)
+            for i in 0..old.len() {
+                let p = premul(color, coverage(mask, i%23, i/23))
+                assert s.pixels[i] == p+scale_pixel(old[i], 255-(p & 255))
+            }
+        }
+    }
+}
+
+test "a full glyph snapshot makes room for a new label without losing its first glyph" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?, 1048576)
+        let a = Canvas.new(160, 64)?
+        let b = Canvas.new(160, 64)?
+        for i in 0..256u64 {
+            let x = i.to_f64()/256.0
+            cache.fill_text(mut a, "A", x, 30.0, 18.0, 0xffffffff)?
+        }
+        assert cache.entries.len() == 256
+        let snapshot = cache.save_masks()
+        cache.load_masks(a, snapshot)
+        assert !cache.masks_changed()
+        a.clear_rect(0.0, 0.0, 160.0, 64.0)
+        assert masked_text(mut cache, mut a, "A123", 0.0, 30.0, 18.0, 0xf1867ea5)?
+        assert cache.masks_changed()
+        assert cache.entries.len() <= 256 && cache.entries.len() >= 4
+        b.fill_text(cache.font, "A123", 0.0, 30.0, 18.0, 0xf1867ea5)?
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        let saved = cache.save_masks()
+        cache.load_masks(a, saved)
+        assert masked_text(mut cache, mut a, "A123", 0.0, 30.0, 18.0, 0xffffffff)?
+        assert !cache.masks_changed()
+    }
+}
+
+test "kerned letters can share bounding columns while covering disjoint pixels" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?, 1048576)
+        let a = Canvas.new(260, 70)?
+        let b = Canvas.new(260, 70)?
+        assert masked_text(mut cache, mut a, "AVATAR", 4.25, 48.375, 32.0, 0x123456aa)?
+        b.fill_text(cache.font, "AVATAR", 4.25, 48.375, 32.0, 0x123456aa)?
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    }
+}
+
+test "a shorter snapshot ignores unused bytes in the host buffer" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?, 32768)
+        let c = Canvas.new(100, 48)?
+        cache.fill_text(mut c, "I", 1.0, 24.0, 20.0, 0xffffffff)?
+        let first = cache.save_masks()
+        let repeated = first.view_of()[12..first.len()].to_vec()
+        first.append_copy(repeated)
+        cache.load_masks(c, first)
+        assert cache.entries.len() == 1
+    }
+}
+
+test "subpixel ink protects a glyph column even if the A8 sample rounds to zero" {
+    let canvas = Canvas.new(50, 10)?
+    let a = Path.new()
+    let b = Path.new()
+    a.rect(0.0, 0.0, 20.0001, 1.0)
+    b.rect(20.6, 0.0, 6.0, 1.0)
+    let l = Mask { bytes: [] }
+    let r = Mask { bytes: [] }
+    raster(mut canvas, a, .NonZero, Matrix {}, .Glyph, mut l)
+    raster(mut canvas, b, .NonZero, Matrix {}, .Glyph, mut r)
+    assert coverage(l, 20, 0) == 0
+    assert !separated(l, r) && !separated(r, l)
+}
+
+test "half-byte coverage stays consistent with a single path across adjacent glyphs" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?, 1048576)
+        let a = Canvas.new(340, 82)?
+        let b = Canvas.new(340, 82)?
+        for label in ["AVATAR", "WA Ta"] {
+            let small = label == "AVATAR"
+            let size = if small { 15.0 } else { 40.0 }
+            let x = (if small { 180.37 } else { 330.38 })-cache.measure_text(label, size)?*0.5
+            let y = if small { 50.25 } else { 24.5 }
+            a.fill_text(cache.font, label, x, y, size, 0xffffffff)?
+            cache.fill_text(mut b, label, x, y, size, 0xffffffff)?
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        }
+    }
+}
+
+test "translated glyph masks reuse scan bands after a snapshot without rounding the pen" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?,1048576)
+        let c = Canvas.new(180,80)?
+        let ref = Canvas.new(180,80)?
+        cache.fill_text(mut c,"ğ",10.375,55.25,32.0,0xffffffff)?
+        assert cache.bands.len() == 0
+        cache.fill_text(mut c,"ğ",12.375,55.25,32.0,0xffffffff)?
+        assert cache.bands.len() == 1
+        let data = cache.save_masks()
+        cache.load_masks(c,data)
+        for i in 0..257u64 {
+            let x = 22.0+i.to_f64()*0.31415926535
+            c.clear_rect(0.0,0.0,180.0,80.0)
+            ref.clear_rect(0.0,0.0,180.0,80.0)
+            cache.fill_text(mut c,"ğ",x,55.25,32.0,0xdea44c98)?
+            ref.fill_text(cache.font,"ğ",x,55.25,32.0,0xdea44c98)?
+            assert c.surface.pixels.view_of().eq(ref.surface.pixels.view_of())
+            assert !cache.masks_changed()
+        }
+    }
+}
+
+test "glyph band eviction preserves recent outlines and truncated snapshots fall back" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?, 262144)
+        let c = Canvas.new(180, 80)?
+        let ref = Canvas.new(180, 80)?
+        for i in 0..36u64 {
+            let y = 48.0+i.to_f64()/64.0
+            cache.fill_text(mut c, "ğ", 10.375, y, 32.0, 0xffffffff)?
+            cache.fill_text(mut c, "ğ", 11.375, y, 32.0, 0xffffffff)?
+            assert cache.used+cache.band_used <= 262144
+        }
+        assert cache.bands.len() > 1 && cache.bands.len() < 36
+        assert cache.bands[cache.bands.len()-2].y == 48.0+34.0/64.0
+        let data = cache.save_masks()
+        cache.load_masks(c, data.view_of()[0..data.len()-1])
+        c.clear_rect(0.0, 0.0, 180.0, 80.0)
+        for x in [40.125f64, -3.25, 173.5] {
+            let y = 48.0+35.0/64.0
+            cache.fill_text(mut c, "ğ", x, y, 32.0, 0x80afefab)?
+            ref.fill_text(cache.font, "ğ", x, y, 32.0, 0x80afefab)?
+        }
+        assert cache.masks_changed()
+        assert c.surface.pixels.view_of().eq(ref.surface.pixels.view_of())
+    }
+}
+
+test "overlapping glyph pair keeps a shared mask across snapshots and spacing changes" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?,1048576)
+        for gap in [-8.375f64,-8.375,-7.75,0.0] {
+            cache.set_spacing(TextSpacing { letter: gap })
+            let a = Canvas.new(180,70)?
+            let b = Canvas.new(180,70)?
+            let n = cache.entries.len()
+            assert masked_text(mut cache,mut a,"HH",6.371,48.623,40.13,0xf5863691)?
+            b.fill_text(cache.font,"HH",6.371,48.623,40.13,0xf5863691)?
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+            if gap < 0.0 { assert cache.entries[0].second != 0 }
+            if gap == -8.375 && n != 0 { assert !cache.masks_changed() }
+            let bytes = cache.save_masks()
+            cache.load_masks(a,bytes)
+        }
+        cache.set_spacing(TextSpacing { letter: -8.375 })
+        let a = Canvas.new(180,70)?
+        let b = Canvas.new(180,70)?
+        cache.fill_text(mut a,"HH",6.375,48.625,40.0,0xf5863691)?
+        b.fill_text(cache.font,"HH",6.375,48.625,40.0,0xf5863691)?
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    }
+}
+
+test "path fill masks keep coverage independent of color and reject invalid bounds" {
+    let p = Path.new()
+    p.move_to(1.25,0.75)
+    p.line_to(40.0,4.0)
+    p.line_to(45.5,11.75)
+    p.line_to(42.125,17.0)
+    p.line_to(2.75,16.0)
+    let a = Canvas.new(48,20)?
+    let b = Canvas.new(48,20)?
+    let bytes = a.record_fill(p,0x9682ffff,.NonZero)
+    assert bytes.len() > 16
+    b.fill_path(p,0x9682ffff,.NonZero)
+    assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    assert a.replay_fill(bytes,0x4876cb87)
+    b.fill_path(p,0x4876cb87,.NonZero)
+    assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    assert !a.replay_fill(bytes.view_of()[0..bytes.len()-1],0u32)
+    let small = Canvas.new(30,20)?
+    assert !small.replay_fill(bytes,0xffffffff)
+    a.clip_rect(2.5,1.0,30.0,18.0)
+    assert !a.replay_fill(bytes,0xffffffff)
+    assert a.record_fill(p,0x168fe081,.EvenOdd).len() == 0
+    b.clip_rect(2.5,1.0,30.0,18.0)
+    b.fill_path(p,0x168fe081,.EvenOdd)
+    assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+}
+
+test "path fill masks fall back to the sweep when the coverage plane exceeds budget" {
+    let a = Canvas.new(520,260)?
+    let b = Canvas.new(520,260)?
+    let p = Path.new()
+    p.move_to(0.25,0.25)
+    p.line_to(516.0,16.75)
+    p.line_to(513.25,257.625)
+    let bytes = a.record_fill(p,0xff125578,.EvenOdd)
+    assert bytes.len() == 0
+    b.fill_path(p,0xff125578,.EvenOdd)
+    assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+}
+
+test "cached row runs preserve separated interiors, gaps and fractional edges" {
+    let p = Path.new()
+    p.move_to(1.25, 2.25)
+    p.line_to(243.75, 6.75)
+    p.line_to(230.0, 128.0)
+    p.line_to(112.625, 128.0)
+    p.line_to(112.625, 15.0)
+    p.line_to(32.125, 15.0)
+    p.line_to(32.125, 128.0)
+    p.line_to(14.5, 128.0)
+    p.line_to(1.25, 20.5)
+    let a = Canvas.new(248, 130, 0x5b70a199)?
+    let b = Canvas.new(248, 130, 0x5b70a199)?
+    let bytes = a.record_fill(p, 0x2aa915ff, .EvenOdd)
+    b.fill_path(p, 0x2aa915ff, .EvenOdd)
+    assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    assert bytes.len() > 16 && bytes.len() < 16000
+    for color in [0x125894fdu32, 0x81691200, 0x784f61ff] {
+        assert a.replay_fill(bytes, color)
+        b.fill_path(p, color, .EvenOdd)
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    }
+    assert !a.replay_fill(bytes.view_of()[0..bytes.len()-1], 0xfdf720ff)
+    bytes[16] = 255
+    assert !a.replay_fill(bytes, 0x15721aff)
+    assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+}

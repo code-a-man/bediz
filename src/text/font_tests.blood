@@ -1,0 +1,309 @@
+namespace bediz
+
+// Blood runs workspace tests from the invoking package directory.
+priv fn test_font_bytes() -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } {
+    if (try std.sys.Fs.read("assets/SpaceGrotesk-Bold.ttf")) is .Ok(bytes) { return bytes }
+    if (try std.sys.Fs.read("../assets/SpaceGrotesk-Bold.ttf")) is .Ok(bytes) { return bytes }
+    std.sys.Fs.read("../../assets/SpaceGrotesk-Bold.ttf")?
+}
+
+test "Space Grotesk cmap covers Turkish and missing glyphs" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        assert font.glyph_id(0x130)? == 142
+        assert font.glyph_id(0x131)? == 746
+        assert font.glyph_id(0x15e)? == 170
+        assert font.glyph_id(0x11e)? == 132
+        assert font.glyph_id(0x1f600)? == 0
+        assert font.measure_text("M", 100.0)? == 88.2
+        assert font.measure_text("", 100.0)? == 0.0
+        assert font.measure_text(" ", 100.0)? == 25.4
+    }
+}
+
+test "truncated TrueType directories and invalid table offsets are rejected" {
+    assert (try Font.parse([])).is_err()
+    provide { std.sys.Host } {
+        let bytes = test_font_bytes()?
+        bytes.truncate(90)
+        assert (try Font.parse(move bytes)).is_err()
+        let bad = test_font_bytes()?
+        for i in 20..24u64 { bad[i] = 255 }
+        assert (try Font.parse(move bad)).is_err()
+    }
+}
+
+// Independent reference advances from hb-shape in units per em.
+test "GPOS pair adjustments match Turkish labels and common Latin pairs" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        assert font.measure_text("Mira", 1000.0)? == 2110.0
+        assert font.measure_text("AVATAR", 1000.0)? == 3520.0
+        assert font.measure_text("SIRA #4", 1000.0)? == 3650.0
+        assert font.measure_text("SEVİYE 27", 1000.0)? == 4612.0
+        assert font.measure_text("7.480 / 10.000 XP", 1000.0)? == 8384.0
+        assert font.measure_text("Çağrı ŞÜÖ", 1000.0)? == 4720.0
+    }
+}
+
+test "quadratic contours preserve counters and Turkish composites position their accents" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let c = Canvas.new(140, 120)?
+        c.fill_text(font, "O", 0.0, 100.0, 100.0, 0xff0000ff)?
+        assert c.pixel(33, 65) == 0 && c.pixel(8, 65) == 0xff0000ff
+        assert c.pixel(33, 33) == 0xff0000ff && c.pixel(33, 26) == 0
+        c.fill_text(font, "İ", 80.0, 100.0, 100.0, 0x00ff00ff)?
+        assert c.pixel(93, 16) == 0x00ff00ff && c.pixel(93, 27) == 0
+        assert c.pixel(93, 80) == 0x00ff00ff
+        c.fill_text(font, "ı", 108.0, 100.0, 100.0, 0xffffffff)?
+        assert c.pixel(121, 16) == 0 && c.pixel(121, 80) == 0xffffffff
+    }
+}
+
+test "stroked text follows the same baseline and current transform" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let c = Canvas.new(64, 90)?
+        c.translate(20.0, 5.0)
+        c.stroke_text(font, "I", 0.0, 75.0, 100.0, 0xffffffff, Stroke { width: 4.0 })?
+        assert c.pixel(27, 50) == 0xffffffff && c.pixel(33, 50) == 0
+        assert c.pixel(33, 80) == 0xffffffff && c.pixel(33, 83) == 0
+    }
+}
+
+test "cyclic composite glyphs fail without partially painting the label" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let id = font.glyph_id(0x130)?
+        let base = glyph_range(font, id)?.start
+        font.bytes[base+12] = 0
+        font.bytes[base+13] = id.to_u8()
+        let c = Canvas.new(200, 100)?
+        assert (try c.fill_text(font, "Iİ", 0.0, 90.0, 100.0, 0xffffffff)).is_err()
+        assert c.pixel(12, 45) == 0
+    }
+}
+
+test "all 1001 Space Grotesk outlines decode with balanced contour endpoints" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        assert font.glyphs == 1001
+        let points = 0u64
+        let contours = 0u64
+        let on_curve = 0u64
+        let coordinates = 0.0
+        for id in 0..1001u64 {
+            let shape = Outline { points: [], flags: [], ends: [] }
+            read_glyph(font, id, 0, mut shape)?
+            assert shape.flags.len() == shape.points.len()
+            if shape.ends.len() == 0 { assert shape.points.len() == 0 }
+            else { assert shape.ends[shape.ends.len()-1]+1 == shape.points.len() }
+            points += shape.points.len()
+            contours += shape.ends.len()
+            for i in 0..shape.points.len() {
+                let p = shape.points[i]
+                coordinates += (id+1).to_f64()*(i+1).to_f64()*(p.x+3.0*p.y)
+                on_curve += (shape.flags[i] & 1).to_u64()
+            }
+        }
+        // fontTools glyf.getCoordinates over the bundled font, in glyph order.
+        assert points == 32947 && contours == 2263 && on_curve == 18514
+        assert coordinates == 588474595891.0
+    }
+}
+
+test "format 12 maps non-BMP scalars and distinguishes gaps" {
+    let map: [u8] = [0,12,0,0,0,0,0,28,0,0,0,0,0,0,0,1,0,1,246,0,0,1,246,2,0,0,0,5]
+    assert cmap_index(map, 0x1f5ff)? == 0
+    assert cmap_index(map, 0x1f600)? == 5
+    assert cmap_index(map, 0x1f602)? == 7
+    assert cmap_index(map, 0x1f603)? == 0
+}
+
+test "short glyph coordinate streams and excessive flag repetitions fail" {
+    let shape = Outline { points: [], flags: [], ends: [] }
+    let repeated: [u8] = [0,1,0,0,0,0,0,0,0,0,0,1,0,0,9,255]
+    let short: [u8] = [0,1,0,0,0,0,0,0,0,0,0,0,0,0,1]
+    assert (try simple_glyph(repeated, 1, mut shape)).is_err()
+    assert (try simple_glyph(short, 1, mut shape)).is_err()
+}
+
+test "Canvas text metrics include kerned advances, signed ink and em offsets" {
+    provide { std.sys.Host } {
+        let f = Font.parse(test_font_bytes()?)?
+        let m = f.text_metrics("Ag", 32.0, .Center, .Middle)?
+        assert (m.width-40.704).abs() < 0.0001
+        assert m.left == m.width/2.0 && (m.right-18.936).abs() < 0.0001
+        assert m.em_ascent == 16.0 && m.em_descent == 16.0
+        assert m.font_ascent == 22.328125 && m.font_descent == 17.671875
+        assert m.ascent == 13.328125 && m.descent == 14.671875
+        assert m.alphabetic == -8.671875
+        let blank = f.text_metrics(" ", 32.0, .Right, .Top)?
+        assert blank.left == blank.width && blank.right == -blank.width
+        assert blank.ascent == -24.671875 && blank.descent == 24.671875
+        let pair = f.text_metrics("AV", 32.0, .Left, .Alphabetic)?
+        assert pair.width == f.measure_text("AV", 32.0)?
+        assert (pair.right-38.816).abs() < 0.0001
+    }
+}
+
+test "single text queries reject invalid offsets for the requested glyph" {
+    provide { std.sys.Host } {
+        let f = Font.parse(test_font_bytes()?)?
+        let pos = f.loca.start+f.glyph_id(65)?*(if f.long_offsets { 4u64 } else { 2u64 })
+        let bytes = test_font_bytes()?
+        bytes[pos] = 255
+        bytes[pos+1] = 255
+        assert (try measure_text_bytes(bytes.clone(), "A", 32.0, .Left, .Alphabetic)).is_err()
+        assert (try Font.parse(move bytes)).is_err()
+    }
+}
+
+test "Canvas adds letter and word spacing to advances without widening ink" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        font.set_spacing(TextSpacing { letter: 2.0, word: 5.0 })
+        let m = font.text_metrics("A V", 32.0, .Left, .Alphabetic)?
+        assert (m.width-59.192).abs() < 0.0001
+        assert (m.right-57.416).abs() < 0.0001
+        let cache = GlyphCache.new(move font, 65536)
+        assert cache.measure_text("A V", 32.0)? == m.width
+        assert (cache.measure_text(" AV", 32.0)?-52.72).abs() < 0.0001
+        let p = cache.place_text("A V", 32.0, 100.0, 60.0, .Right, .Alphabetic, 30.0)?
+        assert p.x == 70.0 && (p.scale_x-30.0/m.width).abs() < 0.0001
+        let a = Canvas.new(150, 80)?
+        let b = Canvas.new(150, 80)?
+        cache.set_spacing(TextSpacing { letter: -8.0, word: 1.25 })
+        cache.fill_text(mut a, "AV İpek", 8.0, 48.0, 32.0, 0xff97526e)?
+        b.fill_text(cache.font, "AV İpek", 8.0, 48.0, 32.0, 0xff97526e)?
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    }
+}
+
+test "TrueType style and variation axes are read independently of glyphs" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let (weight,width,slant) = font.style_classes()
+        assert weight == 700 && width == 5 && slant == 0
+        let axes = font.variation_axes()?
+        assert axes.len() == 0
+    }
+}
+
+test "fvar records use signed fixed point and validate the axis array" {
+    let data: Vec<u8> = [0,1,0,0,0,16,0,2,0,1,0,20,0,0,0,8,
+        115,108,110,116,255,246,128,0,0,0,0,0,0,15,0,0,0,1,1,0]
+    let axes = read_axes(data.view_of())?
+    assert axes.len() == 1 && axes[0].tag == 0x736c6e74
+    assert axes[0].min == -9.5 && axes[0].def == 0.0 && axes[0].max == 15.0 && axes[0].hidden
+    data[11] = 19
+    assert (try read_axes(data.view_of())).is_err()
+    data[11] = 20
+    data[9] = 2
+    assert (try read_axes(data.view_of())).is_err()
+}
+
+test "TrueType collection extracts shared table offsets into an independent face" {
+    provide { std.sys.Host } {
+        let bytes = test_font_bytes()?
+        let data: Vec<u8> = [116,116,99,102,0,1,0,0,0,0,0,2,0,0,0,20,0,0,0,20]
+        data.push_bytes(bytes.view_of())
+        for i in 0..word(bytes.view_of(),4)? {
+            let off = 20+16*i
+            let pos = std.bytes.load_u32_be(bytes.view_of(),off)
+            std.bytes.store_u32_be_slice(mut data,off+20,pos+20)
+        }
+        let font = Font.parse(collection_face(data.view_of(),1)?)?
+        assert font.measure_text("M",100.0)? == 88.2
+        assert (try collection_face(data.view_of(),2)).is_err()
+        data.truncate(80)
+        assert (try collection_face(data.view_of(),0)).is_err()
+    }
+}
+
+test "horizontal legacy kern handles Apple and OpenType pairs, overrides and bounds" {
+    let data: Vec<u8> = [0,0,0,2,
+        0,0,0,20,0,1,0,1,0,6,0,0,0,0,0,1,0,2,255,244,
+        0,0,0,20,0,9,0,1,0,6,0,0,0,0,0,1,0,2,0,7]
+    let records = legacy_pairs(data.view_of())
+    assert legacy_adjust(data.view_of(),records.view_of(),1,2)? == 7
+    assert legacy_adjust(data.view_of(),records.view_of(),2,1)? == 0
+    data[29] = 1
+    let combined = legacy_pairs(data.view_of())
+    assert legacy_adjust(data.view_of(),combined.view_of(),1,2)? == -5
+    let apple: Vec<u8> = [0,1,0,0,0,0,0,1,0,0,0,22,0,0,0,0,0,1,0,6,0,0,0,0,0,1,0,2,255,220]
+    let pairs = legacy_pairs(apple.view_of())
+    assert legacy_adjust(apple.view_of(),pairs.view_of(),1,2)? == -36
+    apple.truncate(29)
+    let short = legacy_pairs(apple.view_of())
+    assert short.len() == 0
+}
+
+test "metric snapshots preserve glyph bounds and advances but cannot be drawn" {
+    provide { std.sys.Host } {
+        let face = Font.parse(test_font_bytes()?)?
+        let compact = face.metric_snapshot()?
+        assert compact.len() > 0 && compact.len() < face.bytes.len()
+        assert (try Font.parse(compact.clone())).is_err()
+        for label in ["AV To", "Şİ ÖçÜ", "A\u{200b}V", "  ", "Bediz 2026"] {
+            let full = face.text_metrics(label,31.25,.Center,.Middle)?
+            let small = measure_text_bytes(compact.clone(),label,31.25,.Center,.Middle)?
+            assert full.width == small.width && full.left == small.left && full.right == small.right
+            assert full.ascent == small.ascent && full.descent == small.descent
+            assert full.font_ascent == small.font_ascent && full.em_descent == small.em_descent
+        }
+        compact.truncate(51)
+        assert (try measure_text_bytes(move compact,"A",24.0,.Left,.Top)).is_err()
+    }
+}
+
+test "font page snapshot preserves composite outlines and layout for selected characters" {
+    provide { std.sys.Host } {
+        let full = Font.parse(test_font_bytes()?)?
+        let bytes = full.page_snapshot([0u32,1,0x1f6])?
+        assert bytes.len() > 0 && bytes.len() < full.bytes.len()
+        let small = Font.parse(move bytes)?
+        for label in ["AV Şİğ", "Çağrı Éñÿ", "  A\u{1f600}V"] {
+            let a = Canvas.new(280,64)?
+            let b = Canvas.new(280,64)?
+            a.fill_text(full,label,3.0,45.0,32.0,0xff8234ff)?
+            b.fill_text(small,label,3.0,45.0,32.0,0xff8234ff)?
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+            assert full.measure_text(label,32.0)? == small.measure_text(label,32.0)?
+        }
+        assert (try full.page_snapshot([0x1100u32])).is_err()
+    }
+}
+
+test "registered font drawing still checks each glyph offset before reading" {
+    provide { std.sys.Host } {
+        let bytes = test_font_bytes()?
+        let face = Font.parse(bytes.clone())?
+        let id = face.glyph_id(65)?
+        let width = if face.long_offsets { 4u64 } else { 2u64 }
+        let pos = face.loca.start+width*id
+        for i in pos..pos+width { bytes[i] = 255 }
+        assert (try Font.parse(bytes.clone())).is_err()
+        let drawing = Font.for_drawing(move bytes)?
+        assert (try drawing.text_metrics("A",32.0,.Left,.Top)).is_err()
+    }
+}
+
+test "Apple class kerning uses subtable-relative offsets and a default class" {
+    let bytes: Vec<u8> = [0,1,0,0,0,0,0,1,
+        0,0,0,36,0,2,0,0, 0,4,0,16,0,22,0,28,
+        0,5,0,1,0,32, 0,8,0,1,0,2, 0,0,0,0,0,0,255,242]
+    let tables = legacy_pairs(bytes.view_of())
+    assert legacy_adjust(bytes.view_of(),tables.view_of(),5,8)? == -14
+    assert legacy_adjust(bytes.view_of(),tables.view_of(),4,8)? == 0
+    assert legacy_adjust(bytes.view_of(),tables.view_of(),5,9)? == 0
+    bytes[19] = 35
+    assert (try legacy_adjust(bytes.view_of(),tables.view_of(),5,8)).is_err()
+}
+
+test "AAT ligature tables reject truncated chains and out of range class maps" {
+    let bytes: Vec<u8> = [0,2,0,0,0,0,0,1, 0,0,0,1,0,0,0,44]
+    assert (try apple_ligatures(bytes.view_of(),Table { start: 0, end: bytes.len() })).is_err()
+    assert (try apple_glyph_class(bytes.view_of(),12,4)).is_err()
+}

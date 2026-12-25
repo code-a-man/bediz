@@ -1,0 +1,331 @@
+namespace bediz
+
+@derive(Copy)
+pub struct Shadow {
+    color: u32 = 0
+    blur: f64 = 0.0
+    offset_x: f64 = 0.0
+    offset_y: f64 = 0.0
+}
+
+pub fn Canvas.set_shadow(mut c: Canvas, shadow: Shadow) {
+    if shadow.blur.is_finite() && shadow.blur >= 0.0 &&
+        shadow.offset_x.is_finite() && shadow.offset_y.is_finite() {
+        c.state.shadow = shadow
+    }
+}
+
+priv fn casts_shadow(c: Canvas) -> bool {
+    let s = c.state.shadow
+    (s.color & 255) != 0 && (s.blur > 0.0 || s.offset_x != 0.0 || s.offset_y != 0.0) && c.state.op != .Copy
+}
+
+// Identical input rows share the convolution. After transposition their
+// outputs are consecutive bytes in each destination row.
+priv fn equal_rows(src: [u8], width: u64, height: u64, y: u64) -> u64 {
+    let row = src[y*width..(y+1)*width]
+    let end = y+1
+    while end < height && std.bytes.eq(row, src[end*width..(end+1)*width]) { end += 1 }
+    end
+}
+
+@inline
+priv fn alpha_word(a: u8) -> u64 { a.to_u64().wrapping_mul(0x0101010101010101u64) }
+
+@inline
+priv fn fill_alpha(mut dst: [u8], offset: u64, count: u64, a: u8) {
+    let i = 0u64
+    if count >= 8 {
+        let word = alpha_word(a)
+        while i+8 <= count {
+            std.bytes.store_u64_le_slice(mut dst, offset+i, word)
+            i += 8
+        }
+    }
+    while i < count { dst[offset+i] = a; i += 1 }
+}
+
+// A centered box kernel preserves reflection, including both padded tails.
+priv fn symmetric_row(row: [u8]) -> bool {
+    let n = row.len()
+    let i = 0u64
+    while i+8 <= n/2 {
+        if std.bytes.load_u64_le(row,i) != std.bytes.load_u64_le(row,n-i-8).swap_bytes() { return false }
+        i += 8
+    }
+    while i < n/2 {
+        if row[i] != row[n-1-i] { return false }
+        i += 1
+    }
+    true
+}
+
+// Convolve each row with zero extension, transposing for the next axis.
+// Both tails are kept so a shape outside the target can cast into it.
+priv fn blur_axis(src: [u8], width: u64, height: u64, sigma: f64, window: u64, pad: u64, rgba: bool) -> Vec<u8> {
+    let count = width+2*pad
+    let dst = Vec.filled<u8>(count*height, 0)
+    if !rgba && sigma < 2.0 {
+        let kernel = Vec.filled<f64>(2*pad+1, 0.0)
+        let total = 0.0
+        for j in 0..kernel.len() {
+            let d = (j.to_f64()-pad.to_f64())/sigma
+            kernel[j] = (-0.5*d*d).exp()
+            total += kernel[j]
+        }
+        let y = 0u64
+        while y < height {
+            let end = equal_rows(src, width, height, y)
+            for x in 0..count {
+                let sum = 0.0
+                for j in (std.num.max(x, 2*pad)-2*pad)..std.num.min(width, x+1) {
+                    sum += kernel[x-j]*src[y*width+j].to_f64()
+                }
+                fill_alpha(mut dst.view_of_mut(), x*height+y, end-y, (sum/total+0.5).to_u8())
+            }
+            y = end
+        }
+        return dst
+    }
+    // Three boxes, with the last one always odd for a centred kernel.
+    // Three finite differences of the third prefix sum give their exact
+    // convolution with one rounding per axis, independent of the radius.
+    let w = window
+    let v = w | 1
+    let div = w*w*v
+    // The RGBA filter uses a 32-bit fixed point reciprocal. This changes
+    // exact ties for some window sizes compared with the A8 shadow mask.
+    let reciprocal = (4294967296u64+div/2)/div
+    // For A8, w <= 254, div < 2^24 and the rounded numerator is
+    // below 2^32. Rounding the reciprocal up adds less than 1/div,
+    // so the integer quotient is exact, including halfway cases.
+    let inverse = ((1u64 << 56)+div-1)/div
+    let start = 2*w+v
+    let prefix = Vec.filled<u64>(start+count, 0)
+    let y = 0u64
+    let stop = height
+    while y < stop {
+        let end = equal_rows(src, width, stop, y)
+        let rows = end-y
+        // Consume the trailing group only after comparing every row.
+        let paired = rows <= stop-end && std.bytes.eq(src[y*width..end*width],src[(stop-rows)*width..stop*width])
+        if paired { stop -= rows }
+        let row = src[y*width..(y+1)*width]
+        let mirror = symmetric_row(row)
+        let limit = if mirror { (count+1)/2 } else { count }
+        // A flat interior wider than the kernel keeps its exact A8 value.
+        if mirror && !rgba && width > 2*pad+16 {
+            let first = width/2
+            let alpha = row[first]
+            let word = alpha_word(alpha)
+            while first >= 8 && std.bytes.load_u64_le(row,first-8) == word { first -= 8 }
+            if first+2*pad < limit {
+                limit = first+2*pad
+                for x in limit..count-limit {
+                    fill_alpha(mut dst.view_of_mut(),x*height+y,rows,alpha)
+                    if paired { fill_alpha(mut dst.view_of_mut(),x*height+stop,rows,alpha) }
+                }
+            }
+        }
+        let a = 0u64
+        let b = 0u64
+        let z = 0u64
+        for x in 0..limit {
+            if x < width { a += src[y*width+x].to_u64() }
+            b += a
+            z += b
+            let i = start+x
+            prefix[i] = z
+            let pos = z+prefix[i-2*w]+2*prefix[i-w-v]
+            let neg = 2*prefix[i-w]+prefix[i-v]+prefix[i-start]
+            let value = if rgba { ((pos-neg+(div+1)/2)*reciprocal)>>32 } else { ((pos-neg+div/2)*inverse)>>56 }
+            let alpha = value.to_u8()
+            let offset = x*height
+            fill_alpha(mut dst.view_of_mut(),offset+y,rows,alpha)
+            if paired { fill_alpha(mut dst.view_of_mut(),offset+stop,rows,alpha) }
+            if mirror {
+                let other = (count-1-x)*height
+                fill_alpha(mut dst.view_of_mut(),other+y,rows,alpha)
+                if paired { fill_alpha(mut dst.view_of_mut(),other+stop,rows,alpha) }
+            }
+        }
+        y = end
+    }
+    dst
+}
+
+priv fn box_kernel(sigma: f64) -> (u64, u64) {
+    let w = std.num.max(1u64, (sigma*1.8799712059732503+0.5).to_u64())
+    (w, (2*w+(w | 1)-3)/2)
+}
+
+// A gradient with constant alpha casts a flat shadow. Keep opacity in
+// float until source-over has combined both colors, then round once.
+priv fn gradient_shadow(mut c: Canvas, path: Path, rule: FillRule, paint: Paint) -> bool {
+    let shadow = c.state.shadow
+    if shadow.blur != 0.0 || !paint.dither || paint.stops.len() == 0 { return false }
+    // Two-circle gradients may have no solution even inside the shape.
+    let defined = match paint.shader {
+        .Linear { start:_,dx,dy } => dx*dx+dy*dy > 0.0,
+        .Radial { start:_,radius:_,dx,dy,dr } => dx == 0.0 && dy == 0.0 && dr != 0.0,
+        .Conic { center:_,angle:_ } => true,
+        _ => false
+    }
+    if !defined { return false }
+    let first = paint.stops[0].color & 255
+    for stop in paint.stops { if (stop.color & 255) != first { return false } }
+    let alpha = unit(first)*c.state.opacity*unit(shadow.color & 255)
+    let m = c.state.matrix
+    m.e += shadow.offset_x
+    m.f += shadow.offset_y
+    let mask = Mask { bytes:[] }
+    if alpha == 1.0 {
+        raster(mut c,path,rule,m,.Surface { color:shadow.color,clear:false },mut mask)
+        return true
+    }
+    raster(mut c,path,rule,m,.ClippedMask,mut mask)
+    let stride = c.surface.width.to_u64()
+    let dst = c.surface.pixels.view_of_mut()
+    for y in mask.y0..mask.y1 {
+        let base = (y-mask.y0)*(mask.x1-mask.x0)
+        let x = mask.x0
+        while x < mask.x1 {
+            let at = y*stride+x
+            let i = base+x-mask.x0
+            let pixel = dst[at]
+            // On a flat background each horizontal period of the Bayer
+            // matrix produces the same eight premultiplied colors.
+            if x+16 <= mask.x1 && std.bytes.load_u64_le(mask.bytes,i) == std.u64.MAX &&
+                (std.simd.u32x8.load_slice(dst,at) == pixel).bitmask() == 255 {
+                let tile = [0u32;8]
+                for k in 0..8u64 { tile[k] = shadow_pixel(pixel,shadow.color,alpha,x+k,y) }
+                let colors = std.simd.u32x8.from_array(tile)
+                while x+8 <= mask.x1 && std.bytes.load_u64_le(mask.bytes,base+x-mask.x0) == std.u64.MAX &&
+                    (std.simd.u32x8.load_slice(dst,y*stride+x) == pixel).bitmask() == 255 {
+                    std.simd.u32x8.store_slice(colors,mut dst,y*stride+x)
+                    x += 8
+                }
+                continue
+            }
+            let a = alpha*unit(mask.bytes[i].to_u32())
+            if a != 0.0 { dst[at] = shadow_pixel(pixel,shadow.color,a,x,y) }
+            x += 1
+        }
+    }
+    true
+}
+
+@inline
+priv fn shadow_pixel(pixel: u32, color: u32, a: f32, x: u64, y: u64) -> u32 {
+    let bias = threshold(x,y).to_f32()-0.5
+    let keep = 1.0f32-a
+    let result = (a*255.0f32+keep*(pixel & 255).to_f32()).round_ties_even().to_u32()
+    for shift in [24u32,16,8] {
+        let channel = ((color>>shift) & 255).to_f32()
+        let src = std.num.clamp(channel*a+bias,0.0f32,255.0f32*a)
+        let value = src+keep*((pixel>>shift) & 255).to_f32()
+        result |= value.round_ties_even().to_u32()<<shift
+    }
+    result
+}
+
+priv fn cast_shadow(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind, shade: (f64, f64, u32, u64, u64) -> u32) {
+    let shadow = c.state.shadow
+    let sigma = std.num.min(135.0, shadow.blur*0.5)
+    let (window, support) = box_kernel(sigma)
+    let pad = if sigma <= 0.03 { 0u64 } else if sigma < 2.0 { (3.0*sigma).ceil().to_u64() } else { support }
+    let opaque = if kind is .Solid(color) { (color & 255) == 255 && c.state.alpha == 255 } else { false }
+    // An image shadow is shifted after sampling its pixels, even with
+    // nearest-neighbour sampling on the original image.
+    let fx = if kind is .Image { shadow.offset_x-shadow.offset_x.floor() } else { 0.0 }
+    let fy = if kind is .Image { shadow.offset_y-shadow.offset_y.floor() } else { 0.0 }
+    let resample = fx != 0.0 || fy != 0.0
+    let border = if resample { pad+1 } else { pad }
+    let inset = border+pad
+    let wide = unbounded(c.state.op)
+    let full = full_rect(c)
+    let r = c.state.clip
+    let clipped = c.planes.len() > 0 || r.left > 0.0 || r.top > 0.0 || r.right < full.right || r.bottom < full.bottom
+    let clip_area = Mask { bytes: [] }
+    if clipped {
+        let rect = Path.new()
+        rect.rect(0.0, 0.0, full.right, full.bottom)
+        raster(mut c, rect, .NonZero, Matrix {}, .ClippedMask, mut clip_area)
+    }
+    let masks = c.masks.len()
+    let width = c.surface.width.to_u64()
+    let height = c.surface.height.to_u64()
+    // Translate after the CTM. Each tile captures an extra border before
+    // clipping, then writes only its central portion to the destination.
+    let top = 0u64
+    while top < height {
+        let h = std.num.min(1024u64, height-top)
+        let left = 0u64
+        while left < width {
+            let w = std.num.min(1024u64, width-left)
+            let m = c.state.matrix
+            m.e += shadow.offset_x-fx+border.to_f64()-left.to_f64()
+            m.f += shadow.offset_y-fy+border.to_f64()-top.to_f64()
+            let bounds = Rect { left: 0.0, top: 0.0, right: (w+2*border).to_f64(), bottom: (h+2*border).to_f64() }
+            let shape = Mask { bytes: [] }
+            raster(mut c, path, rule, m, .LayerMask { bounds }, mut shape)
+            let sw = shape.x1-shape.x0
+            let sh = shape.y1-shape.y0
+            if !opaque {
+                let det = determinant(m)
+                for y in shape.y0..shape.y1 {
+                    for x in shape.x0..shape.x1 {
+                        let i = (y-shape.y0)*sw+x-shape.x0
+                        let a = scale_byte(shape.bytes[i].to_u32(), c.state.alpha)
+                        if a == 0 { shape.bytes[i] = 0; continue }
+                        let px = x.to_f64()+0.5-m.e
+                        let py = y.to_f64()+0.5-m.f
+                        shape.bytes[i] = (shade((m.d*px-m.c*py)/det, (m.a*py-m.b*px)/det, a, x, y) & 255).to_u8()
+                    }
+                }
+            }
+            if pad > 0 && sw > 0 && sh > 0 {
+                let rgba = kind is .Image && sigma >= 2.0
+                let tmp = blur_axis(shape.bytes.view_of(), sw, sh, sigma, window, pad, rgba)
+                shape.bytes = blur_axis(tmp.view_of(), sh, sw+2*pad, sigma, window, pad, rgba)
+                shape.x1 += 2*pad
+                shape.y1 += 2*pad
+            }
+            let extra = if resample { 1u64 } else { 0u64 }
+            let x0 = if wide { 0u64 } else { std.num.max(inset, shape.x0)-inset }
+            let y0 = if wide { 0u64 } else { std.num.max(inset, shape.y0)-inset }
+            let x1 = if wide { w } else { std.num.min(w, std.num.max(inset, shape.x1+extra)-inset) }
+            let y1 = if wide { h } else { std.num.min(h, std.num.max(inset, shape.y1+extra)-inset) }
+            for y in y0..y1 {
+                if x0 >= x1 { continue }
+                if !resample && !clipped && masks == 0 && c.state.op == .SourceOver {
+                    let src = (y+inset-shape.y0)*(shape.x1-shape.x0)+x0+inset-shape.x0
+                    let dst = (top+y)*width+left+x0
+                    let n = x1-x0
+                    let pixels = c.surface.pixels.view_of_mut()
+                    blit_alpha(mut pixels[dst..dst+n], shape.bytes.view_of()[src..src+n], shadow.color)
+                    continue
+                }
+                for x in x0..x1 {
+                    let u = x+inset
+                    let v = y+inset
+                    let a = coverage(shape, u, v)
+                    if resample {
+                        let first = a.to_f64()*(1.0-fx)+coverage(shape, u-1, v).to_f64()*fx
+                        let last = coverage(shape, u, v-1).to_f64()*(1.0-fx)+coverage(shape, u-1, v-1).to_f64()*fx
+                        a = (first*(1.0-fy)+last*fy+0.5).to_u32()
+                    }
+                    if a == 0 && !wide { continue }
+                    let dx = left+x
+                    let dy = top+y
+                    let clip = if clipped { coverage(clip_area, dx, dy) } else { 255u32 }
+                    if masks > 0 { clip = scale_byte(clip, coverage(c.masks[masks-1], dx, dy)) }
+                    let i = dy*width+dx
+                    c.surface.pixels[i] = masked_composite(premul(shadow.color, a), c.surface.pixels[i], c.state.op, clip)
+                }
+            }
+            left += w
+        }
+        top += h
+    }
+}

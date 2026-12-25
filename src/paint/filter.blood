@@ -1,0 +1,391 @@
+namespace bediz
+
+// Spatial distances are device pixels, blur is standard deviation, hue is degrees.
+@derive(Copy)
+pub enum Filter {
+    Brightness(f64), Contrast(f64), Invert(f64), Opacity(f64),
+    Grayscale(f64), Saturate(f64), Sepia(f64), HueRotate(f64),
+    Blur(f64), DropShadow { x: f64, y: f64, sigma: f64, color: u32 }
+}
+
+pub fn Canvas.clear_filters(mut c: Canvas) { c.state.filters.clear() }
+pub fn Canvas.add_filter(mut c: Canvas, filter: Filter) { c.state.filters.push(filter) }
+
+priv fn color_matrix(f: Filter) -> [f32; 9] {
+    let base = [0.213f32, 0.715, 0.072, 0.213, 0.715, 0.072, 0.213, 0.715, 0.072]
+    let strength = 1.0f32
+    let sine = 0.0f32
+    if f is .Grayscale(t) {
+        base = [0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722]
+        strength = std.num.clamp(t, 0.0, 1.0).to_f32()
+    } else if f is .Sepia(t) {
+        base = [0.393, 0.769, 0.189, 0.349, 0.686, 0.168, 0.272, 0.534, 0.131]
+        strength = std.num.clamp(t, 0.0, 1.0).to_f32()
+    } else if f is .Saturate(t) {
+        strength = 1.0-t.to_f32()
+    } else if f is .HueRotate(degrees) {
+        let radians = std.num.clamp(degrees, -2867080569122160.0, 2867080569122160.0).to_f32()*(std.f32.PI/180.0)
+        strength = 1.0-radians.cos()
+        sine = radians.sin()
+    }
+    let rotation = [-0.213f32,-0.715,0.928, 0.143,0.140,-0.283, -0.787,0.715,0.072]
+    for i in 0..9u64 {
+        let identity = if i%4 == 0 { 1.0f32 } else { 0.0f32 }
+        base[i] = identity+(base[i]-identity)*strength+rotation[i]*sine
+    }
+    base
+}
+
+priv fn transfer_value(f: Filter, i: u32) -> u32 {
+    let value = match f {
+        .Brightness(t) => (i.to_f32()*t.to_f32()).to_f64(),
+        .Contrast(t) => {
+            let slope = t.to_f32()
+            (i.to_f32()*slope+255.0f32*(0.5f32-0.5f32*slope)).to_f64()
+        },
+        .Invert(t) => {
+            let a = t.to_f32().to_f64()
+            255.0*(a+(i.to_f64()/255.0)*((1.0-t).to_f32().to_f64()-a))
+        },
+        .Opacity(t) => 255.0*((i.to_f64()/255.0)*t.to_f32().to_f64()),
+        _ => i.to_f64()
+    }
+    std.num.clamp(value, 0.0, 255.0).to_u32()
+}
+
+// Keep consecutive color operations in straight RGBA. Re-premultiplying
+// after each opacity change loses color information at low alpha.
+priv fn filter_color(mut pixels: [u32], f: Filter, first: bool, last: bool) {
+    let transfer = f is .Brightness(_) || f is .Contrast(_) || f is .Invert(_) || f is .Opacity(_)
+    let table = [0u32; 256]
+    if transfer { for i in 0..256u64 { table[i] = transfer_value(f, i.to_u32()) } }
+    // A single linear RGB transform commutes with alpha multiplication.
+    // Stay in associated color to avoid two extra quantization steps.
+    let associated = first && last && !transfer
+    let m = color_matrix(f)
+    let previous = 0u32
+    let result = 0u32
+    for p in mut pixels {
+        if previous == p { p = result; continue }
+        previous = p
+        let q = if first && !associated { readback(p) } else { p }
+        let a = q & 255
+        let r = q>>24
+        let g = (q>>16) & 255
+        let b = (q>>8) & 255
+        if f is .Opacity(_) {
+            result = (q & 0xffffff00) | table[a.to_u64()]
+        } else if transfer {
+            result = (table[r.to_u64()]<<24) | (table[g.to_u64()]<<16) | (table[b.to_u64()]<<8) | a
+        } else {
+            let limit = if associated { a.to_f32() } else { 255.0f32 }
+            result = a
+            for j in 0..3u64 {
+                let v = m[j*3]*r.to_f32()+m[j*3+1]*g.to_f32()+m[j*3+2]*b.to_f32()
+                result |= std.num.clamp(v, 0.0, limit).round_ties_even().to_u32() << (24-8*j.to_u32())
+            }
+        }
+        if last && !associated { result = premul(result, 255) }
+        p = result
+    }
+}
+
+priv fn spatial(f: Filter) -> bool {
+    f is .Blur(_) || f is .DropShadow { x: _, y: _, sigma: _, color: _ }
+}
+
+// A tightly cropped premultiplied source in device coordinates. Its origin
+// can lie outside the destination, including on the negative side.
+priv struct Layer {
+    x: i64 = 0, y: i64 = 0, w: u64 = 0, h: u64 = 0
+    pixels: Vec<u32>
+}
+
+priv fn source_layer(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind, bounds: Rect,
+                     shade: (f64, f64, u32, u64, u64) -> u32) -> Layer {
+    let m = c.state.matrix
+    m.e -= bounds.left
+    m.f -= bounds.top
+    let local = Rect { left: 0.0, top: 0.0, right: bounds.right-bounds.left, bottom: bounds.bottom-bounds.top }
+    let mask = Mask { bytes: [] }
+    raster(mut c, path, rule, m, .LayerMask { bounds: local }, mut mask)
+    let w = mask.x1-mask.x0
+    let h = mask.y1-mask.y0
+    let x0 = bounds.left.to_i64()+mask.x0.to_i64()
+    let y0 = bounds.top.to_i64()+mask.y0.to_i64()
+    let pixels = Vec.with_capacity<u32>(w*h)
+    let det = determinant(m)
+    for y in 0..h {
+        for x in 0..w {
+            let a = scale_byte(mask.bytes[y*w+x].to_u32(), c.state.alpha)
+            if kind is .Solid(color) { pixels.push(premul(color, a)); continue }
+            let dx = (x+mask.x0).to_f64()+0.5-m.e
+            let dy = (y+mask.y0).to_f64()+0.5-m.f
+            let u = (m.d*dx-m.c*dy)/det
+            let v = (m.a*dy-m.b*dx)/det
+            pixels.push(shade(u, v, a, ((x0+x.to_i64()) & 7).to_u64(), ((y0+y.to_i64()) & 7).to_u64()))
+        }
+    }
+    Layer { x: x0, y: y0, w, h, pixels: move pixels }
+}
+
+priv fn blur_plane(layer: Layer, shift: u32, sigma: f64) -> Vec<u8> {
+    let (window, pad) = box_kernel(sigma)
+    let plane = Vec.with_capacity_u8(layer.pixels.len())
+    for p in layer.pixels { plane.push(((p>>shift) & 255).to_u8()) }
+    if pad == 0 { return plane }
+    let tmp = blur_axis(plane.view_of(), layer.w, layer.h, sigma, window, pad, true)
+    blur_axis(tmp.view_of(), layer.h, layer.w+2*pad, sigma, window, pad, true)
+}
+
+// One lane per premultiplied channel. Prefix sums wrap modulo 2^32,
+// but their third difference is at most 255*254*254*255 and fits in u32.
+@overflow(wrap)
+priv fn blur_rgba(src: [u32], w: u64, h: u64, window: u64, pad: u64) -> Vec<u32> {
+    let v = window | 1
+    let div = window*window*v
+    let reciprocal = (4294967296u64+div/2)/div
+    let half = word4(((div+1)/2).to_u32())
+    let count = w+2*pad
+    let start = 2*window+v
+    let prefix = Vec.filled<simd<u32, 4>>(start+count, word4(0))
+    let dst = Vec.filled<u32>(count*h, 0)
+    let shifts = std.simd.u32x4.from_array([24,16,8,0])
+    let y = 0u64
+    while y < h {
+        let end = y+1
+        while end < h {
+            let first = y*w
+            let next = end*w
+            let j = 0u64
+            while j < w && src[first+j] == src[next+j] { j += 1 }
+            if j < w { break }
+            end += 1
+        }
+        let a = word4(0)
+        let b = word4(0)
+        let z = word4(0)
+        for x in 0..count {
+            if x < w { a += (word4(src[y*w+x]) >> shifts) & word4(255) }
+            b += a
+            z += b
+            let i = start+x
+            prefix[i] = z
+            let pair = prefix[i-window-v]-prefix[i-window]
+            let sum = z+prefix[i-2*window]-prefix[i-v]-prefix[i-start]+pair+pair
+            let c = std.simd.u32x4.to_array(sum+half)
+            let pixel = 0u32
+            for k in 0..4u64 {
+                pixel = (pixel<<8) | ((c[k].to_u64()*reciprocal)>>32).to_u32()
+            }
+            for j in y..end { dst[x*h+j] = pixel }
+        }
+        y = end
+    }
+    dst
+}
+
+priv fn blur_layer(mut layer: Layer, sigma: f64) {
+    let (window, pad) = box_kernel(sigma)
+    if pad == 0 || layer.w == 0 { return }
+    let tmp = blur_rgba(layer.pixels.view_of(), layer.w, layer.h, window, pad)
+    layer.pixels = blur_rgba(tmp.view_of(), layer.h, layer.w+2*pad, window, pad)
+    layer.x -= pad.to_i64()
+    layer.y -= pad.to_i64()
+    layer.w += 2*pad
+    layer.h += 2*pad
+}
+
+priv fn layer_shadow(layer: Layer, dx: f64, dy: f64, sigma: f64, color: u32) -> Layer {
+    if layer.w == 0 || (color & 255) == 0 { return Layer { pixels: [] } }
+    let (_, pad) = box_kernel(sigma)
+    let w = layer.w+2*pad
+    let h = layer.h+2*pad
+    let x = layer.x+dx.floor().to_i64()-pad.to_i64()
+    let y = layer.y+dy.floor().to_i64()-pad.to_i64()
+    let fx = dx-dx.floor()
+    let fy = dy-dy.floor()
+    let bytes = blur_plane(layer, 0, sigma)
+    if fx == 0.0 && fy == 0.0 {
+        let pixels = Vec.with_capacity<u32>(w*h)
+        for a in bytes { pixels.push(premul(color, a.to_u32())) }
+        return Layer { x, y, w, h, pixels: move pixels }
+    }
+    let mask = Mask { x0: 1, y0: 1, x1: w+1, y1: h+1, bytes: move bytes }
+    let pixels = Vec.with_capacity<u32>((w+1)*(h+1))
+    for j in 0..h+1 {
+        for i in 0..w+1 {
+            let a = coverage(mask, i+1, j+1).to_f64()*(1.0-fx)+coverage(mask, i, j+1).to_f64()*fx
+            let b = coverage(mask, i+1, j).to_f64()*(1.0-fx)+coverage(mask, i, j).to_f64()*fx
+            let alpha = (a*(1.0-fy)+b*fy).to_f32()
+            pixels.push(premul(color, (alpha+0.5f32).to_u32()))
+        }
+    }
+    Layer { x, y, w: w+1, h: h+1, pixels: move pixels }
+}
+
+priv fn layer_over(mut dst: Layer, src: Layer) {
+    let dx = (src.x-dst.x).to_u64()
+    let dy = (src.y-dst.y).to_u64()
+    let out = dst.pixels.view_of_mut()
+    for y in 0..src.h {
+        let i = (y+dy)*dst.w+dx
+        blend_row(src.pixels.view_of()[y*src.w..(y+1)*src.w], mut out[i..i+src.w], .SourceOver)
+    }
+}
+
+priv fn merge_shadow(mut layer: Layer, move shadow: Layer) {
+    if shadow.w == 0 { return }
+    if layer.w == 0 { layer = move shadow; return }
+    let x = std.num.min(layer.x, shadow.x)
+    let y = std.num.min(layer.y, shadow.y)
+    let w = std.num.max(layer.x+layer.w.to_i64(), shadow.x+shadow.w.to_i64())-x
+    let h = std.num.max(layer.y+layer.h.to_i64(), shadow.y+shadow.h.to_i64())-y
+    let result = Layer { x, y, w: w.to_u64(), h: h.to_u64(), pixels: Vec.filled<u32>((w*h).to_u64(), 0) }
+    layer_over(mut result, shadow)
+    layer_over(mut result, layer)
+    layer = move result
+}
+
+priv fn composite_layer(mut c: Canvas, layer: Layer, tile: Rect, clip: Mask, clipped: bool) {
+    let wide = unbounded(c.state.op)
+    let width = c.surface.width.to_u64()
+    let masks = c.masks.len()
+    let x0 = if wide { tile.left.to_i64() } else { std.num.max(tile.left.to_i64(), layer.x) }
+    let y0 = if wide { tile.top.to_i64() } else { std.num.max(tile.top.to_i64(), layer.y) }
+    let x1 = if wide { tile.right.to_i64() } else { std.num.min(tile.right.to_i64(), layer.x+layer.w.to_i64()) }
+    let y1 = if wide { tile.bottom.to_i64() } else { std.num.min(tile.bottom.to_i64(), layer.y+layer.h.to_i64()) }
+    if x0 >= x1 || y0 >= y1 { return }
+    let out = c.surface.pixels.view_of_mut()
+    for y in y0..y1 {
+        if !wide && masks == 0 && !clipped && (!c.opaque || c.state.op == .SourceOver) {
+            let i = (y-layer.y).to_u64()*layer.w+(x0-layer.x).to_u64()
+            let j = y.to_u64()*width+x0.to_u64()
+            let n = (x1-x0).to_u64()
+            blend_row(layer.pixels.view_of()[i..i+n], mut out[j..j+n], c.state.op)
+            continue
+        }
+        for x in x0..x1 {
+            let dx = x.to_u64()
+            let dy = y.to_u64()
+            let i = dy*width+dx
+            let a = if clipped { coverage(clip, dx, dy) } else { 255u32 }
+            if masks > 0 { a = scale_byte(a, coverage(c.masks[masks-1], dx, dy)) }
+            let src = if x >= layer.x && y >= layer.y && x < layer.x+layer.w.to_i64() && y < layer.y+layer.h.to_i64() {
+                layer.pixels[(y-layer.y).to_u64()*layer.w+(x-layer.x).to_u64()]
+            } else { 0u32 }
+            out[i] = masked_composite(src, out[i], c.state.op, a)
+        }
+    }
+}
+
+priv fn shadow_input(r: Rect, x: f64, y: f64, pad: u64) -> Rect {
+    let p = pad.to_f64()
+    Rect { left: r.left-x.ceil()-p, top: r.top-y.ceil()-p,
+           right: r.right-x.floor()+p, bottom: r.bottom-y.floor()+p }
+}
+
+// Work backwards from a requested region. A nearby drop shadow shares the
+// source raster. For disjoint inputs evaluate just the two contributing
+// regions, so memory use cannot grow with the distance between them.
+priv fn filter_region(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind,
+                      shade: (f64, f64, u32, u64, u64) -> u32, area: Rect, count: u64, depth: u64) -> Layer {
+    let bounds = area
+    let start = count
+    let layer = Layer { pixels: [] }
+    while start > 0 {
+        let f = c.state.filters[start-1]
+        if f is .Blur(sigma) {
+            if !sigma.is_finite() || sigma > 2147483647.0 { return layer }
+            let needed = shadow_input(bounds,0.0,0.0,blur_support(sigma))
+            if sigma > MAX_BOX_SIGMA {
+                if depth >= 8 || (needed.right-needed.left)*(needed.bottom-needed.top) > 4194304.0 { return layer }
+                let src = filter_region(mut c,path,rule,kind,shade,needed,start-1,depth+1)
+                let center = Point { x: c.surface.width.to_f64()*0.5,y: c.surface.height.to_f64()*0.5 }
+                layer = large_blur(move src,bounds,center,sigma,.None)
+                break
+            }
+            bounds = needed
+        } else if f is .DropShadow { x, y, sigma, color } {
+            if !x.is_finite() || !y.is_finite() || !sigma.is_finite() ||
+                x.abs() > 2147483647.0 || y.abs() > 2147483647.0 || sigma > 2147483647.0 { return layer }
+            let blur = std.num.clamp(sigma, 0.0, MAX_BOX_SIGMA)
+            let (_, pad) = box_kernel(blur)
+            let needed = shadow_input(bounds, x, y, pad)
+            if x.abs() > 512.0 || y.abs() > 512.0 {
+                if depth >= 8 { return layer }
+                layer = filter_region(mut c, path, rule, kind, shade, bounds, start-1, depth+1)
+                let src = filter_region(mut c, path, rule, kind, shade, needed, start-1, depth+1)
+                let under = layer_shadow(src, x, y, blur, color)
+                merge_shadow(mut layer, move under)
+                break
+            }
+            bounds.left = std.num.min(bounds.left, needed.left)
+            bounds.top = std.num.min(bounds.top, needed.top)
+            bounds.right = std.num.max(bounds.right, needed.right)
+            bounds.bottom = std.num.max(bounds.bottom, needed.bottom)
+        }
+        if (bounds.right-bounds.left)*(bounds.bottom-bounds.top) > 4194304.0 { return layer }
+        start -= 1
+    }
+    if start == 0 { layer = source_layer(mut c, path, rule, kind, bounds, shade) }
+    let filters = c.state.filters.view_of()
+    for j in start..count {
+        let f = filters[j]
+        if layer.w == 0 { break }
+        if f is .Blur(sigma) { blur_layer(mut layer, std.num.clamp(sigma, 0.0, MAX_BOX_SIGMA)) }
+        else if f is .DropShadow { x, y, sigma, color } {
+            let under = layer_shadow(layer, x, y, std.num.clamp(sigma, 0.0, MAX_BOX_SIGMA), color)
+            merge_shadow(mut layer, move under)
+        } else {
+            let first = j == 0 || spatial(filters[j-1])
+            let last = j+1 == count || spatial(filters[j+1])
+            filter_color(mut layer.pixels.view_of_mut(), f, first, last)
+        }
+    }
+    layer
+}
+
+priv fn draw_filtered(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind,
+                      shade: (f64, f64, u32, u64, u64) -> u32) {
+    let shadow = c.state.shadow
+    let casts = casts_shadow(c) && shadow.offset_x.abs() <= 2147483647.0 && shadow.offset_y.abs() <= 2147483647.0
+    let full = full_rect(c)
+    let clip = Mask { bytes: [] }
+    let r = c.state.clip
+    let clipped = c.planes.len() > 0 || r.left > 0.0 || r.top > 0.0 || r.right < full.right || r.bottom < full.bottom
+    if clipped {
+        let rect = Path.new()
+        rect.rect(0.0, 0.0, full.right, full.bottom)
+        raster(mut c, rect, .NonZero, Matrix {}, .ClippedMask, mut clip)
+    }
+    let count = c.state.filters.len()
+    let support = blur_support(shadow.blur*0.5)
+    let distant = casts && (shadow.blur > 2.0*MAX_BOX_SIGMA || shadow.offset_x.abs() > 512.0 || shadow.offset_y.abs() > 512.0)
+    let mx = if casts && !distant { support.to_f64()+shadow.offset_x.abs().ceil() } else { 0.0 }
+    let my = if casts && !distant { support.to_f64()+shadow.offset_y.abs().ceil() } else { 0.0 }
+    let y = 0.0
+    while y < full.bottom {
+        let x = 0.0
+        while x < full.right {
+            let tile = Rect { left: x, top: y, right: std.num.min(full.right, x+512.0), bottom: std.num.min(full.bottom, y+512.0) }
+            let bounds = Rect { left: x-mx, top: y-my, right: tile.right+mx, bottom: tile.bottom+my }
+            let layer = filter_region(mut c, path, rule, kind, shade, bounds, count, 0)
+            if casts {
+                let sigma = std.num.min(MAX_BOX_SIGMA, shadow.blur*0.5)
+                let under = if distant {
+                    let needed = shadow_input(tile, shadow.offset_x, shadow.offset_y, support)
+                    let source = filter_region(mut c, path, rule, kind, shade, needed, count, 0)
+                    if shadow.blur > 2.0*MAX_BOX_SIGMA {
+                        let center = Point { x: full.right*0.5,y: full.bottom*0.5 }
+                        large_blur(move source,tile,center,shadow.blur*0.5,.Some(shadow))
+                    } else { layer_shadow(source, shadow.offset_x, shadow.offset_y, sigma, shadow.color) }
+                } else { layer_shadow(layer, shadow.offset_x, shadow.offset_y, sigma, shadow.color) }
+                composite_layer(mut c, under, tile, clip, clipped)
+            }
+            composite_layer(mut c, layer, tile, clip, clipped)
+            x = tile.right
+        }
+        y = std.num.min(full.bottom, y+512.0)
+    }
+}

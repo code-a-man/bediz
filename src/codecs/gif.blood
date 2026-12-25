@@ -1,0 +1,98 @@
+namespace bediz
+
+// Histogram keys use five high bits per channel. The palette itself keeps
+// the full precision of the mean colour inside each partition.
+@derive(Copy)
+priv struct Bin { count: u64 = 0, red: u64 = 0, green: u64 = 0, blue: u64 = 0 }
+
+@derive(Copy)
+priv struct ColorBox { start: u64, end: u64, score: u64, shift: u32, cut: u32, color: u32 }
+
+@inline(always)
+priv fn bin_index(p: u32) -> u64 {
+    (((p >> 17) & 0x7c00) | ((p >> 14) & 0x03e0) | ((p >> 11) & 31)).to_u64()
+}
+
+priv fn color_box(bins: [Bin], keys: [u32], start: u64, end: u64) -> ColorBox {
+    let sum = Bin {}
+    let lo = [31u32;3]
+    let hi = [0u32;3]
+    for i in start..end {
+        let k = keys[i]
+        let b = bins[k.to_u64()]
+        sum.count += b.count
+        sum.red += b.red
+        sum.green += b.green
+        sum.blue += b.blue
+        for j in 0..3u64 {
+            let v = (k >> (j*5).to_u32()) & 31
+            lo[j] = std.num.min(lo[j],v)
+            hi[j] = std.num.max(hi[j],v)
+        }
+    }
+    let axis = 0u64
+    for j in 1..3u64 { if hi[j]-lo[j] > hi[axis]-lo[axis] { axis = j } }
+    let half = sum.count/2
+    let color = (((sum.red+half)/sum.count).to_u32()<<24) |
+        (((sum.green+half)/sum.count).to_u32()<<16) |
+        (((sum.blue+half)/sum.count).to_u32()<<8) | 255
+    let range = (hi[axis]-lo[axis]).to_u64()
+    ColorBox { start, end, score: range*range*sum.count, shift: (axis*5).to_u32(),
+        cut: (lo[axis]+hi[axis])/2, color }
+}
+
+priv fn quantize_gif(mut pixels: [u8]) {
+    let bins = Vec.filled<Bin>(32768,Bin {})
+    let keys: Vec<u32> = []
+    let limit = 256u64
+    for i in 0..pixels.len()/4 {
+        let p = std.bytes.load_u32_be(pixels,i*4)
+        if p == 0 { limit = 255; continue }
+        let k = bin_index(p)
+        if bins[k].count == 0 { keys.push(k.to_u32()) }
+        bins[k].count += 1
+        bins[k].red += (p >> 24).to_u64()
+        bins[k].green += ((p >> 16) & 255).to_u64()
+        bins[k].blue += ((p >> 8) & 255).to_u64()
+    }
+    let boxes: Vec<ColorBox> = []
+    boxes.push(color_box(bins,keys,0,keys.len()))
+    while boxes.len() < limit {
+        let best = 0u64
+        for i in 1..boxes.len() { if boxes[i].score > boxes[best].score { best = i } }
+        let b = boxes[best]
+        if b.score == 0 { break }
+        let mid = b.start
+        for i in b.start..b.end {
+            if ((keys[i] >> b.shift) & 31) <= b.cut {
+                std.slice.swap(mut keys.view_of_mut(),i,mid)
+                mid += 1
+            }
+        }
+        boxes[best] = color_box(bins,keys,b.start,mid)
+        boxes.push(color_box(bins,keys,mid,b.end))
+    }
+    let palette = Vec.filled<u32>(32768,0)
+    for b in boxes {
+        for i in b.start..b.end { palette[keys[i].to_u64()] = b.color }
+    }
+    for i in 0..pixels.len()/4 {
+        let p = std.bytes.load_u32_be(pixels,i*4)
+        if p != 0 { std.bytes.store_u32_be_slice(mut pixels,i*4,palette[bin_index(p)]) }
+    }
+}
+
+pub fn Canvas.gif(c: Canvas) -> Vec<u8> fails { image.Error } {
+    let frame = rgba(c.surface,false,c.opaque)
+    let pixels = frame.pixels.view_of_mut()
+    for i in 0..pixels.len()/4 {
+        if pixels[i*4+3] != 0 { pixels[i*4+3] = 255 }
+    }
+    // Preserve exact colours when they already fit a single GIF palette.
+    if frame.w > 65535 || frame.h > 65535 { fail image.Error.PixelLimit { w: frame.w, h: frame.h } }
+    let .Ok(data) = try image.gif_encode(frame) else {
+        quantize_gif(mut frame.pixels.view_of_mut())
+        return image.gif_encode(frame)?
+    }
+    move data
+}

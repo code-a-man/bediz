@@ -1,0 +1,161 @@
+namespace bediz
+
+// Choose a power-of-two subdivision from the control polygon's deviation
+// from the chord. Coordinates here are in 1/256 pixel units.
+priv fn chord_error(a: i64, b: i64, c: i64, d: i64, cubic: bool) -> i64 {
+    if !cubic { return ((2*b-a-d) >> 2).abs() }
+    let start = ((8*a-15*b+6*c+d)*19) >> 9
+    let end = ((a+6*b-15*c+8*d)*19) >> 9
+    std.num.max(start.abs(),end.abs())
+}
+
+priv fn grid_curve_steps(a: Point, b: Point, c: Point, d: Point, cubic: bool) -> u64 {
+    let dx = chord_error((a.x*256.0).to_i64(),(b.x*256.0).to_i64(),(c.x*256.0).to_i64(),(d.x*256.0).to_i64(),cubic)
+    let dy = chord_error((a.y*256.0).to_i64(),(b.y*256.0).to_i64(),(c.y*256.0).to_i64(),(d.y*256.0).to_i64(),cubic)
+    let distance = (std.num.max(dx,dy)+std.num.min(dx,dy)/2+16)/32
+    let steps = if cubic { 2u64 } else { 1u64 }
+    while distance >= 2 && steps < 64 { steps *= 2; distance /= 4 }
+    std.num.max(steps,2u64)
+}
+
+priv fn edge_point(p: Point) -> Point {
+    Point { x: (p.x*256.0).floor()/256.0, y: (p.y*256.0).floor()/256.0 }
+}
+
+priv fn curve_rise(slope: i64, dx: i64, dy: i64) -> i64 {
+    let rate = (slope >> 10).abs()
+    if rate == 0 { return 0 }
+    if rate < 1024 { return 4194304/rate }
+    grid_ratio(dy,dx).abs()
+}
+
+// Scan a y-monotone Bezier in increasing y. Keep its unsnapped parameter
+// samples separate from the endpoints used for the next coverage band.
+priv fn grid_curve(mut edges: Vec<GridEdge>, start: Point, end: Point,
+                   first: Point, second: Point, cubic: bool, continuous: bool = false) -> bool {
+    for p in [start,end,first,second] {
+        if !drawable_point(p) || p.x.abs() > 32767.0 || p.y.abs() > 32767.0 { return false }
+    }
+    let up = start.y > end.y
+    let a = edge_point(if up { end } else { start })
+    let d = edge_point(if up { start } else { end })
+    let b = edge_point(if up { second } else { first })
+    let c = edge_point(if up { first } else { second })
+    if a.y > b.y || b.y > c.y || c.y > d.y { return false }
+    let n = grid_curve_steps(a,b,c,d,cubic)
+    let x = (a.x*65536.0).floor().to_i64()
+    let y = (a.y*4.0+0.5).floor().to_i64()
+    let stop = (d.y*4.0+0.5).floor().to_i64()
+    let bias = y.to_f64()/4.0-a.y
+    let prev = a.y+bias
+    let first_edge = edges.len()
+    for i in 1..n+1 {
+        let t = i.to_f64()/n.to_f64()
+        let p = if cubic { cubic_at(a,b,c,d,t,t,t) } else { quad_at(a,b,d,t,t) }
+        let u = (p.x*65536.0).floor().to_i64()
+        let v = if i == n { stop*16384 } else { ((p.y+bias)*65536.0).floor().to_i64() }
+        let next = std.num.min(stop,(v+8192) >> 14)
+        let dx = (u-x) >> 10
+        let long = !cubic && i < n && p.y+bias-prev >= 2.0 && (p.x-x.to_f64()/65536.0).abs() < (p.y+bias-prev)*64.0
+        prev = p.y+bias
+        let dy = if long { (v-y*16384) >> 10 } else { (next-y)*16 }
+        if dy <= 0 { if cubic { x = u }; continue }
+        let slope = if cubic { dx*UNIT_X/dy } else { grid_ratio(dx,dy) }
+        let target = u
+        if long {
+            next = std.num.min(stop,((v+32768) >> 16)*4)
+            u -= (slope*(v-next*16384)) >> 16
+        }
+        let edge = GridEdge { x,top: y,end: next,slope,rise: curve_rise(slope,dx,dy),winding: if up { -1i64 } else { 1i64 } }
+        // In a winding fill, another edge can split this row. Defer
+        // subsequent segments until the actual endpoint is known.
+        // Negative dy marks cubic steps with a prescribed derivative.
+        if continuous {
+            edge.chain = first_edge+1
+            if edges.len() > first_edge { edge.x = target; edge.dy = if cubic && i < n { -dy } else { dy } }
+        }
+        edges.push(edge)
+        x = u
+        y = next
+        if y == stop { break }
+    }
+    true
+}
+
+// The convex walker can restart its two edges at the geometric samples.
+// Winding fills must retain the accumulated x to keep the edge order.
+priv fn convex_controls(part: Contour) -> bool {
+    let a = part.points[part.points.len()-1]
+    let b = part.points[0]
+    let turn = 0.0
+    let curve = 0u64
+    for i in 1..part.points.len()+1 {
+        let d = part.points[i%part.points.len()]
+        let u = d
+        let v = d
+        if curve < part.curves.len() && part.curves[curve].index == i {
+            match part.curves[curve].bend {
+                .Quad { control } => { u = control },
+                .Cubic { first,second } => { u = first; v = second },
+                // For mixed contours the chord alone cannot certify the
+                // turns on either side of an elliptical arc.
+                _ => {
+                    let n = part.points.len()
+                    return part.curves.len() == 1 && (n == 2 || (n == 3 && same(part.points[0],part.points[2])))
+                }
+            }
+            curve += 1
+        }
+        for p in [u,v,d] {
+            if same(p,b) { continue }
+            let cross = det2(delta_point(b,a),delta_point(p,b))
+            if turn*cross < 0.0 { return false }
+            if cross != 0.0 { turn = cross }
+            a = b
+            b = p
+        }
+    }
+    true
+}
+
+priv fn grid_cubic(mut edges: Vec<GridEdge>, a: Point, b: Point, c: Point, d: Point, continuous: bool) -> bool {
+    if (a.y <= b.y && b.y <= c.y && c.y <= d.y) || (a.y >= b.y && b.y >= c.y && c.y >= d.y) {
+        return grid_curve(mut edges,a,d,b,c,true,continuous)
+    }
+    let w = b.y-a.y
+    let v = c.y-b.y-w
+    let u = d.y-c.y-(c.y-b.y)-v
+    let disc = v*v-u*w
+    if disc < 0.0 { return false }
+    let q = -v-disc.sqrt().copysign(v)
+    let t = if u == 0.0 { 1.0 } else { q/u }
+    let r = if q == 0.0 { 1.0 } else { w/q }
+    if t > r { let tmp = r; r = t; t = tmp }
+    let start = 0.0
+    let from = a
+    for end in [t,r,1.0] {
+        if end <= start || end > 1.0 { continue }
+        let to = cubic_at(a,b,c,d,end,end,end)
+        let left = cubic_at(a,b,c,d,start,start,end)
+        let right = cubic_at(a,b,c,d,start,end,end)
+        if start > 0.0 { left.y = from.y }
+        if end < 1.0 { right.y = to.y }
+        if !grid_curve(mut edges,from,to,left,right,true,continuous) { return false }
+        start = end
+        from = to
+    }
+    true
+}
+
+priv fn grid_quad(mut edges: Vec<GridEdge>, a: Point, p: Point, b: Point, continuous: bool, limit: Rect) -> bool {
+    if (p.y-a.y)*(p.y-b.y) <= 0.0 { return quad_strip(mut edges,a,p,b,continuous,limit) }
+    // Split at the horizontal tangent. Both halves share the same
+    // extremum, including after grid rounding.
+    let t = (a.y-p.y)/(a.y-2.0*p.y+b.y)
+    let u = mix_point(a,p,t)
+    let v = mix_point(p,b,t)
+    let peak = mix_point(u,v,t)
+    u.y = peak.y
+    v.y = peak.y
+    quad_strip(mut edges,a,u,peak,continuous,limit) && quad_strip(mut edges,peak,v,b,continuous,limit)
+}

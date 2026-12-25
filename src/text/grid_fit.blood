@@ -1,0 +1,58 @@
+namespace bediz
+
+// Light vertical fitting keeps fractional advances. Align the round x-height
+// to the pixel grid and use the same descender zone for nearby glyphs.
+@derive(Copy)
+priv struct VerticalGrid { scale: f64, original: f64, heavy: bool, cap: f64, descent: f64 }
+
+priv fn font_zone(f: Font, code: u32, edge: u64, scale: f64) -> f64 fails { FontError } {
+    let id = f.glyph_id(code)?
+    if id == 0 { return 0.0 }
+    let .Some(box) = ink_bounds(f,id)? else { return 0.0 }
+    box[edge].abs()*scale
+}
+
+priv fn vertical_grid(f: Font, scale: f64) -> VerticalGrid fails { FontError } {
+    let x = (font_zone(f,111,3,scale)?*64.0).round()/64.0
+    let adjusted = scale
+    if x > 0.0 {
+        let fit = scale*(x+0.625).floor()/x
+        if fit > 0.0 && (fit-scale).abs()*f.units.to_f64() < 2.0 { adjusted = fit }
+    }
+    VerticalGrid { scale: adjusted, original: scale, heavy: f.spacing.heavy, cap: font_zone(f,72,3,adjusted)?, descent: font_zone(f,112,1,adjusted)? }
+}
+
+priv fn fit_vertical(grid: VerticalGrid, value: f64) -> f64 {
+    let y = value*grid.scale
+    if y < 0.0 && grid.descent > 0.0 && (y+grid.descent).abs() < 0.75 { return -grid.descent.round() }
+    // Avoid lifting an already aligned heavy stem by a whole pixel.
+    let original = value*grid.original
+    if grid.heavy && original > grid.cap && original == original.floor() { return original }
+    if !grid.heavy && grid.cap > 0.0 && y > grid.cap && y-grid.cap.round() < 1.0 { return grid.cap.round() }
+    y.round()
+}
+
+priv fn fit_outline(f: Font, id: u64, mut shape: Outline, scale: f64) fails { FontError } {
+    let grid = vertical_grid(f,scale)?
+    let bottom = 0.0
+    let top = 0.0
+    for p in shape.points {
+        bottom = std.num.min(bottom,p.y)
+        top = std.num.max(top,p.y)
+    }
+    let above = if top > 0.0 { fit_vertical(grid,top)/(top*scale) } else { 1.0 }
+    let below = if bottom < 0.0 { fit_vertical(grid,bottom)/(bottom*scale) } else { 1.0 }
+    // Static glyf snapshots have integral points, but the variation
+    // records retain the exact extrema. Restore them before grid fitting.
+    let bounds: Option<[f64;4]> = if f.instance_ink.end != 0 { ink_bounds(f,id)? } else { .None }
+    // Preserve subpixel horizontal placement in 26.6 outline coordinates.
+    for p in mut shape.points {
+        if bounds is .Some(box) {
+            if p.x == (box[0]+0.5).floor() { p.x = box[0] }
+            else if p.x == (box[2]+0.5).floor() { p.x = box[2] }
+        }
+        p.x = (p.x*scale*64.0).round()/(scale*64.0)
+        let sy = if p.y < 0.0 { below } else { above }
+        p.y = (p.y*sy*scale*64.0).round()/(scale*64.0)
+    }
+}

@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 486" width="1200" height="486" role="img" aria-labelledby="title desc">
+  <title id="title">CPU throughput on Apple M4, in images per second</title>
+  <desc id="desc">Bars follow column order and scale independently per row. Report chart, Bediz 126.5 (1.91×), @napi-rs/canvas 66.3 (1×), canvas 50.5 (0.76×). Watermark, Bediz 129.8 (2.06×), @napi-rs/canvas 63 (1×), canvas 44.6 (0.71×). Thumbnail, Bediz 491.9 (1.80×), @napi-rs/canvas 273.9 (1×), canvas 129.9 (0.47×). Profile card · PNG 6, Bediz 283 (2.18×), @napi-rs/canvas 130 (1×), canvas 102 (0.78×). Profile card · PNG 1, Bediz 1,402 (2.43×), @napi-rs/canvas 578 (1×), canvas 330 (0.57×).</desc>
+  <defs>
+    <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse">
+      <path d="M-1 1L1-1M0 7L7 0M6 8L8 6" stroke="#eeeaea" stroke-width="2"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="486" fill="#090909"/>
+  <g font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="23" fill="#eae7e7">
+    <g font-size="20" fill="#b9b4b5">
+      <text x="36" y="51">IMAGES / SEC</text>
+      <text x="339" y="51">napi-rs = 1×</text>
+      <g text-anchor="end">
+        <text x="771" y="51" fill="#ff5268">bediz</text>
+        <text x="1005" y="51">@napi-rs/canvas</text>
+        <text x="1164" y="51">canvas</text>
+      </g>
+    </g>
+  <g transform="translate(0 111)">
+    <text x="36" y="7">Report chart</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="161.0" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="122.6" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">126.5</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">1.91×</text>
+      <text x="1005" y="-3" fill="#eae7e7">66.3</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">50.5</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.76×</text>
+    </g>
+  </g>
+  <g transform="translate(0 177)">
+    <text x="36" y="7">Watermark</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="149.0" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="105.6" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">129.8</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.06×</text>
+      <text x="1005" y="-3" fill="#eae7e7">63</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">44.6</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.71×</text>
+    </g>
+  </g>
+  <g transform="translate(0 243)">
+    <text x="36" y="7">Thumbnail</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="170.9" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="81.1" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">491.9</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">1.80×</text>
+      <text x="1005" y="-3" fill="#eae7e7">273.9</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">129.9</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.47×</text>
+    </g>
+  </g>
+  <g transform="translate(0 309)">
+    <text x="36" y="7">Profile card · PNG 6</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="141.0" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="110.7" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">283</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.18×</text>
+      <text x="1005" y="-3" fill="#eae7e7">130</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">102</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.78×</text>
+    </g>
+  </g>
+  <g transform="translate(0 375)">
+    <text x="36" y="7">Profile card · PNG 1</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="126.6" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="72.3" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">1,402</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.43×</text>
+      <text x="1005" y="-3" fill="#eae7e7">578</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">330</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.57×</text>
+    </g>
+  </g>
+    <g font-size="19" fill="#b9b4b5">
+      <text x="36" y="445">Apple M4   /   Node 24.15.0   /   CPU</text>
+      <text x="1164" y="445" text-anchor="end">PNG level 6 unless marked PNG 1</text>
+    </g>
+  </g>
+</svg>

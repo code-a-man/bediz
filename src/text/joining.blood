@@ -1,0 +1,116 @@
+namespace bediz
+
+// Apply the default Arabic single-substitution forms for a cursive word.
+// Use the font's initial and final coverage to find joining boundaries.
+priv fn joining_forms(b: [u8], tag: u64) -> Vec<u64> fails { FontError } {
+    let features = word(b,6)?
+    let list = word(b,8)?
+    let out: Vec<u64> = []
+    for i in 0..word(b,features)? {
+        let rec = features+2+6*i
+        if dword(b,rec)? != tag { continue }
+        let feature = features+word(b,rec+4)?
+        for j in 0..word(b,feature+2)? {
+            let index = word(b,feature+4+2*j)?
+            if index >= word(b,list)? { fail FontError.Malformed }
+            let lookup = list+word(b,list+2+2*index)?
+            if word(b,lookup)? != 1 { continue }
+            if out.len() >= 32 || word(b,lookup+4)? > 64 { fail FontError.Limit }
+            out.push(lookup)
+        }
+        break
+    }
+    out
+}
+
+priv fn joining_run(f: Font, text: str) -> Vec<u64> fails { FontError } {
+    if f.gsub.end == 0 { return [] }
+    for c in text.chars() {
+        if !(c >= 0x621 && c <= 0x63a || c >= 0x641 && c <= 0x64a) { return [] }
+    }
+    let b = f.bytes.view_of()[f.gsub.start..f.gsub.end]
+    let initial = joining_forms(b,0x696e6974)?
+    let medial = joining_forms(b,0x6d656469)?
+    let final = joining_forms(b,0x66696e61)?
+    if initial.len() == 0 || final.len() == 0 { return [] }
+    let ids: Vec<u64> = []
+    let prev = 0u64
+    let start = 0u64
+    let joined = false
+    for c in text.chars() {
+        let id = f.glyph_id(c)?
+        let end = required_glyph(b,final.view_of(),id,f.glyphs)?
+        let connects = start != prev && end != id
+        if connects {
+            ids[ids.len()-1] = if joined { required_glyph(b,medial.view_of(),prev,f.glyphs)? } else { start }
+        }
+        ids.push(if connects { end } else { id })
+        prev = id
+        start = required_glyph(b,initial.view_of(),id,f.glyphs)?
+        joined = connects
+    }
+    for i in 0..ids.len()/2 {
+        let j = ids.len()-1-i
+        let left = ids[i]
+        ids[i] = ids[j]
+        ids[j] = left
+    }
+    ids
+}
+
+// A chained positioning rule can shift a joined glyph and its advance by
+// the same amount. In visual order the following logical glyph is on the left.
+priv fn joining_adjustments(f: Font, ids: [u64]) -> Vec<f64> fails { FontError } {
+    let b = f.bytes.view_of()[f.gpos.start..f.gpos.end]
+    if b.len() == 0 || ids.len() < 2 { return [] }
+    let features = word(b,6)?
+    let .Some(index) = script_kern(b,features,0x61726162)? else { return [] }
+    let list = word(b,8)?
+    let feature = features+word(b,features+6+6*index)?
+    let shifts = Vec.filled<f64>(ids.len(),0.0)
+    let work = 0u64
+    for j in 0..word(b,feature+2)? {
+        let lookup = lookup_offset(b,list,word(b,feature+4+2*j)?)?
+        if word(b,lookup)? != 9 && word(b,lookup)? != 8 { continue }
+        let count = word(b,lookup+4)?
+        work += count*ids.len()
+        if work > 4000000 { fail FontError.Limit }
+        for i in 1..ids.len() {
+            for k in 0..count {
+                let .Some(at) = positioning_subtable(b,lookup,k,8)? else { continue }
+                // Format 3, one input, no backtrack, one lookahead.
+                if word(b,at)? != 3 || word(b,at+2)? != 0 || word(b,at+4)? != 1 ||
+                    word(b,at+8)? != 1 || word(b,at+12)? != 1 || word(b,at+14)? != 0 { continue }
+                if range_value(b,at+word(b,at+6)?,ids[i],true)? == std.u64.MAX ||
+                    range_value(b,at+word(b,at+10)?,ids[i-1],true)? == std.u64.MAX { continue }
+                let action = lookup_offset(b,list,word(b,at+16)?)?
+                for n in 0..word(b,action+4)? {
+                    let .Some(sub) = positioning_subtable(b,action,n,1)? else { continue }
+                    if word(b,sub+4)? != 5 { continue }
+                    let pos = range_value(b,sub+word(b,sub+2)?,ids[i],true)?
+                    if pos == std.u64.MAX { continue }
+                    let value = sub+6
+                    if word(b,sub)? == 2 && pos < word(b,sub+6)? { value += 2+4*pos }
+                    else if word(b,sub)? != 1 { continue }
+                    let shift = signed_word(b,value)?
+                    if shift == signed_word(b,value+2)? { shifts[i] += shift.to_f64() }
+                    break
+                }
+                break
+            }
+        }
+    }
+    shifts
+}
+
+priv fn lookup_offset(b: [u8], list: u64, index: u64) -> u64 fails { FontError } {
+    if index >= word(b,list)? { fail FontError.Malformed }
+    list+word(b,list+2+index*2)?
+}
+
+priv fn positioning_subtable(b: [u8], lookup: u64, index: u64, kind: u64) -> Option<u64> fails { FontError } {
+    let sub = lookup+word(b,lookup+6+index*2)?
+    if word(b,lookup)? == kind { return .Some(sub) }
+    if word(b,lookup)? != 9 || word(b,sub)? != 1 || word(b,sub+2)? != kind { return .None }
+    .Some(sub+dword(b,sub+4)?)
+}

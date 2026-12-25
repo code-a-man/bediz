@@ -1,0 +1,86 @@
+namespace bediz
+
+// Split a quarter ellipse into monotone quadratics until the conic
+// approximation error is below a quarter of a device pixel.
+priv fn conic_depth(dev: f64, weight: f64) -> u32 {
+    let error = dev*(1.0-weight)/(4.0*(1.0+weight))
+    let depth = 0u32
+    while error > 0.25 && depth < 5 { depth += 1; error *= 0.25 }
+    depth
+}
+
+priv fn ellipse_quads(mut edges: Vec<GridEdge>, a: Point, p: Point, b: Point, weight: f32, depth: u32, continuous: bool, limit: Rect) -> bool {
+    if depth == 0 { return grid_quad(mut edges,a,p,b,continuous,limit) }
+    let (lx,mx,rx) = split_axis(a.x.to_f32(),p.x.to_f32(),b.x.to_f32(),weight)
+    let (ly,my,ry) = split_axis(a.y.to_f32(),p.y.to_f32(),b.y.to_f32(),weight)
+    if (p.y-a.y)*(p.y-b.y) <= 0.0 {
+        ly = std.num.clamp(ly,std.num.min(a.y,my),std.num.max(a.y,my))
+        ry = std.num.clamp(ry,std.num.min(b.y,my),std.num.max(b.y,my))
+    }
+    let mid = Point { x: mx, y: my }
+    let first = Point { x: lx,y: ly }
+    let second = Point { x: rx,y: ry }
+    let w = (0.5f32+weight*0.5f32).sqrt()
+    ellipse_quads(mut edges,a,first,mid,w,depth-1,continuous,limit) && ellipse_quads(mut edges,mid,second,b,w,depth-1,continuous,limit)
+}
+
+priv fn grid_ellipse(mut c: Canvas, path: Path, m: Matrix, target: Target, clip: bool, mut mask: Mask) -> bool {
+    if !c.browser_coverage || path.contours.len() != 1 || c.planes.len() != 0 { return false }
+    let part = path.contours[0]
+    if part.points.len() != 2 || part.curves.len() != 1 { return false }
+    let .Arc { center,rx,ry,rotation,start: _,sweep } = part.curves[0].bend else { return false }
+    if sweep.abs() != 2.0*std.f64.PI || (rotation != 0.0 && rx != ry) { return false }
+    let limit = c.state.clip
+    for v in [limit.left,limit.top,limit.right,limit.bottom] { if v.floor() != v { return false } }
+    let aligned = m.b == 0.0 && m.c == 0.0
+    let box = [limit.right,limit.bottom,limit.left,limit.top]
+    let weight = 0.5f32.sqrt()
+    let edges: Vec<GridEdge> = []
+    for dx in [-rx,rx] {
+        for dy in [-ry,ry] {
+            let u = browser_point(m,Point { x: center.x+dx,y: center.y })
+            let v = browser_point(m,Point { x: center.x,y: center.y+dy })
+            let control = browser_point(m,Point { x: center.x+dx,y: center.y+dy })
+            for q in [u,v,control] {
+                if !drawable_point(q) || q.x.abs() > 32767.0 || q.y.abs() > 32767.0 { return false }
+                extend_box(mut box,q)
+            }
+            let (a,b) = if dx*dy > 0.0 { (u,v) } else { (v,u) }
+            let dev = (u.x-2.0*control.x+v.x).hypot(u.y-2.0*control.y+v.y)
+            let depth = conic_depth(dev,weight.to_f64())
+            if !ellipse_quads(mut edges,a,control,b,weight,depth,!aligned,limit) { return false }
+        }
+    }
+    let bounds = Rect { left: std.num.max(limit.left,box[0]),top: std.num.max(limit.top,box[1]),
+                         right: std.num.min(limit.right,box[2]),bottom: std.num.min(limit.bottom,box[3]) }
+    if bounds.right <= bounds.left || bounds.bottom <= bounds.top ||
+        (bounds.right.ceil()-bounds.left.floor())*(bounds.bottom.ceil()-bounds.top.floor()) > 131072.0 { return false }
+    if target is .FillCache { return true }
+    if edges.len() < 2 { return false }
+    if aligned { smooth_grid_joins(mut edges) }
+    let ink = if target is .Surface { color,clear: _ } { color } else {
+        mask = new_mask(bounds,false)
+        0u32
+    }
+    let contained = box[0] >= limit.left && box[1] >= limit.top && box[2] <= limit.right && box[3] <= limit.bottom
+    grid_sweep(mut c.surface,mut mask,mut edges,bounds,ink,.NonZero,aligned,clip,contained)
+    true
+}
+
+priv fn smooth_grid_joins(mut edges: Vec<GridEdge>) {
+    // Continue smooth edges to the row boundary before advancing the
+    // next edge. This avoids a thin seam at a fractional join.
+    edges.sort_by { a,b =>
+        if a.winding == b.winding { std.Ord.cmp(a.top,b.top) } else { std.Ord.cmp(a.winding,b.winding) }
+    }
+    for i in 1..edges.len() {
+        let last = edges[i-1]
+        let next = edges[i]
+        if last.winding != next.winding || last.end != next.top || next.top%4 == 0 ||
+            next.end-next.top < 4 || (last.slope-next.slope).abs() > UNIT_X { continue }
+        let dy = 4-next.top%4
+        edges[i-1].end += dy
+        edges[i].top += dy
+        edges[i].x += (next.slope*dy) >> 2
+    }
+}

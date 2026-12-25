@@ -1,0 +1,152 @@
+namespace bediz
+
+@derive(Copy)
+priv struct Edge { a: Point, b: Point, winding: i64 }
+
+@derive(Copy)
+priv struct Hit { top: f64, bottom: f64, winding: i64 }
+
+priv fn edge_x(e: Edge, y: f64) -> f64 {
+    if e.a.x == e.b.x || y == e.a.y { return e.a.x }
+    if y == e.b.y { return e.b.x }
+    let t = (y-e.a.y)/(e.b.y-e.a.y)
+    e.a.x*(1.0-t) + e.b.x*t
+}
+
+// Mean width to the left of a linear edge inside [lo, hi]. Clipping the
+// ramp leaves a trapezoid between the two limits and a full-width tail.
+priv fn area(edge: Hit, lo: f64, hi: f64) -> f64 {
+    let a = std.num.min(edge.top, edge.bottom)
+    let b = std.num.max(edge.top, edge.bottom)
+    if b <= lo { return 0.0 }
+    if a >= hi { return hi-lo }
+    if a >= lo && b <= hi { return (a-lo + (b-lo))*0.5 }
+    let l = std.num.max(a, lo)
+    let r = std.num.min(b, hi)
+    ((r-l)*((l-lo)+(r-lo))*0.5 + (b-r)*(hi-lo))/(b-a)
+}
+
+priv fn trapezoid(mut row: Vec<f64>, x0: u64, clip: Rect, left: Hit, right: Hit, dy: f64) {
+    let start = std.num.max(clip.left, std.num.min(left.top, left.bottom))
+    let end = std.num.min(clip.right, std.num.max(right.top, right.bottom))
+    if end <= start { return }
+    // Only pixels touched by either slope need the area integral.
+    let full = std.num.max(clip.left, std.num.max(left.top, left.bottom)).ceil()
+    let limit = std.num.min(clip.right, std.num.min(right.top, right.bottom)).floor()
+    let x = start.to_u64()
+    let stop = end.ceil().to_u64()
+    while x < stop {
+        if limit > full && x == full.to_u64() {
+            let until = limit.to_u64()
+            let buf = row.slice_mut(x-x0, until-x0)
+            for value in mut buf { value += dy }
+            x = until
+            continue
+        }
+        let lo = std.num.max(clip.left, x.to_f64())
+        let hi = std.num.min(clip.right, (x+1).to_f64())
+        row[x-x0] += (area(right, lo, hi) - area(left, lo, hi))*dy
+        x += 1
+    }
+}
+
+priv fn integrate(mut row: Vec<f64>, x0: u64, clip: Rect, mut hits: Vec<Hit>, rule: FillRule, dy: f64, y: u32, record: bool, mut bands: Vec<u8>) {
+    let count: i64 = 0
+    let first: u64 = 0
+    for i in 0..hits.len() {
+        if count == 0 { first = i }
+        count = match rule {
+            .NonZero => count + hits[i].winding,
+            .EvenOdd => 1-count
+        }
+        if count == 0 {
+            if record && bands.len() < 32768 {
+                bands.push_u32_be(y)
+                for v in [hits[first].top,hits[first].bottom,hits[i].top,hits[i].bottom,dy] {
+                    bands.push_u64_be(v.to_bits())
+                }
+            }
+            trapezoid(mut row, x0, clip, hits[first], hits[i], dy)
+        }
+    }
+}
+
+@inline
+priv fn hit_before(a: Hit, b: Hit) -> bool {
+    a.top < b.top || (a.top == b.top && a.bottom < b.bottom)
+}
+
+// Glyphs and strokes usually have only two or four active edges. Insert
+// these in place instead of sorting an auxiliary array of indices per band.
+priv fn sort_hits(mut hits: Vec<Hit>) {
+    if hits.len() <= 48 {
+        for i in 1..hits.len() {
+            let h = hits[i]
+            let j = i
+            while j > 0 && hit_before(h, hits[j-1]) {
+                hits[j] = hits[j-1]
+                j -= 1
+            }
+            if j != i { hits[j] = h }
+        }
+    } else {
+        hits.sort_by { a, b =>
+            if hit_before(a, b) { .Less } else if hit_before(b, a) { .Greater } else { .Equal }
+        }
+    }
+}
+
+// Split at vertices and crossings so every band has a constant edge order.
+// Only intersections in this row are needed, never a supersampled surface.
+priv fn scan(mut row: Vec<f64>, x0: u64, clip: Rect, edges: [Edge], mut hits: Vec<Hit>, rule: FillRule, top: f64, end: f64) {
+    let unused: Vec<u8> = []
+    scan_bands(mut row,x0,clip,edges,mut hits,rule,top,end,false,mut unused)
+}
+
+priv fn scan_bands(mut row: Vec<f64>, x0: u64, clip: Rect, edges: [Edge], mut hits: Vec<Hit>, rule: FillRule,
+                   top: f64, end: f64, record: bool, mut bands: Vec<u8>) {
+    let y = top
+    while y < end {
+        let next = end
+        for e in edges {
+            if e.a.y > y { next = std.num.min(next, e.a.y) }
+            if e.b.y > y { next = std.num.min(next, e.b.y) }
+        }
+        hits.clear()
+        let cut = next
+        for e in edges {
+            if e.a.y > y || e.b.y <= y { continue }
+            let a = edge_x(e, y)
+            let b = edge_x(e, next)
+            hits.push(Hit { top: a, bottom: b, winding: e.winding })
+        }
+        sort_hits(mut hits)
+        // A crossing that rounds to y has already happened. Swap those
+        // neighbors now and check the newly adjacent edges before advancing.
+        let i = 1u64
+        while i < hits.len() {
+            let d1 = hits[i-1].bottom-hits[i].bottom
+            if d1 > 0.0 {
+                let d0 = hits[i].top-hits[i-1].top
+                let at = y + (next-y)*(d0/(d0+d1))
+                if at <= y {
+                    let tmp = hits[i-1]
+                    hits[i-1] = hits[i]
+                    hits[i] = tmp
+                    if i > 1 { i -= 1 }
+                    continue
+                }
+                if at < cut { cut = at }
+            }
+            i += 1
+        }
+        if cut < next {
+            let t = (cut-y)/(next-y)
+            for hit in mut hits {
+                hit.bottom = hit.top*(1.0-t) + hit.bottom*t
+            }
+        }
+        integrate(mut row, x0, clip, mut hits, rule, cut-y,top.to_u32(),record,mut bands)
+        y = cut
+    }
+}

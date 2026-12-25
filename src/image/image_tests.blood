@@ -1,0 +1,349 @@
+namespace bediz
+
+test "PNG and lossless WebP preserve premultiplied storage and dimensions" {
+    let c = Canvas.new(3, 2)?
+    c.put_pixel(1, 0, 0x55aaff80)
+    c.put_pixel(2, 1, 0x010203ff)
+    let png = Surface.decode(c.png()?)?
+    let webp = Surface.decode(c.webp()?)?
+    assert png.width() == 3 && webp.height() == 2
+    for y in 0..2i64 {
+        for x in 0..3i64 {
+            assert png.pixel(x, y) == c.pixel(x, y)
+            assert webp.pixel(x, y) == c.pixel(x, y)
+        }
+    }
+}
+
+test "JPEG flattens transparency onto black and respects quality bounds" {
+    let c = Canvas.new(9, 7)?
+    c.fill_rect(0.0, 0.0, 9.0, 7.0, 0xffffff80)
+    let jpg = Surface.decode(c.jpeg(95)?)?
+    assert jpg.width() == 9 && jpg.height() == 7
+    let p = jpg.pixel(4, 3)
+    assert (p & 255) == 255 && (p >> 24) >= 127 && (p >> 24) <= 129
+    assert (try c.jpeg(0)).is_err() && (try c.jpeg(101)).is_err()
+}
+
+test "invalid and truncated image inputs fail before drawing" {
+    assert (try Surface.decode([])).is_err()
+    let partial: [u8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    assert (try Surface.decode(partial)).is_err()
+}
+
+priv fn strip() -> Surface fails { image.Error } {
+    let s = Surface.new(3, 1)?
+    s.put_pixel(0, 0, 0xff0000ff)
+    s.put_pixel(1, 0, 0x00ff00ff)
+    s.put_pixel(2, 0, 0x0000ffff)
+    s
+}
+
+test "source clipping trims the destination proportionally without mirroring negative widths" {
+    let c = Canvas.new(10, 2)?
+    let src = strip()?
+    c.set_image_smoothing(false)
+    c.draw_image_rect(src, ImageRect { x: 4.0, y: 1.0, w: -5.0, h: -1.0 },
+        ImageRect { x: 10.0, y: 2.0, w: -10.0, h: -2.0 })
+    for x in 0..10i64 {
+        assert c.pixel(x, 1) == src.pixel(x/2-1, 0)
+    }
+    c.set_composite(.Copy)
+    c.draw_image_rect(src, ImageRect { x: 7.0, y: 0.0, w: 5.0, h: 1.0 }, src.bounds())
+    c.draw_image_scaled(src, 0.0, 0.0, 0.0, 3.0)
+    c.draw_image(src, std.f64.NAN, 0.0)
+    assert c.pixel(2, 1) == 0xff0000ff
+}
+
+// Skia gm/bleed.cpp, strict source rect constraint.
+test "bilinear sampling never bleeds neighboring sprites into a crop" {
+    let c = Canvas.new(11, 5)?
+    let src = strip()?
+    c.draw_image_rect(src, ImageRect { x: 1.0, y: 0.0, w: 1.0, h: 1.0 },
+        ImageRect { x: 0.0, y: 0.0, w: 11.0, h: 5.0 })
+    for y in 0..5i64 {
+        for x in 0..11i64 { assert c.pixel(x, y) == 0x00ff00ff }
+    }
+}
+
+test "bilinear interpolation preserves color at a transparent edge and smoothing restores" {
+    let s = Surface.new(2, 1)?
+    s.put_pixel(0, 0, 0xff0000ff)
+    s.put_pixel(1, 0, 0x0000ff00)
+    let c = Canvas.new(4, 2)?
+    c.save()
+    c.set_image_smoothing(false)
+    c.draw_image_scaled(s, 0.0, 0.0, 4.0, 1.0)
+    c.restore()
+    c.draw_image_scaled(s, 0.0, 1.0, 4.0, 1.0)
+    assert c.pixel(1, 0) == 0xff0000ff && c.pixel(2, 0) == 0
+    assert c.pixel(1, 1) == 0xff0000bf && c.pixel(2, 1) == 0xff000040
+}
+
+test "image coordinates follow rotation, clipping, global alpha and copy" {
+    let s = strip()?
+    let c = Canvas.new(4, 4)?
+    c.fill_rect(0.0, 0.0, 4.0, 4.0, 0xffffffff)
+    let p = Path.new()
+    p.rect(1.0, 1.0, 2.0, 3.0)
+    c.clip_path(p, .NonZero)
+    c.translate(2.0, 0.0)
+    c.rotate(std.f64.PI/2.0)
+    c.set_global_alpha(0.5)
+    c.set_composite(.Copy)
+    c.draw_image(s, 0.0, 0.0)
+    assert c.pixel(1, 0) == 0xffffffff && c.pixel(1, 1) == 0x00ff0080
+    assert c.pixel(1, 2) == 0x0000ff80 && c.pixel(2, 2) == 0
+}
+
+test "overlapping self draw uses the original pixels" {
+    let c = Canvas.new(5, 1)?
+    let src = strip()?
+    c.draw_image(src, 0.0, 0.0)
+    c.draw_self(src.bounds(), ImageRect { x: 1.0, y: 0.0, w: 3.0, h: 1.0 })
+    assert c.pixel(0, 0) == 0xff0000ff
+    for x in 0..3i64 { assert c.pixel(x+1, 0) == src.pixel(x, 0) }
+}
+
+test "pattern repeat modes include negative coordinates and transparent gaps" {
+    let src = strip()?
+    let p = Path.new()
+    p.rect(-1.0, -1.0, 5.0, 3.0)
+    for mode in [Repeat.Both, Repeat.X, Repeat.Y, Repeat.None] {
+        let c = Canvas.new(5, 3)?
+        c.translate(1.0, 1.0)
+        c.fill_pattern(p, src, mode, .NonZero)
+        let rx = mode == .Both || mode == .X
+        let ry = mode == .Both || mode == .Y
+        assert c.pixel(1, 1) == 0xff0000ff
+        assert c.pixel(0, 1) == (if rx { 0x0000ffffu32 } else { 0u32 })
+        assert c.pixel(1, 0) == (if ry { 0xff0000ffu32 } else { 0u32 })
+        assert (c.pixel(4, 2) != 0) == (rx && ry)
+    }
+}
+
+test "integer image transfer matches the masked path for cropped and translucent rows" {
+    let src = Surface.new(9, 5)?
+    for y in 0..5i64 {
+        for x in 0..9i64 {
+            src.put_pixel(x, y, 0x1267c000 | ((x*51+y*17)%256).to_u32())
+        }
+    }
+    let a = Canvas.new(7, 6)?
+    let b = Canvas.new(7, 6)?
+    let p = Path.new()
+    p.rect(0.0, 0.0, 7.0, 6.0)
+    b.clip_path(p, .NonZero)
+    a.fill_rect(0.0, 0.0, 7.0, 6.0, 0xdc78809c)
+    b.fill_rect(0.0, 0.0, 7.0, 6.0, 0xdc78809c)
+    a.clip_rect(1.0, 0.0, 5.0, 6.0)
+    b.clip_rect(1.0, 0.0, 5.0, 6.0)
+    a.translate(-2.0, 2.0)
+    b.translate(-2.0, 2.0)
+    a.draw_image(src, 0.0, -1.0)
+    b.draw_image(src, 0.0, -1.0)
+    for i in 0..42u64 { assert a.surface.pixels[i] == b.surface.pixels[i] }
+}
+
+test "fractional destination and clip preserve partial coverage" {
+    let src = strip()?
+    let c = Canvas.new(5, 1)?
+    c.clip_rect(0.0, 0.0, 3.25, 1.0)
+    c.draw_image(src, 0.5, 0.0)
+    assert c.pixel(0, 0) == 0xff000080 && c.pixel(3, 0) == 0x0000ff40
+    assert c.pixel(1, 0) == 0x808000ff
+}
+
+test "pattern filtering blends through the repeat seam in both axes" {
+    let s = Surface.new(2, 2)?
+    s.put_pixel(0, 0, 0xff0000ff)
+    s.put_pixel(1, 0, 0x00ff00ff)
+    s.put_pixel(0, 1, 0x0000ffff)
+    s.put_pixel(1, 1, 0xffffffff)
+    let p = Path.new()
+    p.rect(-1.0, -1.0, 4.0, 4.0)
+    let c = Canvas.new(3, 3)?
+    c.translate(0.5, 0.5)
+    c.fill_pattern(p, s, .Both, .NonZero)
+    assert c.pixel(0, 0) == 0x808080ff && c.pixel(2, 2) == 0x808080ff
+}
+
+test "a saved surface encodes the pixels from before a later redraw" {
+    let c = Canvas.new(2, 2)?
+    c.fill_rect(0.0, 0.0, 2.0, 2.0, 0x0088ffff)
+    let snapshot = c.snapshot()
+    c.clear_rect(0.0, 0.0, 2.0, 2.0)
+    let saved = Surface.decode(snapshot.png()?)?
+    assert saved.pixel(1, 1) == 0x0088ffff && c.pixel(1, 1) == 0
+}
+
+test "rectangular avatar center crop scales two rows and clips the four corners" {
+    let s = Surface.new(4, 2)?
+    for y in 0..2i64 {
+        for x in 0..4i64 { s.put_pixel(x, y, 0xff0000ff) }
+        let color = if y == 0 { 0x00ff00ffu32 } else { 0x0000ffffu32 }
+        s.put_pixel(1, y, color)
+        s.put_pixel(2, y, color)
+    }
+    let c = Canvas.new(10, 10)?
+    let p = Path.new()
+    p.circle(5.0, 5.0, 5.0)?
+    c.clip_path(p, .NonZero)
+    c.draw_image_rect(s, ImageRect { x: 1.0, y: 0.0, w: 2.0, h: 2.0 },
+        ImageRect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 })
+    assert c.pixel(4, 1) == 0x00ff00ff && c.pixel(4, 8) == 0x0000ffff
+    for x in [0i64, 9] {
+        for y in [0i64, 9] { assert c.pixel(x, y) == 0 }
+    }
+    for px in c.surface.pixels { assert px >> 24 == 0 }
+}
+
+test "opaque image spans and mixed-alpha tails agree with scalar source over" {
+    for n in 1..34u32 {
+        let s = Surface.new(n+2, 2)?
+        let c = Canvas.new(n+5, 3)?
+        c.fill_rect(0.0, 0.0, (n+5).to_f64(), 3.0, 0x5a9b2180)
+        for x in 0..n.to_i64() {
+            let color = (x.to_u32()*0x07050300) | 255
+            s.put_pixel(x+1, 0, color)
+            s.put_pixel(x+1, 1, if x%9 == 4 { 0x54321080 } else { color })
+        }
+        let src = ImageRect { x: 1.0, y: 0.0, w: n.to_f64(), h: 2.0 }
+        c.draw_image_rect(s, src, ImageRect { x: 3.0, y: 1.0, w: n.to_f64(), h: 2.0 })
+        for y in 0..3u64 {
+            for x in 0..(n+5).to_u64() {
+                let p = if y > 0 && x >= 3 && x < n.to_u64()+3 {
+                    s.pixels[(y-1)*s.width.to_u64()+x-2]
+                } else { 0u32 }
+                let ref = composite(p, premul(0x5a9b2180, 255), .SourceOver)
+                assert c.surface.pixels[y*c.surface.width.to_u64()+x] == ref
+            }
+        }
+    }
+}
+
+test "integer image blit under fractional path mask agrees with general sampler" {
+    let src = Surface.new(27, 19)?
+    for y in 0..19i64 {
+        for x in 0..27i64 {
+            let alpha = if x%5 == 0 { 72u32 } else { 255u32 }
+            src.put_pixel(x, y, 0x16843200 | alpha)
+        }
+    }
+    let a = Canvas.new(38, 27)?
+    let b = Canvas.new(38, 27)?
+    let p = Path.new()
+    p.circle(16.0, 14.0, 8.75)?
+    a.fill_rect(0.0, 0.0, 38.0, 27.0, 0x2412cc8f)
+    b.fill_rect(0.0, 0.0, 38.0, 27.0, 0x2412cc8f)
+    a.clip_path(p, .NonZero)
+    b.clip_path(p, .NonZero)
+    a.draw_image(src, 4.0, 5.0)
+    b.scale(2.0, 2.0)
+    b.draw_image_scaled(src, 2.0, 2.5, 13.5, 9.5)
+    assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+}
+
+test "image levels include odd edges, premultiply first and preserve single-axis crops" {
+    let s = Surface.new(3, 1)?
+    s.put_pixel(0,0,0xff0000ff)
+    s.put_pixel(1,0,0x00ff00ff)
+    s.put_pixel(2,0,0x0000ffff)
+    assert half_image(s).pixel(0,0) == 0x3f7f3fff
+    let data = ImageData.from_rgba(3,1,[255,0,0,255,0,255,0,0,0,0,255,255])?
+    let blue = data.reduced(1,0,2,1,1,1,1)?
+    assert blue[0] == 0 && blue[1] == 0 && blue[2] == 255 && blue[3] == 127
+    let invalid: Option<Vec<u8>> = try data.reduced(2,0,2,1,1,1,1)
+    assert invalid is .None
+}
+
+test "higher quality canvas reduction never samples outside the selected sprite" {
+    let src = Surface.new(12,8)?
+    for y in 0..8i64 {
+        for x in 0..12i64 {
+            src.put_pixel(x,y, if x >= 3 && x < 7 { 0xff0000ffu32 } else { 0x0000ffffu32 })
+        }
+    }
+    let c = Canvas.new(1,1)?
+    let crop = ImageRect { x: 3.0, y: 0.0, w: 4.0, h: 8.0 }
+    c.draw_sampled_rect(src,crop,c.surface.bounds(),.Medium)
+    assert c.pixel(0,0) == 0xff0000ff
+}
+
+test "scaled row SIMD matches bilinear scalar samples at odd edges and short widths" {
+    let src = Surface.new(17,9)?
+    for y in 0..9i64 {
+        for x in 0..17i64 {
+            src.put_pixel(x,y,0x907aae00 | ((x*37+y*51)%256).to_u32())
+        }
+    }
+    for w in [1u32,3,7,8,9,16,21] {
+        let resized = linear_image(src,w,5,false)?
+        for y in 0..5u64 {
+            for x in 0..w.to_u64() {
+                let u = std.num.clamp((x.to_f64()+0.5)*17.0/w.to_f64(),0.5,16.5)
+                let v = (y.to_f64()+0.5)*9.0/5.0
+                assert resized.pixels[y*w.to_u64()+x] == filtered(src,u,v,.None,true,false)
+            }
+        }
+    }
+    let crop = ImageData.from_rgba(3,1,[255,0,0,255,0,255,0,255,0,0,255,255])?
+    let reduced = crop.reduced(0,0,3,1,1,2,1)?
+    assert reduced[0] == 191 && reduced[1] == 64 && reduced[6] == 191
+}
+
+test "image half blocks match direct channel averages for short unaligned and tail rows" {
+    let pixels = [0u32; 77]
+    for i in 0..77u64 {
+        let v = i.to_u32()
+        pixels[i] = ((v*43%256)<<24) | ((v*11%256)<<16) | ((v*23%256)<<8) | (v*51%256)
+    }
+    for w in [2u64,6,8,10,14,16,18,38] {
+        let row = Vec.filled<u32>(w/2,0)
+        halve_row(pixels[1..1+2*w],w,mut row.view_of_mut())
+        for x in 0..w/2 {
+            let expected = 0u32
+            for shift in [0u32,8,16,24] {
+                let sum = 0u32
+                for i in [1u64,2,w+1,w+2] { sum += (pixels[x*2+i] >> shift) & 255 }
+                expected |= (sum/4) << shift
+            }
+            assert row[x] == expected
+        }
+    }
+}
+
+test "thin image coverage handles single scanlines, split columns and rounded-away edges" {
+    let src = Surface.new(1, 1)?
+    src.put_pixel(0, 0, 0xffffffff)
+    let c = Canvas.new(5, 5)?
+    c.draw_sampled_rect(src,src.bounds(),ImageRect { x: 0.0, y: 0.0, w: 3.2, h: 0.2 },.CanvasLow)
+    assert c.pixel(0,0) == 0xffffff32 && c.pixel(3,0) == 0xffffff09
+    c.draw_sampled_rect(src,src.bounds(),ImageRect { x: 0.75, y: 1.25, w: 0.5, h: 2.5 },.CanvasLow)
+    for x in 0..2i64 {
+        assert c.pixel(x,1) == 0xffffff30 && c.pixel(x,2) == 0xffffff40
+        assert c.pixel(x,3) == 0xffffff30
+    }
+    c.draw_sampled_rect(src,src.bounds(),ImageRect { x: 0.0, y: 4.0, w: 5.0, h: 0.001 },.High)
+    assert c.pixel(0,4) == 0 && c.pixel(4,4) == 0
+}
+
+test "surface copies preserve premultiplied rows, snapshots and destination bounds" {
+    let icon = Canvas.new(7,3)?
+    icon.fill_rect(0.25,0.25,6.75,2.5,0x9ae457a3)
+    let src = icon.snapshot()
+    let c = Canvas.new(17,5,0xff0000ff)?
+    let before = c.snapshot()
+    c.put_surface(src,11,0)
+    c.put_surface(src,0,3)
+    c.put_surface(src,0xffffffff,0xffffffff)
+    c.put_surface(src,10,2)
+    for y in 0..5u64 {
+        for x in 0..17u64 {
+            let i = y*17+x
+            assert before.pixels[i] == 0xff0000ff
+            let v = if x >= 10 && y >= 2 { src.pixels[(y-2)*7+x-10] } else { 0xff0000ffu32 }
+            assert c.surface.pixels[i] == v
+        }
+    }
+}

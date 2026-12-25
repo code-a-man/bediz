@@ -1,0 +1,216 @@
+namespace bediz
+
+// Object numbers are one-based. Reserve the catalog and page tree before
+// content so links can refer to pages whose streams have not been written.
+@derive(std.Json)
+pub struct PdfMetadata {
+    title: str = "", author: str = "", subject: str = "", keywords: str = ""
+    creator: str = "", producer: str = "Bediz", compressionLevel: u8 = 6
+    encodingQuality: u8 = 101, pdfa: bool = false
+}
+
+priv struct PdfDestination { name: str, target: str }
+priv struct PdfPage {
+    id: u64 = 0, width: f64 = 0.0, height: f64 = 0.0, saves: u64 = 0
+    content: Vec<u8> = [], annotations: Vec<u64> = []
+    images: Map<u32,u64>, opacity: Map<u32,u64>
+    glyphs: Vec<PdfGlyph> = [], codes: Map<(u32,u32),u64>
+    objects: Vec<u64> = [], states: Vec<u64> = [], patterns: Vec<u64> = [], fonts: Vec<u64> = []
+}
+
+pub struct PdfDocument {
+    priv scratch: std.compress.deflate.CompressScratch
+    priv info: PdfMetadata
+    priv objects: Vec<Vec<u8>> = []
+    priv pages: Vec<u64> = []
+    priv destinations: Vec<PdfDestination> = []
+    priv page: PdfPage
+}
+
+pub fn PdfDocument.new() -> PdfDocument {
+    PdfDocument { scratch:std.compress.deflate.CompressScratch.new(), info: PdfMetadata {}, page: PdfPage { images: Map.new(), opacity: Map.new(), codes: Map.new() } }
+}
+
+pub fn PdfDocument.start(mut doc: PdfDocument, move info: PdfMetadata) {
+    doc.info = move info
+}
+
+// PDF numbers have no exponent form.
+priv fn pdf_n(x: f64) -> str {
+    if !x.is_finite() { return "0" }
+    if x.abs() < 1.0e10 && x == x.floor() { return "${x.to_i64()}" }
+    let s = ""
+    std.text.push_f64_trimmed(mut s,std.num.clamp(x,-1.0e12,1.0e12),6)
+    s
+}
+
+priv fn pdf_unicode(mut b: std.text.Builder, cp: u32) {
+    if cp < 65536 { b.push_hex(cp.to_u64(),4,.Upper) }
+    else {
+        b.push_hex((0xd800+((cp-65536)>>10)).to_u64(),4,.Upper)
+        b.push_hex((0xdc00+(cp&1023)).to_u64(),4,.Upper)
+    }
+}
+
+priv fn pdf_string(value: str) -> str {
+    let b = std.text.Builder.new()
+    for cp in value.chars() {
+        if cp < 32 || cp > 126 {
+            b.push_str("<FEFF")
+            for code in value.chars() { pdf_unicode(mut b,code) }
+            b.push_str(">")
+            return b.finish()
+        }
+    }
+    b.push_str("(")
+    for cp in value.chars() {
+        if cp == 40 || cp == 41 || cp == 92 { b.push_str("\\") }
+        let _ = b.push_scalar(cp)
+    }
+    b.push_str(")")
+    b.finish()
+}
+
+priv fn pdf_bytes(s: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_str(s)
+    move bytes
+}
+
+priv fn pdf_object(mut doc: PdfDocument, text: str) -> u64 {
+    doc.objects.push(pdf_bytes(text))
+    doc.objects.len()
+}
+
+priv fn pdf_stream(mut doc: PdfDocument, dict: str, move data: Vec<u8>, compress: bool = true) -> u64 {
+    let filter = ""
+    if compress && doc.info.compressionLevel > 0 {
+        let compressed = Vec.with_capacity_u8(data.len()+64)
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(data.view_of(),doc.info.compressionLevel,mut doc.scratch,mut compressed)
+        data = move compressed
+        filter = " /Filter /FlateDecode"
+    }
+    let object = Vec.with_capacity_u8(data.len()+dict.len()+80)
+    object.push_str("<< $dict$filter /Length ${data.len()} >>\nstream\n")
+    object.push_bytes(data.view_of())
+    object.push_str("\nendstream")
+    doc.objects.push(move object)
+    doc.objects.len()
+}
+
+pub fn PdfDocument.begin_page(mut doc: PdfDocument, width: u32, height: u32) {
+    if doc.objects.len() == 0 {
+        doc.objects.push([])
+        doc.objects.push([])
+    }
+    let id = pdf_object(mut doc,"")
+    doc.pages.push(id)
+    doc.page = PdfPage { id, width: width.to_f64(), height: height.to_f64(), images: Map.new(), opacity: Map.new(), codes: Map.new() }
+    doc.page.content.push_str("1 0 0 -1 0 $height cm\n")
+}
+
+pub fn PdfDocument.save(mut doc: PdfDocument) {
+    doc.page.saves += 1
+    doc.page.content.push_str("q\n")
+}
+
+pub fn PdfDocument.restore(mut doc: PdfDocument) {
+    if doc.page.saves == 0 { return }
+    doc.page.saves -= 1
+    doc.page.content.push_str("Q\n")
+}
+
+pub fn PdfDocument.annotate(mut doc: PdfDocument, op: str, a: [f64], text: str) {
+    let h = doc.page.height
+    let name = pdf_string(text)
+    if op == "destination" && a.len() == 2 {
+        let target = "[${doc.page.id} 0 R /XYZ ${pdf_n(a[0])} ${pdf_n(h-a[1])} null]"
+        doc.destinations.push(PdfDestination { name, target })
+    } else if a.len() == 4 {
+        let rect = "[${pdf_n(a[0])} ${pdf_n(h-a[3])} ${pdf_n(a[2])} ${pdf_n(h-a[1])}]"
+        let action = if op == "url" { "/A << /S /URI /URI $name >>" } else { "/Dest $name" }
+        let id = pdf_object(mut doc,"<< /Type /Annot /Subtype /Link /F 4 /Border [0 0 0] /Rect $rect $action >>")
+        doc.page.annotations.push(id)
+    }
+}
+
+priv fn pdf_refs(ids: Vec<u64>, prefix: str) -> str {
+    let b = std.text.Builder.new()
+    for id in ids {
+        if prefix != "" { b.push_str("/$prefix$id ") }
+        b.push_str("$id 0 R ")
+    }
+    b.finish()
+}
+
+pub fn PdfDocument.end_page(mut doc: PdfDocument) {
+    pdf_fonts(mut doc)
+    while doc.page.saves > 0 { doc.restore() }
+    let data: Vec<u8> = []
+    std.mem.swap(mut data,mut doc.page.content)
+    let stream = pdf_stream(mut doc,"",move data)
+    let p = doc.page
+    let box = "[0 0 ${pdf_n(p.width)} ${pdf_n(p.height)}]"
+    let images = pdf_refs(p.objects,"I")
+    let states = pdf_refs(p.states,"A")
+    let patterns = pdf_refs(p.patterns,"P")
+    let fonts = pdf_refs(p.fonts,"F")
+    let annots = pdf_refs(p.annotations,"")
+    let res = "<< /XObject << $images>> /ExtGState << $states>> /Pattern << $patterns>> /Font << $fonts>> >>"
+    doc.objects[p.id-1] = pdf_bytes("<< /Type /Page /Parent 2 0 R /MediaBox $box /Resources $res /Annots [$annots] /Contents $stream 0 R >>")
+}
+
+pub fn PdfDocument.finish(move doc: PdfDocument) -> Vec<u8> {
+    if doc.pages.len() == 0 { return [] }
+    let names = std.text.Builder.new()
+    if doc.destinations.len() > 0 {
+        doc.destinations.sort_by { a,b => std.Ord.cmp(a.name,b.name) }
+        names.push_str("/Names << /Dests << /Names [")
+        for dest in doc.destinations { names.push_str("${dest.name} ${dest.target} ") }
+        names.push_str("] >> >>")
+    }
+    let meta = doc.info
+    let info = pdf_object(mut doc,"<< /Title ${pdf_string(meta.title)} /Author ${pdf_string(meta.author)} /Subject ${pdf_string(meta.subject)} /Keywords ${pdf_string(meta.keywords)} /Creator ${pdf_string(meta.creator)} /Producer ${pdf_string(meta.producer)} >>")
+    let archive = if doc.info.pdfa { pdf_archive(mut doc) } else { "" }
+    doc.objects[0] = pdf_bytes("<< /Type /Catalog /Pages 2 0 R ${names.finish()} $archive >>")
+    doc.objects[1] = pdf_bytes("<< /Type /Pages /Count ${doc.pages.len()} /Kids [${pdf_refs(doc.pages,"")}] >>")
+    let out = pdf_bytes("%PDF-1.7\n%")
+    out.push_bytes(b"\xe2\xe3\xcf\xd3\n")
+    let count = doc.objects.len()+1
+    let xref = pdf_bytes("xref\n0 $count\n0000000000 65535 f \n")
+    for i in 0..doc.objects.len() {
+        let at = "${out.len()}"
+        for _ in at.len()..10u64 { xref.push(48) }
+        xref.push_str("$at 00000 n \n")
+        out.push_str("${i+1} 0 obj\n")
+        out.push_bytes(doc.objects[i].view_of())
+        out.push_str("\nendobj\n")
+    }
+    let start = out.len()
+    out.push_bytes(xref.view_of())
+    let identifier = ""
+    if doc.info.pdfa {
+        let b = std.text.Builder.new()
+        for seed in [0u64,1] { b.push_hex(std.hash.xxh64(out.view_of(),seed),16,.Upper) }
+        let id = b.finish()
+        identifier = "/ID [<$id> <$id>]"
+    }
+    out.push_str("trailer\n<< /Size $count /Root 1 0 R /Info $info 0 R $identifier >>\nstartxref\n$start\n%%EOF\n")
+    move out
+}
+
+// PDF/A-2b requires an output intent for DeviceRGB and uncompressed XMP.
+priv fn pdf_archive(mut doc: PdfDocument) -> str {
+    let m = doc.info
+    let b = std.text.Builder.new()
+    b.push_str("<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>")
+    b.push_str("<rdf:Description rdf:about='' xmlns:pdfaid='http://www.aiim.org/pdfa/ns/id/' pdfaid:part='2' pdfaid:conformance='B' xmlns:dc='http://purl.org/dc/elements/1.1/' xmlns:pdf='http://ns.adobe.com/pdf/1.3/' xmlns:xmp='http://ns.adobe.com/xap/1.0/'>")
+    b.push_str("<dc:format>application/pdf</dc:format><dc:title><rdf:Alt><rdf:li xml:lang='x-default'>${svg_escape(m.title)}</rdf:li></rdf:Alt></dc:title>")
+    b.push_str("<dc:creator><rdf:Seq><rdf:li>${svg_escape(m.author)}</rdf:li></rdf:Seq></dc:creator>")
+    b.push_str("<dc:description><rdf:Alt><rdf:li xml:lang='x-default'>${svg_escape(m.subject)}</rdf:li></rdf:Alt></dc:description>")
+    b.push_str("<pdf:Keywords>${svg_escape(m.keywords)}</pdf:Keywords><pdf:Producer>${svg_escape(m.producer)}</pdf:Producer><xmp:CreatorTool>${svg_escape(m.creator)}</xmp:CreatorTool>")
+    b.push_str("</rdf:Description></rdf:RDF></x:xmpmeta>")
+    let xml = pdf_stream(mut doc,"/Type /Metadata /Subtype /XML",pdf_bytes(b.finish()),false)
+    let profile = pdf_stream(mut doc,"/N 3",rgb_profile(true))
+    "/Metadata $xml 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB) /Info (Bediz sRGB) /DestOutputProfile $profile 0 R >>]"
+}

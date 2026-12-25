@@ -1,0 +1,46 @@
+namespace svg_paths
+
+@derive(std.Json)
+priv struct Input { d: str, continued: bool }
+
+@derive(std.Json)
+priv struct Suite { checks: Vec<Input> }
+
+// Reuse one parsed path for stroke and fill. Time full RGBA readback separately.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, image.Error, bediz.ImageDataError } {
+    provide { std.sys.Host } {
+        let suite = std.json.decode<Suite>(std.sys.Fs.read_text("out/svg-path-results.json")?)?
+        let setup = 0u64
+        let parse = 0u64
+        let stroke = 0u64
+        let fill = 0u64
+        let read = 0u64
+        let sum = 0u64
+        for pass in 0..510 {
+            for input in suite.checks {
+                let t0 = std.perf.now_ns()
+                let c = bediz.Canvas.new(64, 64)?
+                let t1 = std.perf.now_ns()
+                let p = bediz.Path.from_svg(input.d)
+                if input.continued { p.line_to(63.0, 63.0) }
+                let t2 = std.perf.now_ns()
+                if p.has_extent() { c.stroke_path(p, 255, bediz.Stroke { width: 2.0 }) }
+                let t3 = std.perf.now_ns()
+                if !input.continued { c.fill_path(p, 255, .NonZero) }
+                let t4 = std.perf.now_ns()
+                let data = c.get_image_data(0, 0, 64, 64)?
+                let t5 = std.perf.now_ns()
+                if pass >= 10 {
+                    setup += t1-t0
+                    parse += t2-t1
+                    stroke += t3-t2
+                    fill += t4-t3
+                    read += t5-t4
+                    sum += data.data[pass*4+3].to_u64()
+                }
+            }
+        }
+        let n = 500*suite.checks.len()
+        std.sys.Stdio.write_out("mean ns: setup ${setup/n} parse ${parse/n} stroke ${stroke/n} fill ${fill/n} read ${read/n} checksum $sum\n")?
+    }
+}

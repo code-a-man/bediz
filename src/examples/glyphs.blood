@@ -1,0 +1,21 @@
+namespace glyphs
+
+// Keep the surface, font and origin fixed to isolate cached A8 compositing.
+pub fn main() fails { std.sys.IoError, bediz.FontError, image.Error } {
+    provide { std.sys.Host } {
+        let font = bediz.Font.parse(std.sys.Fs.read("assets/SpaceGrotesk-Bold.ttf")?)?
+        let cache = bediz.GlyphCache.new(move font, 1048576)
+        let c = bediz.Canvas.new(480, 128)?
+        for size in [20.0f64, 32.0, 64.0] {
+            let start = 0u64
+            for i in 0..10100u64 {
+                if i == 100 { start = std.perf.now_ns() }
+                let color = if i%2 == 0 { 0xf1b23dffu32 } else { 0x297ec1a4u32 }
+                cache.fill_text(mut c, "İpek 0123", 8.25, 92.5, size, color)?
+            }
+            let ns = (std.perf.now_ns()-start)/10000
+            std.sys.Stdio.write_out("$size px $ns ns/label\n")?
+        }
+        std.sys.Fs.write("out/bediz-glyphs.png", c.png()?)?
+    }
+}

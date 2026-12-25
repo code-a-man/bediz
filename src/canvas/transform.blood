@@ -1,0 +1,195 @@
+namespace bediz
+
+// Maps (x, y) to (a*x + c*y + e, b*x + d*y + f).
+@derive(Copy)
+pub struct Matrix {
+    a: f64 = 1.0, b: f64 = 0.0
+    c: f64 = 0.0, d: f64 = 1.0
+    e: f64 = 0.0, f: f64 = 0.0
+}
+
+priv fn map_point(m: Matrix, p: Point) -> Point {
+    Point { x: m.a*p.x + m.c*p.y + m.e, y: m.b*p.x + m.d*p.y + m.f }
+}
+
+// The browser retains path vertices and affine coefficients as floats.
+// Round the two products before applying the translation.
+priv fn browser_point(m: Matrix, p: Point) -> Point {
+    let x = p.x.to_f32()
+    let y = p.y.to_f32()
+    Point {
+        x: (m.a.to_f32()*x+m.c.to_f32()*y+m.e.to_f32()).to_f64(),
+        y: (m.b.to_f32()*x+m.d.to_f32()*y+m.f.to_f32()).to_f64()
+    }
+}
+
+priv fn determinant(m: Matrix) -> f64 { m.a*m.d - m.b*m.c }
+
+pub fn Canvas.set_transform(mut c: Canvas, m: Matrix) {
+    if m.a.is_finite() && m.b.is_finite() && m.c.is_finite() && m.d.is_finite()
+        && m.e.is_finite() && m.f.is_finite() {
+        c.state.matrix = m
+    }
+}
+
+pub fn Canvas.reset_transform(mut c: Canvas) { c.state.matrix = Matrix {} }
+
+pub fn Canvas.transform(mut c: Canvas, n: Matrix) {
+    c.set_transform(matrix_product(c.state.matrix,n))
+}
+
+priv fn matrix_product(m: Matrix, n: Matrix) -> Matrix {
+    Matrix {
+        a: m.a*n.a + m.c*n.b, b: m.b*n.a + m.d*n.b,
+        c: m.a*n.c + m.c*n.d, d: m.b*n.c + m.d*n.d,
+        e: m.a*n.e + m.c*n.f + m.e, f: m.b*n.e + m.d*n.f + m.f
+    }
+}
+
+pub fn Canvas.translate(mut c: Canvas, dx: f64, dy: f64) { c.transform(Matrix { e: dx, f: dy }) }
+pub fn Canvas.scale(mut c: Canvas, sx: f64, sy: f64) { c.transform(Matrix { a: sx, d: sy }) }
+pub fn Canvas.rotate(mut c: Canvas, radians: f64) {
+    if !radians.is_finite() { return }
+    let (s, k) = radians.sin_cos()
+    // Remove roundoff near exact quarter turns, never a visible small rotation.
+    if s.abs() < 4.0e-15 { s = 0.0 }
+    if k.abs() < 4.0e-15 { k = 0.0 }
+    c.transform(Matrix { a: k, b: s, c: -s, d: k })
+}
+
+@derive(Copy)
+priv struct Plane { a: Point, b: Point }
+
+priv fn side(edge: Plane, p: Point) -> f64 {
+    (edge.b.x-edge.a.x)*(p.y-edge.a.y) - (edge.b.y-edge.a.y)*(p.x-edge.a.x)
+}
+
+// Intersect each contour with the four inward-facing half planes of a
+// transformed clip. They remain fixed when the drawing matrix changes.
+priv fn cut_polygon(mut points: Vec<Point>, mut tmp: Vec<Point>, edge: Plane) {
+    if points.len() == 0 { return }
+    tmp.clear()
+    let a = points[points.len()-1]
+    let da = side(edge, a)
+    for b in points {
+        let db = side(edge, b)
+        if (da < 0.0) != (db < 0.0) {
+            let t = da/(da-db)
+            tmp.push(Point { x: a.x+(b.x-a.x)*t, y: a.y+(b.y-a.y)*t })
+        }
+        if db >= 0.0 { tmp.push(b) }
+        a = b
+        da = db
+    }
+    std.mem.swap(mut points, mut tmp)
+}
+
+pub fn Canvas.get_transform(c: Canvas) -> Matrix { c.state.matrix }
+
+// The context path stays fixed on the device when the pen changes space.
+pub fn Path.rebase(mut path: Path, from: Matrix, to: Matrix, browser: bool = false) {
+    if path.contours.len() == 0 || determinant(to) == 0.0 { return }
+    if from.a == to.a && from.b == to.b && from.c == to.c &&
+        from.d == to.d && from.e == to.e && from.f == to.f { return }
+    let source = if determinant(from) == 0.0 { Matrix {} } else { from }
+    if browser && (to.b != 0.0 || to.c != 0.0) {
+        let k = determinant(to)
+        let inv = Matrix { a: to.d/k, b: -to.b/k, c: -to.c/k, d: to.a/k,
+            e: (to.c*to.f-to.d*to.e)/k, f: (to.b*to.e-to.a*to.f)/k }
+        let linear = true
+        for part in path.contours {
+            if part.curves.len() != 0 { linear = false; break }
+            for p in part.points {
+                if !drawable_point(browser_point(inv,browser_point(source,p))) { linear = false; break }
+            }
+        }
+        if linear {
+            for part in mut path.contours {
+                for p in mut part.points { p = browser_point(inv,browser_point(source,p)) }
+            }
+            return
+        }
+    }
+    remap_path(mut path, source, to)
+}
+
+pub fn Path.append_path(mut path: Path, move other: Path, matrix: Matrix) {
+    if other.contours.len() == 0 { return }
+    discard_pending_move(mut path)
+    other.transform(matrix)
+    path.contours.append_move(move other.contours)
+}
+
+pub fn Path.transform(mut path: Path, matrix: Matrix) {
+    if matrix.a == 1.0 && matrix.d == 1.0 && matrix.b == 0.0 && matrix.c == 0.0 &&
+        matrix.e == 0.0 && matrix.f == 0.0 { return }
+    remap_path(mut path, matrix, Matrix {})
+}
+
+priv fn remap_point(p: Point, source: Matrix, to: Matrix) -> Option<Point> {
+    let v = map_point(source, p)
+    local_query(to, v.x, v.y)
+}
+
+// Rotate the circle parameter until the two mapped radius vectors are
+// orthogonal again. This keeps extrema and tangents through a shear.
+priv fn remap_arc(source: Matrix, to: Matrix, center: Point, rx: f64, ry: f64,
+                  rotation: f64, start: f64, sweep: f64) -> Option<Bend> {
+    let .Some(origin) = remap_point(center, source, to) else { return .None }
+    let (s, c) = rotation.sin_cos()
+    let a = Matrix { a: source.a, b: source.b, c: source.c, d: source.d }
+    let b = Matrix { a: to.a, b: to.b, c: to.c, d: to.d }
+    let .Some(u) = remap_point(Point { x: rx*c, y: rx*s }, a, b) else { return .None }
+    let .Some(v) = remap_point(Point { x: -ry*s, y: ry*c }, a, b) else { return .None }
+    let det = u.x*v.y-u.y*v.x
+    if det == 0.0 || !det.is_finite() { return .None }
+    let dot = u.x*v.x+u.y*v.y
+    let diff = (u.x*u.x+u.y*u.y)-(v.x*v.x+v.y*v.y)
+    let turn = if dot == 0.0 { 0.0 } else { (2.0*dot).atan2(diff)*0.5 }
+    let (sin, cos) = turn.sin_cos()
+    let x = u.x*cos+v.x*sin
+    let y = u.y*cos+v.y*sin
+    let r = x.hypot(y)
+    let direction = 1.0f64.copysign(det)
+    .Some(.Arc { center: origin, rx: r, ry: det.abs()/r, rotation: y.atan2(x),
+                 start: (start-turn)*direction, sweep: sweep*direction })
+}
+
+priv fn remap_path(mut path: Path, source: Matrix, to: Matrix) {
+    for part in mut path.contours {
+        // A singular map can collapse an ellipse onto a line. Flatten
+        // before mapping any control points in that contour.
+        for i in 0..part.curves.len() {
+            if part.curves[i].bend is .Arc { center: _, rx, ry, rotation: _, start: _, sweep: _ } {
+                if determinant(source) != 0.0 && rx != 0.0 && ry != 0.0 { continue }
+                let points: Vec<Point> = []
+                flatten(part, flatness(source), mut points)
+                part.points = move points
+                part.curves.clear()
+                break
+            }
+        }
+        for i in 0..part.curves.len() {
+            let bend: Bend = match part.curves[i].bend {
+                .Quad { control } => {
+                    let .Some(q) = remap_point(control, source, to) else { return }
+                    .Quad { control: q }
+                },
+                .Cubic { first, second } => {
+                    let .Some(u) = remap_point(first, source, to) else { return }
+                    let .Some(v) = remap_point(second, source, to) else { return }
+                    .Cubic { first: u, second: v }
+                },
+                .Arc { center, rx, ry, rotation, start, sweep } => {
+                    let .Some(arc) = remap_arc(source, to, center, rx, ry, rotation, start, sweep) else { return }
+                    arc
+                }
+            }
+            part.curves[i].bend = bend
+        }
+        for point in mut part.points {
+            let .Some(q) = remap_point(point, source, to) else { return }
+            point = q
+        }
+    }
+}

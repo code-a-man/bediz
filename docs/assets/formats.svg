@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 750" width="1200" height="750" role="img" aria-labelledby="title desc">
+  <title id="title">CPU throughput on Apple M4, in images per second</title>
+  <desc id="desc">Bars follow column order and scale independently per row. Report chart · JPEG, Bediz 409.2 (1.18×), @napi-rs/canvas 347.1 (1×), canvas 310.9 (0.90×). Watermark · JPEG, Bediz 451.1 (1.56×), @napi-rs/canvas 288.8 (1×), canvas 276.1 (0.96×). Thumbnail · JPEG, Bediz 765.7 (1.44×), @napi-rs/canvas 532 (1×), canvas 190.5 (0.36×). Report chart · WebP, Bediz 101 (2.37×), @napi-rs/canvas 42.5 (1×), canvas n/a. Watermark · WebP, Bediz 100.5 (2.53×), @napi-rs/canvas 39.8 (1×), canvas n/a. Thumbnail · WebP, Bediz 381.8 (2.00×), @napi-rs/canvas 190.6 (1×), canvas n/a. Report chart · AVIF, Bediz 21.7 (1.07×), @napi-rs/canvas 20.3 (1×), canvas n/a. Watermark · AVIF, Bediz 21.2 (1.05×), @napi-rs/canvas 20.2 (1×), canvas n/a. Thumbnail · AVIF, Bediz 91.1 (1.17×), @napi-rs/canvas 78 (1×), canvas n/a.</desc>
+  <defs>
+    <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse">
+      <path d="M-1 1L1-1M0 7L7 0M6 8L8 6" stroke="#eeeaea" stroke-width="2"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="750" fill="#090909"/>
+  <g font-family="SFMono-Regular, Consolas, Liberation Mono, monospace" font-size="23" fill="#eae7e7">
+    <g font-size="20" fill="#b9b4b5">
+      <text x="36" y="51">IMAGES / SEC</text>
+      <text x="339" y="51">napi-rs = 1×</text>
+      <g text-anchor="end">
+        <text x="771" y="51" fill="#ff5268">bediz</text>
+        <text x="1005" y="51">@napi-rs/canvas</text>
+        <text x="1164" y="51">canvas</text>
+      </g>
+    </g>
+  <g transform="translate(0 111)">
+    <text x="36" y="7">Report chart · JPEG</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="260.4" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="233.2" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">409.2</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">1.18×</text>
+      <text x="1005" y="-3" fill="#eae7e7">347.1</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">310.9</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.90×</text>
+    </g>
+  </g>
+  <g transform="translate(0 177)">
+    <text x="36" y="7">Watermark · JPEG</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="196.6" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="187.9" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">451.1</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">1.56×</text>
+      <text x="1005" y="-3" fill="#eae7e7">288.8</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">276.1</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.96×</text>
+    </g>
+  </g>
+  <g transform="translate(0 243)">
+    <text x="36" y="7">Thumbnail · JPEG</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="213.3" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="76.4" height="10" fill="#97979e"/>
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">765.7</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">1.44×</text>
+      <text x="1005" y="-3" fill="#eae7e7">532</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="-3" fill="#eae7e7">190.5</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.36×</text>
+    </g>
+  </g>
+  <g transform="translate(0 309)">
+    <text x="36" y="7">Report chart · WebP</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="129.4" height="10" fill="url(#hatch)"/>
+
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">101</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.37×</text>
+      <text x="1005" y="-3" fill="#eae7e7">42.5</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="7" fill="#b9b4b5">n/a</text>
+    </g>
+  </g>
+  <g transform="translate(0 375)">
+    <text x="36" y="7">Watermark · WebP</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="121.5" height="10" fill="url(#hatch)"/>
+
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">100.5</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.53×</text>
+      <text x="1005" y="-3" fill="#eae7e7">39.8</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="7" fill="#b9b4b5">n/a</text>
+    </g>
+  </g>
+  <g transform="translate(0 441)">
+    <text x="36" y="7">Thumbnail · WebP</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="153.3" height="10" fill="url(#hatch)"/>
+
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">381.8</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.00×</text>
+      <text x="1005" y="-3" fill="#eae7e7">190.6</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="7" fill="#b9b4b5">n/a</text>
+    </g>
+  </g>
+  <g transform="translate(0 507)">
+    <text x="36" y="7">Report chart · AVIF</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="287.4" height="10" fill="url(#hatch)"/>
+
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">21.7</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">1.07×</text>
+      <text x="1005" y="-3" fill="#eae7e7">20.3</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="7" fill="#b9b4b5">n/a</text>
+    </g>
+  </g>
+  <g transform="translate(0 573)">
+    <text x="36" y="7">Watermark · AVIF</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="292.9" height="10" fill="url(#hatch)"/>
+
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">21.2</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">1.05×</text>
+      <text x="1005" y="-3" fill="#eae7e7">20.2</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="7" fill="#b9b4b5">n/a</text>
+    </g>
+  </g>
+  <g transform="translate(0 639)">
+    <text x="36" y="7">Thumbnail · AVIF</text>
+    <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
+    <rect x="339" y="-6" width="263.0" height="10" fill="url(#hatch)"/>
+
+    <g text-anchor="end">
+      <text x="771" y="-3" fill="#ff5268">91.1</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">1.17×</text>
+      <text x="1005" y="-3" fill="#eae7e7">78</text>
+      <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
+      <text x="1164" y="7" fill="#b9b4b5">n/a</text>
+    </g>
+  </g>
+    <g font-size="19" fill="#b9b4b5">
+      <text x="36" y="709">Apple M4   /   Node 24.15.0   /   CPU</text>
+      <text x="1164" y="709" text-anchor="end">Quality 85 / canvas supports JPEG only</text>
+    </g>
+  </g>
+</svg>

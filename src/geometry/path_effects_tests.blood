@@ -1,0 +1,89 @@
+namespace bediz
+
+test "path effects trim spans preserve closed seam continuity and separate contours" {
+    let p = Path.from_svg("M0 0H10V10H0Z")
+    p.trim(0.25, 0.75, true)?
+    assert p.to_svg() == "M0 10L0 10L0 0L10 0"
+    let q = Path.from_svg("M0 0H10M20 0H40")
+    q.trim(0.25, 0.75)?
+    assert q.to_svg() == "M7.5 0L10 0M20 0L32.5 0"
+    q.trim(0.5, 0.5)?
+    assert q.to_svg() == ""
+}
+
+test "path effects dash restarts with phase and joins across the closing edge" {
+    let p = Path.from_svg("M0 0H10V10H0Z")
+    p.dash(7.0, 2.0, 0.0)?
+    assert p.to_svg() == "M9 0L10 0L10 6M10 8L10 10L5 10M3 10L0 10L0 6M0 4L0 0L7 0"
+    let q = Path.from_svg("M0 0H8M10 0H18")
+    q.dash(3.0, 2.0, -1.0)?
+    assert q.to_svg() == "M1 0L4 0M6 0L8 0M11 0L14 0M16 0L18 0"
+}
+
+test "path effects preserve polynomial degree and endpoints" {
+    let p = Path.from_svg("M0 0Q5 10 10 0")
+    p.trim(0.0, 0.5)?
+    assert p.to_svg() == "M0 0Q2.5 5 5 5"
+    let q = Path.from_svg("M0 0C0 8 8 8 8 0")
+    q.trim(0.5, 1.0)?
+    assert q.to_svg() == "M4 6C6 6 8 4 8 0"
+    let arc = Path.from_svg("M0 0A10 10 0 0 1 20 0")
+    arc.trim(0.25, 0.75)?
+    let (_, bounds) = arc.bounds()
+    assert (bounds[0]-(10.0-50.0f64.sqrt())).abs() < 0.0001
+    assert bounds[1] == -10.0
+}
+
+test "path effects round corners with short edges and continue after editing" {
+    let p = Path.from_svg("M1 1H2V2H1Z")
+    p.round(2.0)?
+    assert p.to_svg() == "M1.5 1Q2 1 2 1.5Q2 2 1.5 2Q1 2 1 1.5Q1 1 1.5 1Z"
+    p.line_to(3.0, 1.0)
+    assert current(p).x == 3.0
+    let open = Path.from_svg("M0 0H10V10")
+    open.round(2.0)?
+    assert open.to_svg() == "M0 0Q0 0 2 0L8 0Q10 0 10 2L10 8L10 10"
+}
+
+test "path effects leave the source intact on excessive subdivision" {
+    let p = Path.from_svg("M0 0H100")
+    let .Err(DashError.TooManySegments) = try p.dash(0.00001, 0.00001, 0.0) else { assert false; return }
+    assert p.to_svg() == "M0 0L100 0"
+}
+
+test "path effects stroke creates an oppositely wound hole until both sides meet" {
+    let c = Canvas.new(20,20)?
+    for join in [Join.Miter, Join.Bevel, Join.Round] {
+        let p = Path.from_svg("M2 1H10V7H2Z")
+        p.stroke(Stroke { width: 2.0, join })?
+        assert p.contours.len() == 2
+        assert c.is_point_in_path(p, 2.0, 5.0, .NonZero)
+        assert !c.is_point_in_path(p, 4.0, 5.0, .NonZero)
+        let thick = Path.from_svg("M2 1V7H10V1Z")
+        thick.stroke(Stroke { width: 6.0, join })?
+        assert thick.contours.len() == 1
+        assert c.is_point_in_path(thick, 6.0, 4.0, .NonZero)
+    }
+}
+
+test "path effects keep both sides of open curves in one continuous stroke" {
+    for join in [Join.Round, Join.Bevel, Join.Miter] {
+        let p = Path.from_svg("M12 70C12 5 145 5 145 70")
+        p.stroke(Stroke { width: 9.0, cap: .Round, join })?
+        assert p.contours.len() == 1
+        let c = Canvas.new(160,96)?
+        c.fill_path(p,0x12345680,.NonZero)
+        assert (c.pixel(12,72) & 255) == 128
+        assert (c.pixel(78,21) & 255) == 128
+        assert c.pixel(78,30) == 0
+    }
+}
+
+test "path effects thick round joins cover short edges and reversals once" {
+    let p = Path.from_svg("M2 8H14V9H8H18")
+    p.stroke(Stroke { width: 4.0, join: .Round })?
+    let c = Canvas.new(24,16)?
+    c.fill_path(p,0x11223380,.NonZero)
+    assert (c.pixel(14,7) & 255) == 128 && (c.pixel(12,8) & 255) == 128
+    assert (c.pixel(17,10) & 255) == 128 && c.pixel(17,6) == 0
+}

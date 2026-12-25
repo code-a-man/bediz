@@ -1,0 +1,492 @@
+namespace bediz
+
+@derive(Copy)
+pub struct ImageRect { x: f64, y: f64, w: f64, h: f64 }
+
+@derive(Copy, Eq)
+pub enum Repeat { Both, X, Y, None }
+
+pub fn Surface.bounds(s: Surface) -> ImageRect {
+    ImageRect { x: 0.0, y: 0.0, w: s.width.to_f64(), h: s.height.to_f64() }
+}
+
+pub fn Canvas.snapshot(c: Canvas) -> Surface {
+    Surface { width: c.surface.width, height: c.surface.height, pixels: c.surface.pixels.clone() }
+}
+
+pub fn Canvas.set_image_smoothing(mut c: Canvas, enabled: bool) { c.state.smooth = enabled }
+
+priv fn texel(s: Surface, x: i64, y: i64, repeat: Repeat) -> u32 {
+    let ix = x
+    let iy = y
+    if repeat == .Both || repeat == .X {
+        if ix < 0 { ix += s.width.to_i64() } else if ix >= s.width.to_i64() { ix -= s.width.to_i64() }
+    }
+    if repeat == .Both || repeat == .Y {
+        if iy < 0 { iy += s.height.to_i64() } else if iy >= s.height.to_i64() { iy -= s.height.to_i64() }
+    }
+    if !inside(s, ix, iy) { return 0 }
+    s.pixels[iy.to_u64()*s.width.to_u64()+ix.to_u64()]
+}
+
+// Use the same four weights for premultiplied RGB and alpha, rounding only once.
+priv fn filtered(s: Surface, x: f64, y: f64, repeat: Repeat, smooth: bool, pattern: bool) -> u32 {
+    if !(x > -0.5 && x < s.width.to_f64()+0.5 && y > -0.5 && y < s.height.to_f64()+0.5) { return 0 }
+    // Nearest samples bias exact texel boundaries up and left, including
+    // at the seam of a repeating image.
+    if !smooth { return texel(s, x.ceil().to_i64()-1, y.ceil().to_i64()-1, repeat) }
+    let ix = (x-0.5).floor()
+    let iy = (y-0.5).floor()
+    let fx = ((x-0.5-ix)*256.0+0.5).to_u32()
+    let fy = ((y-0.5-iy)*256.0+0.5).to_u32()
+    let i = ix.to_i64()
+    let j = iy.to_i64()
+    let a = texel(s, i, j, repeat)
+    if fx == 0 && fy == 0 { return a }
+    let b = texel(s, i+1, j, repeat)
+    let d = texel(s, i, j+1, repeat)
+    let e = texel(s, i+1, j+1, repeat)
+    let pixel = 0u32
+    for shift in [0u32, 8, 16, 24] {
+        let top = ((a >> shift) & 255)*(256-fx) + ((b >> shift) & 255)*fx
+        let bottom = ((d >> shift) & 255)*(256-fx) + ((e >> shift) & 255)*fx
+        let sum = top*(256-fy) + bottom*fy
+        // Break exact bilinear ties toward the even channel for patterns.
+        let bias = if pattern { 32767+((sum >> 16) & 1) } else { 32768u32 }
+        pixel |= ((sum + bias) >> 16) << shift
+    }
+    pixel
+}
+
+pub fn Canvas.fill_pattern(mut c: Canvas, path: Path, src: Surface, repeat: Repeat, rule: FillRule) {
+    fill_tile(mut c, path, src, repeat, Matrix {}, rule, .None)
+}
+
+// The compositor has already mapped pixel centers back through the canvas
+// transform. Apply the inverse pattern transform in that user space.
+priv fn fill_tile(mut c: Canvas, path: Path, src: Surface, repeat: Repeat, m: Matrix, rule: FillRule, mode: MipMode, glyphs: bool = false) {
+    let kind = if glyphs { SourceKind.Glyphs } else { SourceKind.Pixels }
+    let det = determinant(m)
+    if det == 0.0 || !det.is_finite() {
+        composite_source(mut c, path, rule, kind, { _x, _y, _a, _dx, _dy => 0u32 })
+        return
+    }
+    let smooth = c.state.smooth
+    let t = c.state.matrix
+    let a = t.a*m.a+t.c*m.b
+    let b = t.b*m.a+t.d*m.b
+    let k = t.a*m.c+t.c*m.d
+    let d = t.b*m.c+t.d*m.d
+    if smooth && mode == .Decoded {
+        let map = pattern_map(src,repeat,t,m)
+        composite_source(mut c,path,rule,kind,{ x,y,alpha,_dx,_dy =>
+            let px = (t.a*x+t.c*y+t.e).to_f32()
+            let py = (t.b*x+t.d*y+t.f).to_f32()
+            scale_pixel(pattern_pixel(src,repeat,map,px,py),alpha)
+        })
+        return
+    }
+    let scale = std.num.min(a*a+b*b,k*k+d*d).sqrt()
+    let levels = levels_for(src, if smooth { mode } else { .None }, scale)
+    composite_source(mut c, path, rule, kind, { x, y, alpha, _dx, _dy =>
+        let u = (m.d*(x-m.e)-m.c*(y-m.f))/det
+        let v = (m.a*(y-m.f)-m.b*(x-m.e))/det
+        if repeat == .Both || repeat == .X { u = u.rem_euclid(src.width.to_f64()) }
+        if repeat == .Both || repeat == .Y { v = v.rem_euclid(src.height.to_f64()) }
+        if levels.upper is .Some(_) || levels.lower is .Some(_) {
+            return scale_pixel(level_pixel(src, levels, u, v, repeat, true), alpha)
+        }
+        scale_pixel(filtered(src, u, v, repeat, smooth, true), alpha)
+    })
+}
+
+priv fn normalized(r: ImageRect) -> ImageRect {
+    ImageRect { x: std.num.min(r.x, r.x+r.w), y: std.num.min(r.y, r.y+r.h), w: r.w.abs(), h: r.h.abs() }
+}
+
+priv fn valid(r: ImageRect) -> bool {
+    r.w != 0.0 && r.h != 0.0 && (r.x+r.w).is_finite() && (r.y+r.h).is_finite()
+}
+
+pub fn Canvas.draw_image(mut c: Canvas, src: Surface, x: f64, y: f64) {
+    c.draw_image_scaled(src, x, y, src.width.to_f64(), src.height.to_f64())
+}
+
+pub fn Canvas.draw_image_scaled(mut c: Canvas, src: Surface, x: f64, y: f64, w: f64, h: f64) {
+    c.draw_image_rect(src, src.bounds(), ImageRect { x, y, w, h })
+}
+
+pub fn Canvas.draw_self(mut c: Canvas, from: ImageRect, to: ImageRect) {
+    let source = c.snapshot()
+    c.draw_image_rect(source, from, to)
+}
+
+// Keep the operation constant inside the vector loop.
+@inline(always)
+priv fn blend_blocks(src: [u32], mut dst: [u32], op: Composite) -> u64 {
+    let i = 0u64
+    while i+8 <= src.len() {
+        let v = std.simd.u32x8.load_slice(src, i)
+        let alpha = v & std.simd.u32x8.splat(255)
+        if op != .SourceOver || (alpha != 255u32).bitmask() != 0 {
+            let under = std.simd.u32x8.load_slice(dst, i)
+            if op != .SourceOver || (under != 0u32).bitmask() != 0 { v = blend8(v, under, op) }
+        }
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        i += 8
+    }
+    i
+}
+
+priv fn blend_row(src: [u32], mut dst: [u32], op: Composite) {
+    let i = match op {
+        .SourceOver => blend_blocks(src, mut dst, .SourceOver),
+        .SourceIn => blend_blocks(src, mut dst, .SourceIn),
+        .SourceOut => blend_blocks(src, mut dst, .SourceOut),
+        .SourceAtop => blend_blocks(src, mut dst, .SourceAtop),
+        .DestinationOver => blend_blocks(src, mut dst, .DestinationOver),
+        .DestinationIn => blend_blocks(src, mut dst, .DestinationIn),
+        .DestinationOut => blend_blocks(src, mut dst, .DestinationOut),
+        .DestinationAtop => blend_blocks(src, mut dst, .DestinationAtop),
+        .Xor => blend_blocks(src, mut dst, .Xor),
+        .Copy => blend_blocks(src, mut dst, .Copy),
+        .Clear => blend_blocks(src, mut dst, .Clear),
+        .Lighter => blend_blocks(src, mut dst, .Lighter),
+        .Multiply => blend_blocks(src, mut dst, .Multiply),
+        .Screen => blend_blocks(src, mut dst, .Screen),
+        .Darken => blend_blocks(src, mut dst, .Darken),
+        .Lighten => blend_blocks(src, mut dst, .Lighten),
+        .Difference => blend_blocks(src, mut dst, .Difference),
+        .Exclusion => blend_blocks(src, mut dst, .Exclusion),
+        .Overlay => blend_blocks(src, mut dst, .Overlay),
+        .HardLight => blend_blocks(src, mut dst, .HardLight),
+        .SoftLight => float_blocks(src, mut dst, .SoftLight, 0, 1.0f32),
+        .ColorDodge => float_blocks(src, mut dst, .ColorDodge, 0, 1.0f32),
+        .ColorBurn => float_blocks(src, mut dst, .ColorBurn, 0, 1.0f32),
+        .Hue => float_blocks(src, mut dst, .Hue, 0, 1.0f32),
+        .Saturation => float_blocks(src, mut dst, .Saturation, 0, 1.0f32),
+        .Color => float_blocks(src, mut dst, .Color, 0, 1.0f32),
+        .Luminosity => float_blocks(src, mut dst, .Luminosity, 0, 1.0f32)
+    }
+    while i < src.len() {
+        dst[i] = composite(src[i], dst[i], op)
+        i += 1
+    }
+}
+
+priv fn masked_row(src: [u32], mut dst: [u32], mask: [u8], op: Composite) {
+    let i = 0u64
+    while i < src.len() {
+        if i+8 <= src.len() {
+            let group = std.bytes.load_u64_le(mask, i)
+            if group == 0 { i += 8; continue }
+            if group == std.u64.MAX {
+                let start = i
+                i += 8
+                while i+8 <= src.len() && std.bytes.load_u64_le(mask, i) == std.u64.MAX { i += 8 }
+                blend_row(src[start..i], mut dst[start..i], op)
+                continue
+            }
+        }
+        let a = mask[i].to_u32()
+        dst[i] = masked_composite(src[i], dst[i], op, a)
+        i += 1
+    }
+}
+
+// One source pixel per destination pixel. Fractional edges still need coverage.
+priv fn transfer(mut c: Canvas, src: Surface, crop: Rect, tx: f64, ty: f64, quality: ImageQuality) -> bool {
+    let m = c.state.matrix
+    if c.state.alpha != 255 && (quality != .CanvasLow || c.state.op != .SourceOver ||
+        c.masks.len() != 0 || c.state.filters.len() != 0) { return false }
+    if casts_shadow(c) || c.planes.len() != 0 ||
+        m.a != 1.0 || m.d != 1.0 || m.b != 0.0 || m.c != 0.0 {
+        return false
+    }
+    let dx = tx+m.e
+    let dy = ty+m.f
+    if dx != dx.floor() || dy != dy.floor() { return false }
+    // A spatial filter can move an entirely off-canvas source into view.
+    let filters = c.state.filters.view_of()
+    for f in filters { if spatial(f) { return false } }
+    let clip = c.state.clip
+    let left = std.num.max(clip.left, crop.left+dx)
+    let top = std.num.max(clip.top, crop.top+dy)
+    let right = std.num.min(clip.right, crop.right+dx)
+    let bottom = std.num.min(clip.bottom, crop.bottom+dy)
+    // Wide modes also modify pixels outside the source. Transfer is safe
+    // only if it covers the entire clip, including transparent source pixels.
+    if unbounded(c.state.op) && (left != clip.left || top != clip.top ||
+        right != clip.right || bottom != clip.bottom) { return false }
+    let masks = c.masks.len()
+    if masks > 0 {
+        let mask = c.masks[masks-1]
+        left = std.num.max(left, mask.x0.to_f64())
+        top = std.num.max(top, mask.y0.to_f64())
+        right = std.num.min(right, mask.x1.to_f64())
+        bottom = std.num.min(bottom, mask.y1.to_f64())
+    }
+    if left >= right || top >= bottom { return true }
+    if left != left.floor() || right != right.floor() || top != top.floor() || bottom != bottom.floor() {
+        return false
+    }
+    let n = (right-left).to_u64()
+    let sx = (left-dx).to_u64()
+    let sy = (top-dy).to_u64()
+    let input = src.pixels.view_of()
+    if filters.len() > 0 {
+        // A color-only chain reads precisely the cropped texels. Keep large
+        // sources and spatial kernels on the tiled path.
+        let h = (bottom-top).to_u64()
+        if n*h > 512*512 { return false }
+        let pixels = Vec.filled<u32>(n*h, 0)
+        for row in 0..h {
+            let from = (sy+row)*src.width.to_u64()+sx
+            for x in 0..n { pixels[row*n+x] = input[from+x] }
+        }
+        for j in 0..filters.len() {
+            filter_color(mut pixels.view_of_mut(), filters[j], j == 0, j+1 == filters.len())
+        }
+        let layer = Layer { x: left.to_i64(), y: top.to_i64(), w: n, h, pixels: move pixels }
+        composite_layer(mut c, layer, Rect { left, top, right, bottom }, Mask { bytes: [] }, false)
+        return true
+    }
+    let output = c.surface.pixels.view_of_mut()
+    for row in 0..(bottom-top).to_u64() {
+        let from = (sy+row)*src.width.to_u64()+sx
+        let to = (top.to_u64()+row)*c.surface.width.to_u64()+left.to_u64()
+        let line = input[from..from+n]
+        if c.state.alpha != 255 {
+            opacity_row(line,mut output[to..to+n],c.state.alpha,false)
+        } else if masks == 0 {
+            blend_row(line, mut output[to..to+n], c.state.op)
+        } else {
+            let mask = c.masks[masks-1]
+            let base = (top.to_u64()+row-mask.y0)*(mask.x1-mask.x0)+left.to_u64()-mask.x0
+            masked_row(line, mut output[to..to+n], mask.bytes.view_of()[base..base+n], c.state.op)
+        }
+    }
+    true
+}
+
+pub fn Canvas.draw_image_rect(mut c: Canvas, src: Surface, from: ImageRect, to: ImageRect) {
+    c.draw_sampled_rect(src, from, to, .Low)
+}
+
+pub fn Canvas.draw_sampled_rect(mut c: Canvas, src: Surface, from: ImageRect, to: ImageRect, quality: ImageQuality) {
+    if !valid(from) || !valid(to) { return }
+    let s = normalized(from)
+    let d = normalized(to)
+    let left = std.num.max(0.0, s.x)
+    let top = std.num.max(0.0, s.y)
+    let right = std.num.min(src.width.to_f64(), s.x+s.w)
+    let bottom = std.num.min(src.height.to_f64(), s.y+s.h)
+    if left >= right || top >= bottom { return }
+    let direct_image = !c.opaque || c.state.op == .SourceOver
+    if direct_image && s.w == d.w && s.h == d.h {
+        let crop = Rect { left, top, right, bottom }
+        if transfer(mut c, src, crop, d.x-s.x, d.y-s.y, quality) { return }
+    }
+    if direct_image && quality == .CanvasLow && canvas_rows(mut c,src,s,d,Rect { left,top,right,bottom }) { return }
+    let kx = d.w/s.w
+    let ky = d.h/s.h
+    let m = c.state.matrix
+    let dx = d.x+(left-s.x)*kx
+    let dy = d.y+(top-s.y)*ky
+    let dw = (right-left)*kx
+    let dh = (bottom-top)*ky
+    // Chrome applies area coverage only on subpixel-thin or rotated rects.
+    if quality == .CanvasLow && m.b == 0.0 && m.c == 0.0 &&
+        (dw*m.a).abs() >= 1.0 && (dh*m.d).abs() >= 1.0 {
+        let x = (dx*m.a+m.e+0.5).floor()
+        let y = (dy*m.d+m.f+0.5).floor()
+        dw = (((dx+dw)*m.a+m.e+0.5).floor()-x)/m.a
+        dh = (((dy+dh)*m.d+m.f+0.5).floor()-y)/m.d
+        dx = (x-m.e)/m.a
+        dy = (y-m.f)/m.d
+    }
+    // Clamp to texel centers in the selected subimage before filtering.
+    let x0 = left.floor()+0.5
+    let y0 = top.floor()+0.5
+    let x1 = right.ceil()-0.5
+    let y1 = bottom.ceil()-0.5
+    let smooth = c.state.smooth
+    let precise = unbounded(c.state.op) || ((m.b != 0.0 || m.c != 0.0) && std.os.host_cpu() is .X86_64)
+    let sx = (m.a*m.a+m.b*m.b).sqrt()*kx
+    let sy = (m.c*m.c+m.d*m.d).sqrt()*ky
+    let cubic = smooth && (quality == .Mitchell || (quality == .High && sx > 1.0 && sy > 1.0))
+    let mode = if smooth && quality == .NearestMip { MipMode.Nearest }
+        else if smooth && (quality == .Medium || quality == .High) { MipMode.Linear } else { MipMode.None }
+    if quality != .Low && !cubic && m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 &&
+        (dw*m.a < 1.0 || dh*m.d < 1.0) && c.state.op == .SourceOver && c.state.alpha == 255 &&
+        c.masks.len() == 0 && c.planes.len() == 0 && c.state.filters.len() == 0 && !casts_shadow(c) {
+        let r = clipped(c.state,dx,dy,dw,dh)
+        let bounds = Rect { left: x0, top: y0, right: x1, bottom: y1 }
+        if thin_rows(mut c,src,s,d,r,bounds,mode) { return }
+    }
+    if mode != .None && std.num.min(sx,sy) < 1.0 &&
+        (x0 > 0.5 || y0 > 0.5 || x1 < src.width.to_f64()-0.5 || y1 < src.height.to_f64()-0.5) {
+        // Restrict the pyramid itself to the selected sprite. Clamping the
+        // final lookup alone would still mix its neighbors into lower levels.
+        let w = (x1-x0+1.0).to_u64()
+        let h = (y1-y0+1.0).to_u64()
+        let pixels = Vec.with_capacity<u32>(w*h)
+        for j in 0..h {
+            let at = (top.floor().to_u64()+j)*src.width.to_u64()+left.floor().to_u64()
+            for i in 0..w { pixels.push(src.pixels[at+i]) }
+        }
+        let crop = Surface { width: w.to_u32(), height: h.to_u32(), pixels: move pixels }
+        s.x -= left.floor()
+        s.y -= top.floor()
+        c.draw_sampled_rect(crop,s,d,quality)
+        return
+    }
+    let path = Path.new()
+    path.rect(dx,dy,dw,dh)
+    let levels = levels_for(src, mode, std.num.min(sx,sy))
+    composite_source(mut c, path, .NonZero, .Image, { x, y, alpha, _dx, _dy =>
+        let u = std.num.clamp(s.x+(x-d.x)/kx, x0, x1)
+        let v = std.num.clamp(s.y+(y-d.y)/ky, y0, y1)
+        if cubic {
+            let crop = Rect { left, top, right, bottom }
+            return scale_pixel(cubic_pixel(src, s.x+(x-d.x)/kx, s.y+(y-d.y)/ky, crop), alpha)
+        }
+        if levels.upper is .Some(_) || levels.lower is .Some(_) {
+            return scale_pixel(level_pixel(src, levels, u, v, .None, false), alpha)
+        }
+        if quality == .CanvasLow && smooth {
+            if precise { return scale_pixel(layer_sample(src,u,v),alpha) }
+            return scale_pixel(canvas_sample(src,u.to_f32().to_f64(),v.to_f32().to_f64()),alpha)
+        }
+        scale_pixel(filtered(src, u, v, .None, smooth, false), alpha)
+    })
+}
+
+// For integral device-space tile vectors (a,b) and (c,d), cancelling
+// vertical displacement gives a horizontal period |ad-bc| / gcd(b,d).
+// A single vector moves to the next copy of a scanline, possibly shifted.
+priv fn tile_period(t: Matrix, src: Surface, m: Matrix, width: u64, height: u64) -> (u64, u64, u64) {
+    let a = t.a*m.a*src.width.to_f64()
+    let b = t.d*m.b*src.width.to_f64()
+    let k = t.a*m.c*src.height.to_f64()
+    let d = t.d*m.d*src.height.to_f64()
+    for v in [a,b,k,d] {
+        if v != v.floor() || v.abs() > 65536.0 { return (width, height, 0u64) }
+    }
+    let area = (a*d-b*k).abs()
+    if area == 0.0 { return (width, height, 0u64) }
+    let g = b.abs().to_u64()
+    let h = d.abs().to_u64()
+    while h != 0 {
+        let next = g%h
+        g = h
+        h = next
+    }
+    let period = area.to_u64()/g
+    let first = d == 0.0 || (b != 0.0 && b.abs() < d.abs())
+    let dy = if first { b } else { d }
+    let dx = if first { a } else { k }
+    let step = dy.abs().to_u64()
+    let shift = (if dy < 0.0 { dx } else { -dx }).rem_euclid(period.to_f64()).to_u64()
+    if period > width { return (width, height, 0u64) }
+    (period, step, shift)
+}
+
+// Quantize to the same 8-bit bilinear weights as filtered(), then wrap
+// once for both adjacent texels. Use four independent lanes for RGBA.
+@inline(always)
+@overflow(wrap)
+priv fn tile_bilinear(src: Surface, u: f64, v: f64) -> u32 {
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let x = (u*256.0-127.5).floor()
+    let y = (v*256.0-127.5).floor()
+    let ww = w.to_f64()*256.0
+    let hh = h.to_f64()*256.0
+    let sx = (x-(x/ww).floor()*ww).to_u64()
+    let sy = (y-(y/hh).floor()*hh).to_u64()
+    let x0 = sx >> 8
+    let y0 = sy >> 8
+    let x1 = if x0+1 == w { 0u64 } else { x0+1 }
+    let y1 = if y0+1 == h { 0u64 } else { y0+1 }
+    interpolate_rgba(src, x0, x1, y0*w, y1*w, (sx & 255).to_u32(), (sy & 255).to_u32(), true)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn interpolate_rgba(src: Surface, x0: u64, x1: u64, y0: u64, y1: u64,
+                          dx: u32, dy: u32, even: bool) -> u32 {
+    let fx = word4(dx)
+    let fy = word4(dy)
+    let shift = std.simd.u32x4.from_array([24,16,8,0])
+    let a = (word4(src.pixels[y0+x0]) >> shift) & word4(255)
+    let b = (word4(src.pixels[y0+x1]) >> shift) & word4(255)
+    let d = (word4(src.pixels[y1+x0]) >> shift) & word4(255)
+    let e = (word4(src.pixels[y1+x1]) >> shift) & word4(255)
+    let top = a*(word4(256)-fx)+b*fx
+    let bottom = d*(word4(256)-fx)+e*fx
+    let sum = top*(word4(256)-fy)+bottom*fy
+    let bias = if even { word4(32767)+((sum >> word4(16)) & word4(1)) } else { word4(32768) }
+    let out = std.simd.u32x4.to_array((sum+bias) >> word4(16))
+    (out[0]<<24) | (out[1]<<16) | (out[2]<<8) | out[3]
+}
+
+priv fn tile_rows(mut c: Canvas, src: Surface, m: Matrix, r: Rect) -> bool {
+    let n = (r.right-r.left).to_u64()
+    if n > 65536 { return false }
+    let t = c.state.matrix
+    let det = determinant(m)
+    if det == 0.0 || !det.is_finite() { return true }
+    let bottom = r.bottom.to_u64()
+    let top = r.top.to_u64()
+    let (period, step, shift) = tile_period(t, src, m, n, bottom-top)
+    let length = if shift == 0 { n } else { n+period }
+    let pixels = Vec.filled<u32>(length, 0)
+    let row = pixels.view_of_mut()
+    let stride = c.surface.width.to_u64()
+    let dst = c.surface.pixels.view_of_mut()
+    for y in top..std.num.min(top+step, bottom) {
+        let py = (y.to_f64()+0.5-t.f)/t.d-m.f
+        for i in 0..period {
+            let px = (r.left+i.to_f64()+0.5-t.e)/t.a-m.e
+            let u = (m.d*px-m.c*py)/det
+            let v = (m.a*py-m.b*px)/det
+            let color = if c.state.smooth && u.abs() < 1099511627776.0 && v.abs() < 1099511627776.0 {
+                tile_bilinear(src, u, v)
+            } else {
+                filtered(src, u.rem_euclid(src.width.to_f64()), v.rem_euclid(src.height.to_f64()), .Both, c.state.smooth, true)
+            }
+            row[i] = if c.state.alpha == 255 { color } else { scale_pixel(color, c.state.alpha) }
+        }
+        let i = period
+        while i+8 <= length && period >= 8 {
+            let block = std.simd.u32x8.load_slice(row, i-period)
+            std.simd.u32x8.store_slice(block, mut row, i)
+            i += 8
+        }
+        while i < length { row[i] = row[i-period]; i += 1 }
+        let line = y
+        let offset = 0u64
+        while line < bottom {
+            let to = line*stride+r.left.to_u64()
+            blend_row(row[offset..offset+n], mut dst[to..to+n], .SourceOver)
+            offset += shift
+            if offset >= period { offset -= period }
+            line += step
+        }
+    }
+    true
+}
+
+// Copy premultiplied pixels to a fully contained destination without applying
+// the drawing state, like put_image_data but without a color round trip.
+pub fn Canvas.put_surface(mut c: Canvas, src: Surface, x: u32, y: u32) {
+    if x > c.surface.width || y > c.surface.height ||
+        src.width > c.surface.width-x || src.height > c.surface.height-y { return }
+    let pixels = src.pixels.view_of()
+    let w = src.width.to_u64()
+    for j in 0..src.height.to_u64() {
+        let to = (y.to_u64()+j)*c.surface.width.to_u64()+x.to_u64()
+        std.buf.copy_from_slice(mut c.surface.pixels.items,to,pixels,j*w,w)
+    }
+}

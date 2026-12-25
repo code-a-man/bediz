@@ -1,0 +1,97 @@
+namespace bediz
+
+@derive(Copy)
+priv struct Region { r: Rect, start: u64, end: u64 }
+
+// Independent small contours need no global edge sort or shared scan bands.
+// Merge consecutive contours that may touch the same pixel. For overlaps
+// between nonconsecutive groups, use the general scan before writing anything.
+priv fn paint_separate(mut surface: Surface, edges: [Edge], starts: [u64], clip: Rect,
+                       rule: FillRule, color: u32, clear: bool) -> bool {
+    let boxes = Vec.with_capacity<Region>(starts.len()-1)
+    let width = 0u64
+    for i in 1..starts.len() {
+        if starts[i]-starts[i-1] > 32 { return false }
+        let r = Rect { left: clip.right, top: clip.bottom, right: clip.left, bottom: clip.top }
+        for e in edges[starts[i-1]..starts[i]] {
+            r.left = std.num.min(r.left, std.num.min(e.a.x, e.b.x))
+            r.right = std.num.max(r.right, std.num.max(e.a.x, e.b.x))
+            r.top = std.num.min(r.top, e.a.y)
+            r.bottom = std.num.max(r.bottom, e.b.y)
+        }
+        r.left = std.num.max(clip.left, r.left.floor())
+        r.right = std.num.min(clip.right, r.right.ceil())
+        r.top = std.num.max(clip.top, r.top.floor())
+        r.bottom = std.num.min(clip.bottom, r.bottom.ceil())
+        if r.left >= r.right || r.top >= r.bottom { return false }
+        let start = starts[i-1]
+        let j = boxes.len()
+        while j > 0 {
+            j -= 1
+            let b = boxes[j].r
+            if r.left >= b.right || b.left >= r.right || r.top >= b.bottom || b.top >= r.bottom { continue }
+            if j+1 != boxes.len() { return false }
+            start = boxes[j].start
+            boxes.truncate(j)
+            r.left = std.num.min(b.left, r.left)
+            r.right = std.num.max(b.right, r.right)
+            r.top = std.num.min(b.top, r.top)
+            r.bottom = std.num.max(b.bottom, r.bottom)
+        }
+        if starts[i]-start > 128 { return false }
+        width = std.num.max(width, r.right.ceil().to_u64()-r.left.to_u64())
+        boxes.push(Region { r, start, end: starts[i] })
+    }
+    if boxes.len() == 1 { return false }
+    let mask = Mask { bytes: [] }
+    let row = Vec.filled<f64>(width, 0.0)
+    let hits: Vec<Hit> = []
+    let active = Vec.with_capacity<Edge>(32)
+    for box in boxes {
+        let r = box.r
+        let x0 = r.left.to_u64()
+        let stop = r.right.ceil().to_u64()-x0
+        let part = edges[box.start..box.end]
+        // Only isolated regions can bypass the shared coverage buffer.
+        // Horizontal edges were discarded when building the edge list.
+        if part.len() == 2 {
+            let a = part[0]
+            let b = part[1]
+            if a.winding != b.winding && a.a.x == a.b.x && b.a.x == b.b.x &&
+                a.a.y == b.a.y && a.b.y == b.b.y {
+                draw_rect(mut surface, Rect {
+                    left: std.num.max(r.left, std.num.min(a.a.x, b.a.x)),
+                    right: std.num.min(r.right, std.num.max(a.a.x, b.a.x)),
+                    top: std.num.max(r.top, a.a.y), bottom: std.num.min(r.bottom, a.b.y)
+                }, color, clear)
+                continue
+            }
+        }
+        let next_y = r.top.to_u64()
+        while next_y < r.bottom.ceil().to_u64() {
+            let y = next_y
+            next_y += 1
+            let top = std.num.max(r.top, y.to_f64())
+            let bottom = std.num.min(r.bottom, (y+1).to_f64())
+            if part.len() > 8 || bottom+1.0 <= r.bottom {
+                active.clear()
+                let event = r.bottom
+                for e in part {
+                    if e.a.y >= bottom { event = std.num.min(event,e.a.y) }
+                    else if e.b.y > top { active.push(e) }
+                }
+                if active.len() == 2 {
+                    let target = Target.Surface { color, clear }
+                    let done = direct_rows(mut surface,mut mask,target,active.view_of(),r,y,event)
+                    if done > y { next_y = done; continue }
+                }
+                scan(mut row, x0, r, active.view_of(), mut hits, rule, top, bottom)
+            } else {
+                scan(mut row, x0, r, part, mut hits, rule, top, bottom)
+            }
+            let buf = row.slice_mut(0, stop)
+            flush_row(mut surface, mut buf, y, x0, color, clear)
+        }
+    }
+    true
+}

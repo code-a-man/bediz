@@ -1,0 +1,149 @@
+namespace bediz
+
+@derive(Copy, Eq)
+pub enum ColorSpace { SRGB, DisplayP3, DisplayP3ICC }
+
+// Inverse destination XYZ D50 matrix times source. ICC colorants are
+// quantized to signed 16.16 before multiplication.
+priv fn gamut_matrix(source: ColorSpace) -> [f32;9] {
+    match source {
+        .SRGB => [0.822547197f32,0.177678615f32,-4.82797623e-06f32,
+                    0.033179868f32,0.9667238f32,-1.00759789e-05f32,
+                    0.0170703065f32,0.072381869f32,0.910398364f32],
+        .DisplayP3 => [1.22481644f32,-0.225114793f32,4.02331352e-06f32,
+                    -0.0420382917f32,1.04214728f32,1.1311844e-05f32,
+                    -0.0196234751f32,-0.0786356628f32,1.09841931f32],
+        .DisplayP3ICC => [1.22483385f32,-0.225117683f32,-1.66296959e-05f32,
+                    -0.0420455299f32,1.04213953f32,2.82712281e-05f32,
+                    -0.0196276587f32,-0.0786295533f32,1.0984174f32]
+    }
+}
+
+// Paul Mineiro's log2/exp2 approximation, with float32 rounding as in
+// the Skia raster pipeline. Used only on the positive transfer-curve domain.
+@inline(always)
+priv fn transfer_pow(x: f32, gamma: f32) -> f32 {
+    if x == 1.0 { return x }
+    let bits = x.to_bits()
+    let e = bits.to_f32()*(1.0f32/8388608.0f32)
+    let m = std.f32.from_bits((bits & 0x7fffff) | 0x3f000000)
+    let log = std.f32.fma(-1.498030302f32,m,e-124.225514990f32)-1.725879990f32/(0.3520887068f32+m)
+    let z = log*gamma
+    let r = z-z.floor()
+    let scaled = std.f32.fma(-1.490129070f32,r,z+121.274057500f32)+27.728023300f32/(4.84252568f32-r)
+    std.f32.from_bits((scaled*8388608.0f32).to_u32())
+}
+
+@inline(always)
+priv fn linear_channel(v: f32) -> f32 {
+    if v < 0.04045 { return v*(1.0f32/12.92f32) }
+    transfer_pow(std.f32.fma(v,0.9478672986f32,0.0521327014f32),2.4f32)
+}
+
+@inline(always)
+priv fn encoded_channel(v: f32, opacity: f32, bias: f32 = 0.0f32) -> u32 {
+    if v <= 0.0 { return 0 }
+    if v >= 1.0 { return (opacity*255.0f32).round_ties_even().to_u32() }
+    let encoded = if v < 0.0031308 { v*12.92f32 }
+        else { transfer_pow(v*1.1372833251953125f32,0.4166666567f32)-0.05496978759765625f32 }
+    let v8 = encoded*opacity*255.0f32
+    if bias == 0.0 { v8.round_ties_even().to_u32() } else { (v8+bias).to_u32() }
+}
+
+@inline(always)
+priv fn mapped_rgb(m: [f32;9], r: f32, g: f32, b: f32, opacity: f32, bias: f32 = 0.0f32) -> u32 {
+    let x = std.f32.fma(m[0],r,std.f32.fma(m[1],g,m[2]*b))
+    let y = std.f32.fma(m[3],r,std.f32.fma(m[4],g,m[5]*b))
+    let z = std.f32.fma(m[6],r,std.f32.fma(m[7],g,m[8]*b))
+    (encoded_channel(x,opacity,bias) << 24) | (encoded_channel(y,opacity,bias) << 16) | (encoded_channel(z,opacity,bias) << 8)
+}
+
+pub fn srgb_to_p3(rgba: u32) -> u32 {
+    let a = rgba & 255
+    straight(mapped_rgb(gamut_matrix(.SRGB),linear_channel(unit(rgba >> 24)),
+        linear_channel(unit((rgba >> 16) & 255)),linear_channel(unit((rgba >> 8) & 255)),unit(a)) | a)
+}
+
+// Cross-gamut Canvas transfers must unassociate the original stored channels
+// before linearization and apply destination alpha before rounding to bytes.
+@derive(Copy, Eq)
+pub enum ColorTransfer { Straight, Read, Write, Draw }
+
+priv fn mapped_pixel(m: [f32;9], rgba: u32, transfer: ColorTransfer) -> u32 {
+    let a = rgba & 255
+    let from_surface = transfer == .Read || transfer == .Draw
+    let to_surface = transfer == .Write || transfer == .Draw
+    if a == 0 && (from_surface || to_surface) { return 0 }
+    let src = if from_surface { premul(rgba,255) } else { rgba }
+    let scale = if from_surface { 1.0f32/unit(a) } else { 1.0f32 }
+    let pixel = mapped_rgb(m,linear_channel(unit(src >> 24)*scale),
+        linear_channel(unit((src >> 16) & 255)*scale),linear_channel(unit((src >> 8) & 255)*scale),
+        if to_surface { unit(a) } else { 1.0f32 }) | a
+    if to_surface { straight(pixel) } else { pixel }
+}
+
+@inline(always)
+priv fn four_f(v: f32) -> simd<f32,4> { std.simd.f32x4.splat(v) }
+
+@inline(always)
+priv fn encoded_four(channel: simd<f32,4>) -> simd<u32,4> {
+    let v = std.simd.f32x4.clamp(channel,0.0,1.0)
+    let x = v*four_f(1.1372833251953125f32)
+    let bytes = [0u8;16]
+    std.simd.f32x4.store(x,mut bytes,0)
+    let bits = std.simd.u32x4.load(bytes,0)
+    let e = std.simd.u32x4.to_f32(bits)*four_f(1.0f32/8388608.0f32)
+    std.simd.u32x4.store((bits & word4(0x7fffff)) | word4(0x3f000000),mut bytes,0)
+    let m = std.simd.f32x4.load(bytes,0)
+    let log = std.simd.f32x4.fma(four_f(-1.498030302f32),m,e-four_f(124.225514990f32))-four_f(1.725879990f32)/(four_f(0.3520887068f32)+m)
+    let z = log*four_f(0.4166666567f32)
+    let t = z-std.simd.i32x4.to_f32(std.simd.f32x4.to_i32(z))
+    let r = std.simd.f32x4.select(t < 0.0f32,t+four_f(1.0f32),t)
+    let scaled = std.simd.f32x4.fma(four_f(-1.490129070f32),r,z+four_f(121.274057500f32))+four_f(27.728023300f32)/(four_f(4.84252568f32)-r)
+    std.simd.u32x4.store(std.simd.f32x4.to_u32(scaled*four_f(8388608.0f32)),mut bytes,0)
+    let power = std.simd.f32x4.select(x == 1.0f32,x,std.simd.f32x4.load(bytes,0))
+    let encoded = std.simd.f32x4.select(v < 0.0031308f32,v*four_f(12.92f32),power-four_f(0.05496978759765625f32))
+    std.simd.f32x4.store(encoded*four_f(255.0f32)+four_f(8388608.0f32),mut bytes,0)
+    std.simd.u32x4.load(bytes,0) & word4(255)
+}
+
+@inline(always)
+priv fn map_four(m: [f32;9], r: simd<f32,4>, g: simd<f32,4>, b: simd<f32,4>) -> simd<u32,4> {
+    let x = std.simd.f32x4.fma(four_f(m[0]),r,std.simd.f32x4.fma(four_f(m[1]),g,four_f(m[2])*b))
+    let y = std.simd.f32x4.fma(four_f(m[3]),r,std.simd.f32x4.fma(four_f(m[4]),g,four_f(m[5])*b))
+    let z = std.simd.f32x4.fma(four_f(m[6]),r,std.simd.f32x4.fma(four_f(m[7]),g,four_f(m[8])*b))
+    (encoded_four(x) << word4(24)) | (encoded_four(y) << word4(16)) | (encoded_four(z) << word4(8)) | word4(255)
+}
+
+@inline(always)
+priv fn linear_four(bytes: [u8], i: u64, lut: [f32;256]) -> simd<f32,4> {
+    std.simd.f32x4.from_array([lut[bytes[i].to_u64()],lut[bytes[i+4].to_u64()],lut[bytes[i+8].to_u64()],lut[bytes[i+12].to_u64()]])
+}
+
+pub fn ImageData.convert_colors(mut d: ImageData, source: ColorSpace, dest: ColorSpace, transfer: ColorTransfer = .Straight) {
+    if (source == .SRGB) == (dest == .SRGB) { return }
+    let mat = gamut_matrix(source)
+    let bytes = d.data.view_of_mut()
+    let at = 0u64
+    if bytes.len() >= 1024 {
+        let lut = [0.0f32;256]
+        for i in 0..256u64 { lut[i] = linear_channel(unit(i.to_u32())) }
+        while at+16 <= bytes.len() {
+            let a = std.simd.u32x4.load(bytes,at) >> word4(24)
+            if (a != 255u32).bitmask() == 0 {
+                let pixels = map_four(mat,linear_four(bytes,at,lut),linear_four(bytes,at+1,lut),linear_four(bytes,at+2,lut))
+                store_rgba(pixels,mut bytes,at)
+                at += 16
+            } else {
+                let pixel = mapped_pixel(mat,std.bytes.load_u32_be(bytes,at),transfer)
+                std.bytes.store_u32_le_slice(mut bytes,at,pixel.swap_bytes())
+                at += 4
+            }
+        }
+    }
+    while at+4 <= bytes.len() {
+        let pixel = mapped_pixel(mat,std.bytes.load_u32_be(bytes,at),transfer)
+        std.bytes.store_u32_le_slice(mut bytes,at,pixel.swap_bytes())
+        at += 4
+    }
+}

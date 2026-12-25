@@ -1,0 +1,4 @@
+Package {
+    name: "examples"
+    deps: [Dep { name: "bediz" }, Dep { name: "image", source: .Blood }]
+}

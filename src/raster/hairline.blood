@@ -1,0 +1,81 @@
+namespace bediz
+
+// When both transformed pen axes fit in one pixel, use their average
+// device width as coverage. Estimate the lengths on the same grid as
+// browser strokes before deciding whether to use a hairline.
+priv fn hairline_width(m: Matrix, width: f64) -> Option<f64> {
+    let x = width*(std.num.max(m.a.abs(),m.b.abs())+0.5*std.num.min(m.a.abs(),m.b.abs()))
+    let y = width*(std.num.max(m.c.abs(),m.d.abs())+0.5*std.num.min(m.c.abs(),m.d.abs()))
+    if x <= 1.0 && y <= 1.0 { .Some((x+y)*0.5) } else { .None }
+}
+
+// Integrate along the dominant axis and split the coverage between
+// adjacent pixel centers. Partial end pixels use the covered length.
+priv fn hairline_segment(mut s: Surface, a: Point, b: Point, color: u32) {
+    if !drawable_point(a) || !drawable_point(b) || same(a,b) { return }
+    let steep = (b.y-a.y).abs() > (b.x-a.x).abs()
+    let (u,v) = if steep { (a.y,a.x) } else { (a.x,a.y) }
+    let (r,t) = if steep { (b.y,b.x) } else { (b.x,b.y) }
+    let (width,height) = if steep { (s.height,s.width) } else { (s.width,s.height) }
+    let start = std.num.max(0.0,std.num.min(u,r))
+    let end = std.num.min(width.to_f64(),std.num.max(u,r))
+    if start >= end { return }
+    let slope = (t-v)/(r-u)
+    for i in start.floor().to_u64()..end.ceil().to_u64() {
+        let x = i.to_f64()
+        let length = std.num.min(end,x+1.0)-std.num.max(start,x)
+        let y = v+(x+0.5-u)*slope-0.5
+        if y <= -1.0 || y >= height.to_f64() { continue }
+        for j in [y.floor(),y.floor()+1.0] {
+            if j < 0.0 || j >= height.to_f64() { continue }
+            let coverage = weight(length*(1.0-(y-j).abs()))
+            let (col,row) = if steep { (j.to_u64(),i) } else { (i,j.to_u64()) }
+            span(mut s,row,col,col+1,color,coverage,false)
+        }
+    }
+}
+
+// Project a thin segment onto its dominant axis. Endpoints use six
+// fractional bits and the minor coordinate advances in 16.16 pixels.
+priv fn grid_hairline(mut s: Surface, a: Point, b: Point, color: u32) {
+    if !drawable_point(a) || !drawable_point(b) { return }
+    let steep = (b.y-a.y).abs() >= (b.x-a.x).abs()
+    let (x,y) = if steep { (a.y,a.x) } else { (a.x,a.y) }
+    let (u,v) = if steep { (b.y,b.x) } else { (b.x,b.y) }
+    let (width,height) = if steep { (s.height,s.width) } else { (s.width,s.height) }
+    if x == u { return }
+    let start = std.num.max(-1.0,std.num.min(x,u))
+    let end = std.num.min(width.to_f64()+1.0,std.num.max(x,u))
+    if start >= end { return }
+    let m = (v-y)/(u-x)
+    let lo = (start*64.0).to_i64()
+    let hi = (end*64.0).to_i64()
+    if lo == hi { return }
+    let p = y+(start-x)*m
+    let q = y+(end-x)*m
+    if std.num.max(p,q) < -1.0 || std.num.min(p,q) > height.to_f64()+1.0 { return }
+    let first = (p*64.0).to_i64()
+    let last = (q*64.0).to_i64()
+    let slope = (last-first)*UNIT_X/(hi-lo)
+    let pos = first*1024+((slope*(32-(lo&63))+32) >> 6)+32768
+    let i = lo >> 6
+    while i*64 < hi {
+        if i >= 0 && i < width.to_i64() {
+            let len = std.num.min(hi,(i+1)*64)-std.num.max(lo,i*64)
+            let frac = (pos >> 8)&255
+            let index = pos >> 16
+            for j in [index-1,index] {
+                if j < 0 || j >= height.to_i64() { continue }
+                let alpha = ((if j == index { frac } else { 255-frac })*len) >> 6
+                let (col,row) = if steep { (j.to_u64(),i.to_u64()) } else { (i.to_u64(),j.to_u64()) }
+                if color&255 == 255 && color != 255 {
+                    let factor = (alpha+(alpha>>7)).to_u32()
+                    let k = row*s.width.to_u64()+col
+                    s.pixels[k] = grid_scale(s.pixels[k],256-factor,grid_lanes(color)*factor.to_u64())
+                } else { span(mut s,row,col,col+1,color,alpha.to_u32(),false,1,true) }
+            }
+        }
+        pos += slope
+        i += 1
+    }
+}

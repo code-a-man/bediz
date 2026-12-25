@@ -1,0 +1,235 @@
+namespace bediz
+
+priv fn pdf_xy(p: Point, m: Matrix) -> str {
+    let q = map_point(m,p)
+    "${pdf_n(q.x)} ${pdf_n(q.y)}"
+}
+
+priv fn pdf_matrix(m: Matrix) -> str {
+    "${pdf_n(m.a)} ${pdf_n(m.b)} ${pdf_n(m.c)} ${pdf_n(m.d)} ${pdf_n(m.e)} ${pdf_n(m.f)}"
+}
+
+// PDF accepts cubic curves. Elevate quadratics exactly and divide ellipses
+// into arcs no longer than 45 degrees with matching endpoint tangents.
+priv fn pdf_path(path: Path, m: Matrix) -> str {
+    let b = std.text.Builder.new()
+    for part in path.contours {
+        if part.points.len() < 2 { continue }
+        let p = part.points[0]
+        b.push_str("${pdf_xy(p,m)} m\n")
+        let k = 0u64
+        for i in 1..part.points.len() {
+            let q = part.points[i]
+            if k == part.curves.len() || part.curves[k].index != i {
+                b.push_str("${pdf_xy(q,m)} l\n")
+            } else {
+                match part.curves[k].bend {
+                    .Quad { control } => {
+                        let a = Point { x:(p.x+2.0*control.x)/3.0, y:(p.y+2.0*control.y)/3.0 }
+                        let d = Point { x:(q.x+2.0*control.x)/3.0, y:(q.y+2.0*control.y)/3.0 }
+                        b.push_str("${pdf_xy(a,m)} ${pdf_xy(d,m)} ${pdf_xy(q,m)} c\n")
+                    },
+                    .Cubic { first,second } => b.push_str("${pdf_xy(first,m)} ${pdf_xy(second,m)} ${pdf_xy(q,m)} c\n"),
+                    .Arc { center,rx,ry,rotation,start,sweep } => {
+                        let n = std.num.clamp((sweep.abs()*4.0/std.f64.PI).ceil().to_u64(),1u64,8u64)
+                        let step = sweep/n.to_f64()
+                        let scale = (step*0.25).tan()*4.0/3.0
+                        let (s,c) = rotation.sin_cos()
+                        let zero = Point { x:0.0,y:0.0 }
+                        for j in 0..n {
+                            let t = start+step*j.to_f64()
+                            let end = if j+1 == n { q } else { polar(center,rx,ry,t+step,s,c) }
+                            let a = offset(p,polar(zero,rx,ry,t+std.f64.PI/2.0,s,c),scale)
+                            let d = offset(end,polar(zero,rx,ry,t+step+std.f64.PI/2.0,s,c),-scale)
+                            b.push_str("${pdf_xy(a,m)} ${pdf_xy(d,m)} ${pdf_xy(end,m)} c\n")
+                            p = end
+                        }
+                    }
+                }
+                k += 1
+            }
+            p = q
+        }
+        if part.closed { b.push_str("h\n") }
+    }
+    b.finish()
+}
+
+pub fn PdfDocument.clip(mut doc: PdfDocument, c: Canvas, path: Path, rule: FillRule) {
+    doc.page.content.push_str(pdf_path(path,c.state.matrix))
+    doc.page.content.push_str(if rule is .EvenOdd { "W* n\n" } else { "W n\n" })
+}
+
+priv fn pdf_rgb(color: u32) -> str {
+    let r = pdf_n((color>>24).to_f64()/255.0)
+    let g = pdf_n(((color>>16)&255).to_f64()/255.0)
+    let b = pdf_n(((color>>8)&255).to_f64()/255.0)
+    "$r $g $b"
+}
+
+priv fn pdf_opacity(mut doc: PdfDocument, alpha: f64) {
+    if alpha == 1.0 { return }
+    let key = alpha.to_f32().to_bits()
+    let id = if doc.page.opacity.lookup(key) is .Some(v) { v } else {
+        let s = pdf_n(alpha)
+        let ref = pdf_object(mut doc,"<< /Type /ExtGState /ca $s /CA $s >>")
+        doc.page.states.push(ref)
+        doc.page.opacity.insert(key,ref)
+        ref
+    }
+    doc.page.content.push_str("/A$id gs\n")
+}
+
+priv fn pdf_image(mut doc: PdfDocument, s: Surface) -> u64 fails { image.Error } {
+    let dict = "/Type /XObject /Subtype /Image /Width ${s.width} /Height ${s.height} /BitsPerComponent 8"
+    let opaque = for pixel in s.pixels { if (pixel&255) != 255 { break false } } else { true }
+    if opaque && doc.info.encodingQuality <= 100 {
+        let jpg = image.jpeg_encode(rgba(s,true),doc.info.encodingQuality.to_u32())?
+        return pdf_stream(mut doc,"$dict /ColorSpace /DeviceRGB /Filter /DCTDecode",move jpg,false)
+    }
+    // Consecutive four-byte writes overlap by the discarded alpha byte.
+    // Reserve one extra byte so the final store stays inside the buffer.
+    let n = s.pixels.len()
+    let rgb = Vec.filled<u8>(n*3+1,0)
+    let alpha = Vec.filled<u8>(if opaque { 0u64 } else { n },0)
+    let bytes = rgb.view_of_mut()
+    for i in 0..n {
+        let color = if opaque { s.pixels[i] } else { straight(s.pixels[i]) }
+        std.bytes.store_u32_le_slice(mut bytes,3*i,color.swap_bytes())
+        if !opaque { alpha[i] = color.to_u8() }
+    }
+    rgb.truncate(n*3)
+    let mask = ""
+    if !opaque {
+        let id = pdf_stream(mut doc,"$dict /ColorSpace /DeviceGray",move alpha)
+        mask = " /SMask $id 0 R"
+    }
+    pdf_stream(mut doc,"$dict /ColorSpace /DeviceRGB$mask",move rgb)
+}
+
+pub fn PdfDocument.image_id(doc: PdfDocument, key: u32) -> Option<u64> { doc.page.images.lookup(key) }
+
+pub fn PdfDocument.define_image(mut doc: PdfDocument, key: u32, src: Surface) -> u64 fails { image.Error } {
+    let id = pdf_image(mut doc,src)?
+    doc.page.images.insert(key,id)
+    doc.page.objects.push(id)
+    id
+}
+
+pub fn PdfDocument.bitmap(mut doc: PdfDocument, c: Canvas) fails { image.Error } {
+    let id = pdf_image(mut doc,c.surface)?
+    doc.page.objects.push(id)
+    let w = pdf_n(doc.page.width)
+    let h = pdf_n(doc.page.height)
+    doc.page.content.push_str("q $w 0 0 -$h 0 $h cm /I$id Do Q\n")
+}
+
+pub fn PdfDocument.draw_image(mut doc: PdfDocument, c: Canvas, id: u64, w: f64, h: f64, from: ImageRect, to: ImageRect) {
+    if !valid(from) || !valid(to) || determinant(c.state.matrix) == 0.0 { return }
+    let s = normalized(from)
+    let d = normalized(to)
+    let sx = d.w/s.w
+    let sy = d.h/s.h
+    let x = pdf_n(d.x-s.x*sx)
+    let y = pdf_n(d.y+(h-s.y)*sy)
+    doc.page.content.push_str("q ${pdf_matrix(c.state.matrix)} cm\n")
+    pdf_opacity(mut doc,c.state.opacity.to_f64())
+    doc.page.content.push_str("${pdf_n(d.x)} ${pdf_n(d.y)} ${pdf_n(d.w)} ${pdf_n(d.h)} re W n\n")
+    doc.page.content.push_str("${pdf_n(w*sx)} 0 0 ${pdf_n(-h*sy)} $x $y cm /I$id Do Q\n")
+}
+
+priv fn pdf_gradient(p: Paint, matrix: str) -> str {
+    let coords = match p.shader {
+        .Linear { start,dx,dy } => "2 /Coords [${pdf_n(start.x)} ${pdf_n(start.y)} ${pdf_n(start.x+dx)} ${pdf_n(start.y+dy)}]",
+        .Radial { start,radius,dx,dy,dr } => "3 /Coords [${pdf_n(start.x)} ${pdf_n(start.y)} ${pdf_n(radius)} ${pdf_n(start.x+dx)} ${pdf_n(start.y+dy)} ${pdf_n(radius+dr)}]",
+        _ => return ""
+    }
+    let functions = std.text.Builder.new()
+    let bounds = std.text.Builder.new()
+    let encode = std.text.Builder.new()
+    let last = Stop { t:0.0,color:p.stops[0].color }
+    for i in 0..p.stops.len()+1 {
+        let end = if i == p.stops.len() { Stop { t:1.0,color:last.color } } else { p.stops[i] }
+        if end.t > last.t {
+            functions.push_str("<< /FunctionType 2 /Domain [0 1] /C0 [${pdf_rgb(last.color)}] /C1 [${pdf_rgb(end.color)}] /N 1 >> ")
+            if end.t < 1.0 { bounds.push_str("${pdf_n(end.t)} ") }
+            encode.push_str("0 1 ")
+        }
+        last = end
+    }
+    let f = "<< /FunctionType 3 /Domain [0 1] /Functions [${functions.finish()}] /Bounds [${bounds.finish()}] /Encode [${encode.finish()}] >>"
+    "<< /Type /Pattern /PatternType 2 /Matrix [$matrix] /Shading << /ShadingType $coords /ColorSpace /DeviceRGB /Extend [true true] /Function $f >> >>"
+}
+
+priv fn pdf_pattern(mut doc: PdfDocument, c: Canvas, p: Paint, style: SvgStyle) -> u64 fails { image.Error } {
+    let m = matrix_product(Matrix { d:-1.0,f:doc.page.height },c.state.matrix)
+    let id = 0u64
+    if p.shader is .Pattern { repeat:_,matrix } && p.tile is .Some(src) {
+        let w = src.width
+        let h = src.height
+        let image = if style.tile_key is .Some(key) {
+            if doc.image_id(key) is .Some(found) { found } else { doc.define_image(key,src)? }
+        } else { pdf_image(mut doc,src)? }
+        let transform = pdf_matrix(matrix_product(m,matrix))
+        let dict = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 $w $h] /XStep $w /YStep $h /Matrix [$transform] /Resources << /XObject << /T $image 0 R >> >>"
+        id = pdf_stream(mut doc,dict,pdf_bytes("q $w 0 0 -$h 0 $h cm /T Do Q\n"))
+    } else {
+        id = pdf_object(mut doc,pdf_gradient(p,pdf_matrix(m)))
+    }
+    doc.page.patterns.push(id)
+    id
+}
+
+priv fn pdf_paint(mut doc: PdfDocument, c: Canvas, p: Paint, style: SvgStyle, geometry: str, shadow_path: str = "") fails { image.Error } {
+    if determinant(c.state.matrix) == 0.0 || c.state.opacity == 0.0f32 { return }
+    let solid = p.shader is .Solid(_)
+    let rgba = if p.shader is .Solid(v) { v } else if p.stops.len() > 0 { p.stops[0].color } else { 255u32 }
+    if solid && c.state.filters.len() > 0 {
+        let pixels = [premul(rgba,255)]
+        for i in 0..c.state.filters.len() { filter_color(mut pixels,c.state.filters[i],i == 0,i+1 == c.state.filters.len()) }
+        rgba = straight(pixels[0])
+    }
+    let pen = std.text.Builder.new()
+    if style.stroke is .Some(stroke) {
+        let cap: u32 = match stroke.cap { .Butt => 0, .Round => 1, .Square => 2 }
+        let join: u32 = match stroke.join { .Miter => 0, .Round => 1, .Bevel => 2 }
+        pen.push_str("${pdf_n(stroke.width)} w $cap J $join j ${pdf_n(stroke.miter_limit)} M\n")
+        if style.dash.len() > 0 {
+            pen.push_str("[")
+            for d in style.dash { pen.push_str("${pdf_n(d)} ") }
+            pen.push_str("] ${pdf_n(style.offset)} d\n")
+        }
+    }
+    let attr = pen.finish()
+    let stroke = style.stroke is .Some(_)
+    for shadow in [true,false] {
+        if shadow && !casts_shadow(c) { continue }
+        let m = c.state.matrix
+        let color = rgba
+        let alpha = c.state.opacity.to_f64()*(rgba&255).to_f64()/255.0
+        if shadow {
+            color = c.state.shadow.color
+            alpha *= (color&255).to_f64()/255.0
+            m.e += c.state.shadow.offset_x
+            m.f += c.state.shadow.offset_y
+        }
+        doc.page.content.push_str("q ${pdf_matrix(m)} cm\n$attr")
+        pdf_opacity(mut doc,alpha)
+        if solid || shadow {
+            let op = if stroke { "RG" } else { "rg" }
+            doc.page.content.push_str("${pdf_rgb(color)} $op\n")
+        } else {
+            let id = pdf_pattern(mut doc,c,p,style)?
+            let use = if stroke { "/Pattern CS /P$id SCN" } else { "/Pattern cs /P$id scn" }
+            doc.page.content.push_str("$use\n")
+        }
+        doc.page.content.push_str(if shadow && shadow_path != "" { shadow_path } else { geometry })
+        doc.page.content.push_str("Q\n")
+    }
+}
+
+pub fn PdfDocument.path(mut doc: PdfDocument, c: Canvas, path: Path, p: Paint, rule: FillRule, style: SvgStyle) fails { image.Error } {
+    let op = if style.stroke is .Some(_) { "S" } else if rule is .EvenOdd { "f*" } else { "f" }
+    let shape = pdf_path(path,Matrix {})
+    pdf_paint(mut doc,c,p,style,"$shape$op\n")?
+}

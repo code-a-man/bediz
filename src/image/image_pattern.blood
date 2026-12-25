@@ -1,0 +1,452 @@
+namespace bediz
+
+// Decoded images already carry their selected resolution. In the repeating
+// case the inverse maps to a unit tile, with 16 fractional bits per axis.
+@derive(Copy)
+priv struct PatternMap {
+    a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, fixed: bool, precise: bool = false
+}
+
+priv fn pattern_map(src: Surface, repeat: Repeat, t: Matrix, m: Matrix) -> PatternMap {
+    let a = (t.a*m.a+t.c*m.b).to_f32()
+    let b = (t.b*m.a+t.d*m.b).to_f32()
+    let c = (t.a*m.c+t.c*m.d).to_f32()
+    let d = (t.b*m.c+t.d*m.d).to_f32()
+    let e = (t.a*m.e+t.c*m.f+t.e).to_f32()
+    let f = (t.b*m.e+t.d*m.f+t.f).to_f32()
+    let precise = (b != 0.0 || c != 0.0) && std.os.host_cpu() is .X86_64
+    let fixed = !precise && repeat == .Both && src.width > 1 && src.height > 1 &&
+        src.width < 16384 && src.height < 16384 &&
+        !(a == 1.0 && d == 1.0 && b == 0.0 && c == 0.0 && e == e.floor() && f == f.floor())
+    let sx = if fixed { 1.0f32/src.width.to_f32() } else { 1.0f32 }
+    let sy = if fixed { 1.0f32/src.height.to_f32() } else { 1.0f32 }
+    if b == 0.0 && c == 0.0 {
+        let u = 1.0f32/a
+        let v = 1.0f32/d
+        return PatternMap { a: u*sx, b: 0.0, c: 0.0, d: v*sy, e: -e*u*sx, f: -f*v*sy, fixed }
+    }
+    let k = 1.0/(a.to_f64()*d.to_f64()-b.to_f64()*c.to_f64())
+    PatternMap { a: (d.to_f64()*k).to_f32()*sx, b: (-b.to_f64()*k).to_f32()*sy,
+        c: (-c.to_f64()*k).to_f32()*sx, d: (a.to_f64()*k).to_f32()*sy,
+        e: ((c.to_f64()*f.to_f64()-d.to_f64()*e.to_f64())*k).to_f32()*sx,
+        f: ((b.to_f64()*e.to_f64()-a.to_f64()*f.to_f64())*k).to_f32()*sy, fixed, precise }
+}
+
+@derive(Copy)
+priv struct TileTap { lo: u64, hi: u64, weight: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn tile_tap(coord: f64, extent: u64) -> TileTap {
+    fixed_tap((coord*65536.0).floor().to_i64().to_u64(),extent,65536u64/extent)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fixed_tap(coord: u64, extent: u64, step: u64) -> TileTap {
+    let x = (coord-(step >> 1)) & 65535
+    let left = x*extent
+    TileTap { lo: left >> 16, hi: (((x+step) & 65535)*extent) >> 16, weight: (left >> 12) & 15 }
+}
+
+@inline(always)
+priv fn tile_mix(pixels: [u32], x: TileTap, y: TileTap, w: u64) -> u32 {
+    let a = y.lo*w
+    let b = y.hi*w
+    let top = mix16(wide_rgba(pixels[a+x.lo]),wide_rgba(pixels[a+x.hi]),x.weight)
+    let bottom = mix16(wide_rgba(pixels[b+x.lo]),wide_rgba(pixels[b+x.hi]),x.weight)
+    narrow_rgba(mix16(top,bottom,y.weight) >> 8)
+}
+
+priv fn pattern_pixel(src: Surface, repeat: Repeat, m: PatternMap, x: f32, y: f32, coverage: u32 = 255) -> u32 {
+    let u = if m.precise { x*m.a+(y*m.c+m.e) } else { std.f32.fma(x,m.a,std.f32.fma(y,m.c,m.e)) }
+    let v = if m.precise { x*m.b+(y*m.d+m.f) } else { std.f32.fma(x,m.b,std.f32.fma(y,m.d,m.f)) }
+    if !(u+v).is_finite() { return 0 }
+    if m.fixed {
+        let w = src.width.to_u64()
+        return tile_mix(src.pixels,tile_tap(u.to_f64(),w),tile_tap(v.to_f64(),src.height.to_u64()),w)
+    }
+    let px = if repeat == .Both || repeat == .X { u.to_f64().rem_euclid(src.width.to_f64()) } else { u.to_f64() }
+    let py = if repeat == .Both || repeat == .Y { v.to_f64().rem_euclid(src.height.to_f64()) } else { v.to_f64() }
+    if !(px > -0.5 && px < src.width.to_f64()+0.5 && py > -0.5 && py < src.height.to_f64()+0.5) { return 0 }
+    let i = (px-0.5).floor().to_i64()
+    let j = (py-0.5).floor().to_i64()
+    let fx = u+0.5f32-(u+0.5f32).floor()
+    let fy = v+0.5f32-(v+0.5f32).floor()
+    let sample = linear_channels(texel(src,i,j,repeat),texel(src,i+1,j,repeat),
+        texel(src,i,j+1,repeat),texel(src,i+1,j+1,repeat),fx,fy)
+    return rgba_unit_pixel(sample*std.simd.f32x4.splat(coverage.to_f32()/255.0f32))
+}
+
+@inline(always)
+priv fn linear_channels(p: u32, q: u32, r: u32, s: u32, fx: f32, fy: f32) -> simd<f32,4> {
+    let unit = std.simd.f32x4.splat(1.0f32/255.0f32)
+    let a = rgba_lanes(p)*unit
+    let b = rgba_lanes(q)*unit
+    let c = rgba_lanes(r)*unit
+    let d = rgba_lanes(s)*unit
+    let sum = a*std.simd.f32x4.splat((1.0f32-fx)*(1.0f32-fy))
+    sum = std.simd.f32x4.fma(b,std.simd.f32x4.splat(fx*(1.0f32-fy)),sum)
+    sum = std.simd.f32x4.fma(c,std.simd.f32x4.splat((1.0f32-fx)*fy),sum)
+    sum = std.simd.f32x4.fma(d,std.simd.f32x4.splat(fx*fy),sum)
+    sum
+}
+
+@inline(always)
+priv fn linear_taps(p: u32, q: u32, r: u32, s: u32, fx: f32, fy: f32) -> u32 {
+    rgba_unit_pixel(linear_channels(p,q,r,s,fx,fy))
+}
+
+@inline(always)
+priv fn rgba_unit_pixel(sum: simd<f32,4>) -> u32 {
+    let bytes = [0u8;16]
+    std.simd.f32x4.store(sum*std.simd.f32x4.splat(255.0f32)+std.simd.f32x4.splat(8388608.0f32),mut bytes,0)
+    let out = std.simd.u32x4.to_array(std.simd.u32x4.load(bytes,0) & word4(255))
+    (out[0]<<24) | (out[1]<<16) | (out[2]<<8) | out[3]
+}
+
+// Split at wrap seams. Only adjacent source pairs can use the shared
+// drawImage shuffle. Samples at the seam keep both explicit indices.
+priv struct TileRun { start: u64, groups: Vec<QuadSamples> }
+
+priv fn tile_runs(taps: [TileTap], width: u64) -> Vec<TileRun> {
+    let runs: Vec<TileRun> = []
+    if width < 4 { return runs }
+    let coords = Vec.with_capacity<u64>(taps.len())
+    let first = 0u64
+    while first < taps.len() {
+        if taps[first].hi != taps[first].lo+1 { first += 1; continue }
+        let end = first
+        while end < taps.len() {
+            let tap = taps[end]
+            if tap.hi != tap.lo+1 { break }
+            if end != first && (tap.lo.to_i64()-taps[end-1].lo.to_i64()).abs() > 2 { break }
+            coords.push((tap.lo << 4) | tap.weight)
+            end += 1
+        }
+        if coords.len() >= 4 {
+            runs.push(TileRun { start: first, groups: sample_quads(coords,width) })
+        }
+        coords.clear()
+        first = end
+    }
+    move runs
+}
+
+priv fn tile_span(pixels: [u32], taps: [TileTap], runs: [TileRun], v: TileTap, w: u64, mut dst: [u32]) {
+    let top = pixels[v.lo*w..v.lo*w+w]
+    let bottom = pixels[v.hi*w..v.hi*w+w]
+    let x = 0u64
+    for run in runs {
+        while x < run.start {
+            dst[x] = composite(tile_mix(pixels,taps[x],v,w),dst[x],.SourceOver)
+            x += 1
+        }
+        sample_blocks(top,bottom,run.groups,v.weight,mut dst[x..taps.len()],true)
+        x += run.groups.len()*4
+    }
+    while x < dst.len() {
+        dst[x] = composite(tile_mix(pixels,taps[x],v,w),dst[x],.SourceOver)
+        x += 1
+    }
+}
+
+@inline(always)
+priv fn tile_gather(pixels: [u32], indices: simd<u32,4>) -> simd<u32,4> {
+    let i = std.simd.u32x4.to_array(indices)
+    std.simd.u32x4.from_array([pixels[i[0].to_u64()],pixels[i[1].to_u64()],
+        pixels[i[2].to_u64()],pixels[i[3].to_u64()]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tile_channels(a: simd<u32,4>, b: simd<u32,4>, c: simd<u32,4>, d: simd<u32,4>,
+                      x: simd<u32,4>, y: simd<u32,4>) -> simd<u32,4> {
+    let mask = word4(0x00ff00ff)
+    let top = (a & mask)*(word4(16)-x)+(b & mask)*x
+    let bottom = (c & mask)*(word4(16)-x)+(d & mask)*x
+    (top*(word4(16)-y)+bottom*y) & word4(0xff00ff00)
+}
+
+// Convert a 2x2 neighborhood into four groups of four channel bytes.
+// The same transpose packs four results back into RGBA words.
+@inline(always)
+priv fn tile_transpose(words: simd<u32,4>) -> simd<u32,4> {
+    let bytes = [0u8;16]
+    std.simd.u32x4.store(words,mut bytes,0)
+    let order = std.simd.u8x16.from_array([0,4,8,12,1,5,9,13,2,6,10,14,3,7,11,15])
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes,0),order),mut bytes,0)
+    std.simd.u32x4.load(bytes,0)
+}
+
+priv fn packed_tiles(src: Surface) -> Vec<simd<u32,4>> {
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let pixels = src.pixels.view_of()
+    let result = Vec.with_capacity<simd<u32,4>>(w*h)
+    for y in 0..h {
+        let a = y*w
+        let b = (y+1)%h*w
+        let x = 0u64
+        while x+4 <= w {
+            let top = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(pixels,a+x))
+            let bottom = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(pixels,b+x))
+            result.push(tile_transpose(std.simd.u32x4.from_array([top[0],top[1],bottom[0],bottom[1]])))
+            result.push(tile_transpose(std.simd.u32x4.from_array([top[1],top[2],bottom[1],bottom[2]])))
+            result.push(tile_transpose(std.simd.u32x4.from_array([top[2],top[3],bottom[2],bottom[3]])))
+            x += 3
+        }
+        while x+1 < w {
+            result.push(tile_transpose(std.simd.u32x4.from_array([pixels[a+x],pixels[a+x+1],pixels[b+x],pixels[b+x+1]])))
+            x += 1
+        }
+        result.push(tile_transpose(std.simd.u32x4.from_array([pixels[a+w-1],pixels[a],pixels[b+w-1],pixels[b]])))
+    }
+    move result
+}
+
+@inline(always)
+priv fn tile_dot(value: simd<u32,4>, weights: u32) -> simd<u32,4> {
+    let bytes = [0u8;16]
+    std.simd.u32x4.store(value,mut bytes,0)
+    let pixels = std.simd.u8x16.load(bytes,0)
+    std.simd.u32x4.store(word4(weights),mut bytes,0)
+    std.simd.u8x16.udot(value & word4(255),pixels,std.simd.u8x16.load(bytes,0))
+}
+
+@inline(always)
+priv fn packed_samples(packed: [simd<u32,4>], indices: simd<u32,4>,
+                       tx: simd<u32,4>, ty: simd<u32,4>) -> simd<u32,4> {
+    // (16-x + 256*x) * (16-y + 65536*y) encodes four weights.
+    // Accumulate one top-left contribution separately, leaving weights <= 255.
+    let i = std.simd.u32x4.to_array(indices)
+    let t = std.simd.u32x4.to_array((word4(16)+tx*word4(255))*(word4(16)+ty*word4(65535))-word4(1))
+    let p = tile_dot(packed[i[0].to_u64()],t[0])
+    let q = tile_dot(packed[i[1].to_u64()],t[1])
+    let r = tile_dot(packed[i[2].to_u64()],t[2])
+    let s = tile_dot(packed[i[3].to_u64()],t[3])
+    let a = (p >> word4(8)) | (q & word4(0xff00))
+    let b = (r >> word4(8)) | (s & word4(0xff00))
+    tile_transpose(a | (b << word4(16)))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn affine_step(delta: u64) -> simd<u32,4> {
+    let d = delta.to_u32()
+    std.simd.u32x4.from_array([0,d,d*2,d*3])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn affine_samples(src: Surface, packed: [simd<u32,4>], us: simd<u32,4>, vs: simd<u32,4>,
+                       one_x: u64, one_y: u64) -> simd<u32,4> {
+    let sx = (us >> word4(16))*word4(src.width)
+    let sy = (vs >> word4(16))*word4(src.height)
+    let x0 = sx >> word4(16)
+    let y0 = (sy >> word4(16))*word4(src.width)
+    let tx = (sx >> word4(12)) & word4(15)
+    let ty = (sy >> word4(12)) & word4(15)
+    if packed.len() != 0 { return packed_samples(packed,x0+y0,tx,ty) }
+    let pixels = src.pixels.view_of()
+    let x1 = (((us+word4(one_x.to_u32() << 16)) >> word4(16))*word4(src.width)) >> word4(16)
+    let y1 = ((((vs+word4(one_y.to_u32() << 16)) >> word4(16))*word4(src.height)) >> word4(16))*word4(src.width)
+    let a = tile_gather(pixels,y0+x0)
+    let b = tile_gather(pixels,y0+x1)
+    let c = tile_gather(pixels,y1+x0)
+    let d = tile_gather(pixels,y1+x1)
+    let ga = tile_channels(a,b,c,d,tx,ty)
+    let rb = tile_channels(a >> word4(8),b >> word4(8),c >> word4(8),d >> word4(8),tx,ty)
+    rb | (ga >> word4(8))
+}
+
+// A 32.32 increment preserves sub-texel position within the span. Only
+// the fractional word survives wrapping, so unsigned overflow is intended.
+@overflow(wrap)
+priv fn affine_tiles(src: Surface, packed: [simd<u32,4>], m: PatternMap, x: u64, py: f32, mut row: [u32], over: bool) {
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let one_x = 65536u64/w
+    let one_y = 65536u64/h
+    let du = (m.a.to_f64()*4294967296.0).to_i64().to_u64()
+    let dv = (m.b.to_f64()*4294967296.0).to_i64().to_u64()
+    let pixels = src.pixels.view_of()
+    let j = 0u64
+    while j < row.len() {
+        let px = (x+j).to_f32()+0.5f32
+        let u = ((px*m.a+py*m.c+m.e).to_f64()*4294967296.0).to_i64().to_u64()
+        let v = ((px*m.b+py*m.d+m.f).to_f64()*4294967296.0).to_i64().to_u64()
+        let start = j
+        let stop = std.num.min(row.len(),start+64)
+        let us = word4(u.to_u32())+affine_step(du)-word4((one_x >> 1).to_u32() << 16)
+        let vs = word4(v.to_u32())+affine_step(dv)-word4((one_y >> 1).to_u32() << 16)
+        let step_x = word4(du.to_u32()*4)
+        let step_y = word4(dv.to_u32()*4)
+        while j+8 <= stop && packed.len() != 0 {
+            let a = affine_samples(src,packed,us,vs,one_x,one_y)
+            let b = affine_samples(src,packed,us+step_x,vs+step_y,one_x,one_y)
+            let bytes = [0u8;32]
+            std.simd.u32x4.store(a,mut bytes,0)
+            std.simd.u32x4.store(b,mut bytes,16)
+            let out = std.simd.u32x8.load(bytes,0)
+            if over {
+                let under = std.simd.u32x8.load_slice(row,j)
+                if (under != 0u32).bitmask() != 0 { out = blend8(out,under,.SourceOver) }
+            }
+            std.simd.u32x8.store_slice(out,mut row,j)
+            us += step_x+step_x
+            vs += step_y+step_y
+            j += 8
+        }
+        while j+4 <= stop {
+            let out = affine_samples(src,packed,us,vs,one_x,one_y)
+            if over {
+                let dst = std.simd.u32x4.load_slice(row,j)
+                if (dst != 0u32).bitmask() != 0 { out += scale4(dst,word4(255)-(out & word4(255))) }
+            }
+            std.simd.u32x4.store_slice(out,mut row,j)
+            us += step_x
+            vs += step_y
+            j += 4
+        }
+        if j < stop {
+            u += du*(j-start)
+            v += dv*(j-start)
+        }
+        while j < stop {
+            let color = tile_mix(pixels,fixed_tap(u >> 16,w,one_x),fixed_tap(v >> 16,h,one_y),w)
+            row[j] = if over { composite(color,row[j],.SourceOver) } else { color }
+            u += du
+            v += dv
+            j += 1
+        }
+    }
+}
+
+// Integer translations sample pixel centers. Blend contiguous runs directly
+// from the source, restarting at each horizontal wrap.
+priv fn translated_tiles(mut c: Canvas, src: Surface, m: PatternMap, r: Rect) {
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let u = (r.left+m.e.to_f64()).rem_euclid(w.to_f64()).to_u64()
+    let v = (r.top+m.f.to_f64()).rem_euclid(h.to_f64()).to_u64()
+    let stride = c.surface.width.to_u64()
+    let dst = c.surface.pixels.view_of_mut()
+    let pixels = src.pixels.view_of()
+    for y in r.top.to_u64()..r.bottom.to_u64() {
+        let i = u
+        let x = r.left.to_u64()
+        while x < r.right.to_u64() {
+            let n = std.num.min(w-i,r.right.to_u64()-x)
+            let from = v*w+i
+            let to = y*stride+x
+            blend_row(pixels[from..from+n],mut dst[to..to+n],.SourceOver)
+            x += n
+            i = 0
+        }
+        v = (v+1)%h
+    }
+}
+
+// Scan a rectangle on the 1/256 pixel grid. Edge pixels are shaded as
+// separate spans. Fixed-point stepping restarts at each span boundary.
+priv fn pattern_rows(mut c: Canvas, src: Surface, repeat: Repeat, matrix: Matrix, r: Rect) -> bool {
+    if r.left >= r.right || r.top >= r.bottom { return true }
+    if r.right-r.left > 65535.0 || c.state.alpha != 255 { return false }
+    let m = pattern_map(src,repeat,c.state.matrix,matrix)
+    if !(m.a+m.b+m.c+m.d+m.e+m.f).is_finite() { return false }
+    if repeat == .Both && !m.fixed && m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 &&
+        m.e == m.e.floor() && m.f == m.f.floor() && r.left == r.left.floor() && r.top == r.top.floor() &&
+        r.right == r.right.floor() && r.bottom == r.bottom.floor() {
+        translated_tiles(mut c,src,m,r)
+        return true
+    }
+    let l = (r.left*256.0+0.5).to_u64()
+    let t = (r.top*256.0+0.5).to_u64()
+    let right = (r.right*256.0+0.5).to_u64()
+    let bottom = (r.bottom*256.0+0.5).to_u64()
+    if l >= right || t >= bottom { return true }
+    let left = l >> 8
+    let end = (right+255) >> 8
+    let first = (l+255) >> 8
+    let stop = right >> 8
+    let w = src.width.to_u64()
+    let h = src.height.to_u64()
+    let axis = m.fixed && m.c == 0.0 && m.b == 0.0
+    // At most 1 MiB per draw. A truncated step can repeat the first
+    // neighbor only below 65536 % extent, where its partner has zero
+    // weight for extents up to 4096. Larger images keep explicit indices.
+    let samples = (end-left)*(((bottom+255) >> 8)-(t >> 8))
+    let packed = if m.fixed && !axis && stop >= first+4 && w <= 4096 && h <= 4096 &&
+        w*h <= 65536 && samples >= w*h*2 {
+        packed_tiles(src)
+    } else { [] }
+    let taps: Vec<TileTap> = []
+    if axis && first < stop {
+        for x in first..stop {
+            let start = x-(x-first)%127
+            let u = (start.to_f32()+0.5f32)*m.a+m.e
+            taps.push(tile_tap(u.to_f64()+(x-start).to_f64()*m.a.to_f64(),w))
+        }
+    }
+    let runs = tile_runs(taps,w)
+    let row = Vec.filled<u32>(end-left,0)
+    let stride = c.surface.width.to_u64()
+    let dst = c.surface.pixels.view_of_mut()
+    let pixels = src.pixels.view_of()
+    for y in (t >> 8)..((bottom+255) >> 8) {
+        let py = y.to_f32()+0.5f32
+        let at = y*stride
+        let dy = std.num.min(bottom,y*256+256)-std.num.max(t,y*256)
+        let one = (t >> 8) == ((bottom-1) >> 8)
+        let alpha = rect_alpha(256,dy,false,one)
+        for x in [left,end-1] {
+            let dx = std.num.min(right,x*256+256)-std.num.max(l,x*256)
+            if dx != 256 {
+                let aa = rect_alpha(dx,dy,left+1 == end,one)
+                let linear = m.precise
+                let color = pattern_pixel(src,repeat,m,x.to_f32()+0.5f32,py,if linear { aa.to_u32() } else { 255 })
+                if aa == 255 || linear { dst[at+x] = composite(color,dst[at+x],.SourceOver) }
+                else { opacity_row([color],mut dst[at+x..at+x+1],aa.to_u32(),false) }
+            }
+            if left+1 == end { break }
+        }
+        if first >= stop { continue }
+        let n = stop-first
+        if axis {
+            let v = tile_tap((py*m.d+m.f).to_f64(),h)
+            if alpha == 255 {
+                tile_span(pixels,taps,runs,v,w,mut dst[at+first..at+stop])
+                continue
+            }
+            for j in 0..n { row[j] = tile_mix(pixels,taps[j],v,w) }
+        } else if m.fixed {
+            if alpha == 255 {
+                affine_tiles(src,packed,m,first,py,mut dst[at+first..at+stop],true)
+                continue
+            }
+            affine_tiles(src,packed,m,first,py,mut row.slice_mut(0,n),false)
+        } else if repeat == .None && m.b == 0.0 && m.c == 0.0 {
+            let v = std.f32.fma(py,m.d,m.f)
+            if v <= -0.5 || v >= h.to_f32()+0.5 { continue }
+            let iy = (v-0.5f32).floor().to_i64()
+            let fy = v+0.5f32-(v+0.5f32).floor()
+            for x in first..stop {
+                let u = std.f32.fma(x.to_f32()+0.5f32,m.a,m.e)
+                let ix = (u-0.5f32).floor().to_i64()
+                if ix >= 0 && ix < w.to_i64()-1 && iy >= 0 && iy < h.to_i64()-1 {
+                    let i = iy.to_u64()*w+ix.to_u64()
+                    let fx = u+0.5f32-(u+0.5f32).floor()
+                    row[x-first] = linear_taps(pixels[i],pixels[i+1],pixels[i+w],pixels[i+w+1],fx,fy)
+                } else if ix < -1 || ix >= w.to_i64() { row[x-first] = 0 }
+                else { row[x-first] = pattern_pixel(src,repeat,m,x.to_f32()+0.5f32,py) }
+            }
+        } else {
+            for x in first..stop { row[x-first] = pattern_pixel(src,repeat,m,x.to_f32()+0.5f32,py) }
+        }
+        let data = row.view_of()[0..n]
+        if alpha == 255 { blend_row(data,mut dst[at+first..at+stop],.SourceOver) }
+        else { opacity_row(data,mut dst[at+first..at+stop],alpha.to_u32(),false) }
+    }
+    true
+}

@@ -1,0 +1,104 @@
+namespace bediz
+
+// Query coordinates are in device space, independent of the clipping region.
+priv fn local_query(m: Matrix, x: f64, y: f64) -> Option<Point> {
+    let det = determinant(m)
+    if det == 0.0 || !det.is_finite() { return .None }
+    let u = (m.d*(x-m.e)-m.c*(y-m.f))/det
+    let v = (m.a*(y-m.f)-m.b*(x-m.e))/det
+    if !u.is_finite() || !v.is_finite() { return .None }
+    .Some(Point { x: u, y: v })
+}
+
+priv struct Crossings { winding: i64 = 0, edges: Vec<Point>, boundary: bool = false }
+
+// Coincident edges cancel only when traversed in opposite directions.
+// Crossing edges at a self-intersection must remain distinct.
+priv fn on_edge(mut hits: Crossings, dx: f64, dy: f64) {
+    hits.boundary = true
+    for i in 0..hits.edges.len() {
+        let v = hits.edges[i]
+        if v.x*dy == v.y*dx && v.x*dx+v.y*dy < 0.0 {
+            let last = hits.edges.len()-1
+            hits.edges[i] = hits.edges[last]
+            hits.edges.truncate(last)
+            return
+        }
+    }
+    hits.edges.push(Point { x: dx, y: dy })
+}
+
+// Close open contours implicitly. Count shared vertices once.
+priv fn test_polygon(mut hits: Crossings, pts: [Point], q: Point) {
+    if pts.len() < 2 { return }
+    let a = pts[pts.len()-1]
+    let winding = 0i64
+    let edge = false
+    for b in pts {
+        if (a.y <= q.y && q.y <= b.y) || (b.y <= q.y && q.y <= a.y) {
+            let cross = (b.x-a.x)*(q.y-a.y)-(b.y-a.y)*(q.x-a.x)
+            if cross == 0.0 && !same(q, b) && q.x >= std.num.min(a.x, b.x) && q.x <= std.num.max(a.x, b.x) {
+                on_edge(mut hits, b.x-a.x, b.y-a.y)
+                edge = true
+            } else if a.y <= q.y && q.y < b.y && cross > 0.0 { winding += 1 }
+            else if b.y <= q.y && q.y < a.y && cross < 0.0 { winding -= 1 }
+        }
+        a = b
+    }
+    if !edge { hits.winding += winding }
+}
+
+priv fn contains_point(p: Path, q: Point, rule: FillRule, tol: f64, stroke: bool) -> bool {
+    let hits = Crossings { edges: [] }
+    let points: Vec<Point> = []
+    for part in p.contours {
+        if part.curves.len() == 0 {
+            test_polygon(mut hits, part.points, q)
+            continue
+        }
+        if part.points.len() == 2 && part.curves[0].bend is .Arc { center, rx, ry, rotation, start, sweep } {
+            if sweep.abs() == 2.0*std.f64.PI && rx != 0.0 && ry != 0.0 {
+                let (sin, cos) = rotation.sin_cos()
+                let u = ((q.x-center.x)*cos+(q.y-center.y)*sin)/rx
+                let v = ((q.y-center.y)*cos-(q.x-center.x)*sin)/ry
+                let distance = u*u+v*v
+                let sign = if sweep > 0.0 { 1i64 } else { -1i64 }
+                if (distance-1.0).abs() <= 1.0e-14 {
+                    let dx = -v*rx*sign.to_f64()
+                    let dy = u*ry*sign.to_f64()
+                    on_edge(mut hits, dx*cos-dy*sin, dx*sin+dy*cos)
+                }
+                else if distance < 1.0 { hits.winding += sign }
+                continue
+            }
+        }
+        points.clear()
+        flatten(part, std.num.min(tol, 0.0001), mut points)
+        test_polygon(mut hits, points, q)
+    }
+    // Opposing boundaries of stroke pieces are internal seams. They
+    // remain part of the painted stroke even when their windings cancel.
+    if stroke && hits.boundary { return true }
+    if rule is .EvenOdd { hits.winding%2 != 0 || hits.edges.len()%2 != 0 }
+    else { hits.winding != 0 || hits.edges.len() != 0 }
+}
+
+pub fn Canvas.is_point_in_path(c: Canvas, path: Path, x: f64, y: f64, rule: FillRule) -> bool {
+    let .Some(q) = local_query(c.state.matrix, x, y) else { return false }
+    contains_point(path, q, rule, flatness(c.state.matrix), false)
+}
+
+pub fn Canvas.is_point_in_stroke(c: Canvas, path: Path, x: f64, y: f64, style: Stroke) -> bool {
+    let .Some(q) = local_query(c.state.matrix, x, y) else { return false }
+    if !style.width.is_finite() || style.width <= 0.0 { return false }
+    let tol = flatness(c.state.matrix)
+    let stroke = stroke_outline(path, style, tol)
+    contains_point(stroke, q, .NonZero, tol, true)
+}
+
+pub fn Canvas.is_point_in_dashed_stroke(c: Canvas, path: Path, x: f64, y: f64, style: Stroke,
+                                         pattern: [f64], phase: f64) -> bool fails { DashError } {
+    let .Some(q) = local_query(c.state.matrix, x, y) else { return false }
+    let stroke = dashed_outline(c, path, style, pattern, phase)?
+    contains_point(stroke, q, .NonZero, flatness(c.state.matrix), true)
+}

@@ -1,0 +1,371 @@
+namespace bediz
+
+// Keep XML, clip nesting and references to emitted tiles. Geometry, fonts
+// and paint state are shared with the CPU renderer during command replay.
+pub struct SvgDocument {
+    priv width: u32, priv height: u32, priv flag: u8, priv body: std.text.Builder,
+    priv tiles: Map<u32,u64>, priv id: u64 = 0, priv depth: u64 = 0, priv stack: Vec<u64>
+}
+
+pub fn SvgDocument.new(width: u32, height: u32, flag: u8) -> SvgDocument {
+    SvgDocument { width,height,flag,body:std.text.Builder.new(),stack:[],tiles:Map.new() }
+}
+
+priv fn svg_escape(s: str) -> str {
+    let out = std.text.Builder.new()
+    for cp in s.chars() {
+        if cp == 38 { out.push_str("&amp;") }
+        else if cp == 60 { out.push_str("&lt;") }
+        else if cp == 62 { out.push_str("&gt;") }
+        else if cp == 34 { out.push_str("&quot;") }
+        else if cp == 39 { out.push_str("&apos;") }
+        else if cp == 9 || cp == 10 || cp == 13 || (cp >= 32 && cp != 65534 && cp != 65535) {
+            let _ = out.push_scalar(cp)
+        }
+    }
+    out.finish()
+}
+
+priv fn svg_color(rgba: u32) -> str {
+    match rgba >> 8 {
+        0x000000 => "black", 0xffffff => "white", 0xff0000 => "red", 0x00ff00 => "lime",
+        0x0000ff => "blue", 0xffff00 => "yellow", 0x00ffff => "aqua", 0xff00ff => "fuchsia",
+        0xc0c0c0 => "silver", 0x808080 => "gray", 0x008000 => "green", 0x800000 => "maroon",
+        0x808000 => "olive", 0x000080 => "navy", 0x800080 => "purple", 0x008080 => "teal",
+        _ => {
+            let out = std.text.Builder.new()
+            out.push_str("#")
+            out.push_hex((rgba>>8).to_u64(),6,.Upper)
+            out.finish()
+        }
+    }
+}
+
+priv fn svg_opacity(name: str, a: u32) -> str {
+    if a == 255 { return "" }
+    " $name=\"${svg_scalar(a.to_f64()/255.0)}\""
+}
+
+priv fn svg_matrix(m: Matrix) -> str {
+    if m.b == 0.0 && m.c == 0.0 {
+        if m.a == 1.0 && m.d == 1.0 {
+            if m.e == 0.0 && m.f == 0.0 { return "" }
+            return "translate(${svg_scalar(m.e,6)} ${svg_scalar(m.f,6)})"
+        }
+        if m.e == 0.0 && m.f == 0.0 { return "scale(${svg_scalar(m.a,6)} ${svg_scalar(m.d,6)})" }
+    }
+    "matrix(${svg_scalar(m.a,6)} ${svg_scalar(m.b,6)} ${svg_scalar(m.c,6)} ${svg_scalar(m.d,6)} ${svg_scalar(m.e,6)} ${svg_scalar(m.f,6)})"
+}
+
+priv fn svg_transform(m: Matrix) -> str {
+    let t = svg_matrix(m)
+    if t == "" { "" } else { " transform=\"$t\"" }
+}
+
+priv fn svg_line(mut doc: SvgDocument, text: str) {
+    if doc.flag != 2 {
+        doc.body.push_str("\n\t")
+    }
+    doc.body.push_str(text)
+}
+
+pub fn SvgDocument.save(mut doc: SvgDocument) { doc.stack.push(doc.depth) }
+
+priv fn end_clips(mut doc: SvgDocument, depth: u64) {
+    while doc.depth > depth {
+        svg_line(mut doc,"</g>")
+        doc.depth -= 1
+    }
+}
+
+pub fn SvgDocument.restore(mut doc: SvgDocument) {
+    let .Ok(depth) = try doc.stack.pop() else { return }
+    end_clips(mut doc,depth)
+}
+
+pub fn SvgDocument.clip(mut doc: SvgDocument, c: Canvas, path: Path, rule: FillRule) {
+    svg_clip(mut doc,c.state.matrix,path,rule)
+}
+
+priv fn svg_clip(mut doc: SvgDocument, matrix: Matrix, path: Path, rule: FillRule) {
+    let id = doc.id
+    doc.id += 1
+    let attr = if rule is .EvenOdd { " clip-rule=\"evenodd\"" } else { "" }
+    let d = path.to_canvas_svg(doc.flag == 4)
+    let m = svg_transform(matrix)
+    svg_line(mut doc,"<clipPath id=\"cl_$id\"><path$m d=\"$d\"$attr/></clipPath><g clip-path=\"url(#cl_$id)\">")
+    doc.depth += 1
+}
+
+pub fn SvgDocument.finish(move doc: SvgDocument) -> str {
+    end_clips(mut doc,0)
+    let nl = if doc.flag == 2 { "" } else { "\n" }
+    let w = doc.width
+    let h = doc.height
+    let header = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>${nl}<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"$w\" height=\"$h\""
+    if doc.body.is_empty() { return "$header/>${nl}" }
+    let content = doc.body.finish()
+    "$header>$content${nl}</svg>$nl"
+}
+
+priv fn png_href(surface: Surface) -> str fails { image.Error } {
+    let png = surface.png()?
+    let data = std.enc.base64_str(png,.Standard)
+    "data:image/png;base64,$data"
+}
+
+pub fn SvgDocument.bitmap(mut doc: SvgDocument, c: Canvas) fails { image.Error } {
+    let href = png_href(c.surface)?
+    svg_line(mut doc,"<image width=\"${doc.width}\" height=\"${doc.height}\" xlink:href=\"$href\"/>")
+}
+
+// An immutable image belongs to the document that defined it. Crops and
+// placement transforms can then share its encoded bytes.
+@derive(Copy)
+pub struct SvgImageRef { priv id: u64, priv width: u32, priv height: u32 }
+
+pub fn SvgDocument.define_image(mut doc: SvgDocument, src: Surface) -> SvgImageRef fails { image.Error } {
+    let id = doc.id
+    doc.id += 1
+    let width = src.width()
+    let height = src.height()
+    let href = png_href(src)?
+    svg_line(mut doc,"<defs><image id=\"img_$id\" width=\"$width\" height=\"$height\" xlink:href=\"$href\"/></defs>")
+    SvgImageRef { id,width,height }
+}
+
+pub fn SvgDocument.draw_image(mut doc: SvgDocument, c: Canvas, src: SvgImageRef, from: ImageRect, to: ImageRect) {
+    if !valid(from) || !valid(to) || c.state.alpha == 0 || determinant(c.state.matrix) == 0.0 { return }
+    let s = normalized(from)
+    let d = normalized(to)
+    let w = src.width.to_f64()
+    let h = src.height.to_f64()
+    if s.x >= w || s.y >= h || s.x+s.w <= 0.0 || s.y+s.h <= 0.0 { return }
+    let sx = d.w/s.w
+    let sy = d.h/s.h
+    let m = matrix_product(c.state.matrix,Matrix { a:sx,d:sy,e:d.x-s.x*sx,f:d.y-s.y*sy })
+    if !m.e.is_finite() || !m.f.is_finite() || !determinant(m).is_finite() { return }
+    let depth = doc.depth
+    if s.x > 0.0 || s.y > 0.0 || s.x+s.w < w || s.y+s.h < h {
+        let clip = Path.new()
+        clip.rect(d.x,d.y,d.w,d.h)
+        doc.clip(c,clip,.NonZero)
+    }
+    let alpha = svg_opacity("opacity",c.state.alpha)
+    let sampling = if c.state.smooth { "" } else { " image-rendering=\"optimizeSpeed\"" }
+    svg_line(mut doc,"<use$alpha$sampling${svg_transform(m)} xlink:href=\"#img_${src.id}\"/>")
+    end_clips(mut doc,depth)
+}
+
+priv fn svg_shader(mut doc: SvgDocument, p: Paint, key: Option<u32>) -> str fails { image.Error } {
+    let id = doc.id
+    doc.id += 1
+    let tag = "linearGradient"
+    let args = ""
+    if p.shader is .Linear { start,dx,dy } {
+        args = "x1=\"${svg_scalar(start.x)}\" y1=\"${svg_scalar(start.y)}\" x2=\"${svg_scalar(start.x+dx)}\" y2=\"${svg_scalar(start.y+dy)}\""
+    } else if p.shader is .Radial { start,radius,dx,dy,dr } {
+        tag = "radialGradient"
+        args = "cx=\"${svg_scalar(start.x+dx)}\" cy=\"${svg_scalar(start.y+dy)}\" r=\"${svg_scalar(radius+dr)}\" fx=\"${svg_scalar(start.x)}\" fy=\"${svg_scalar(start.y)}\" fr=\"${svg_scalar(radius)}\""
+    } else if p.shader is .Pattern { repeat:_,matrix:_ } && p.tile is .Some(tile) {
+        if key is .Some(index) {
+            if doc.tiles.lookup(index) is .Some(first) {
+                svg_line(mut doc,"<defs><pattern id=\"pattern_$id\" xlink:href=\"#pattern_$first\"/></defs>")
+                return "url(#pattern_$id)"
+            }
+            doc.tiles.insert(index,id)
+        }
+        let w = tile.width()
+        let h = tile.height()
+        let href = png_href(tile)?
+        svg_line(mut doc,"<defs><pattern id=\"pattern_$id\" patternUnits=\"userSpaceOnUse\" width=\"$w\" height=\"$h\"><image width=\"$w\" height=\"$h\" xlink:href=\"$href\"/></pattern></defs>")
+        return "url(#pattern_$id)"
+    } else { return "none" }
+    svg_line(mut doc,"<defs><$tag id=\"gradient_$id\" gradientUnits=\"userSpaceOnUse\" $args>")
+    for stop in p.stops {
+        let alpha = svg_opacity("stop-opacity",stop.color & 255)
+        doc.body.push_str("<stop offset=\"${svg_scalar(stop.t)}\" stop-color=\"${svg_color(stop.color)}\"$alpha/>")
+    }
+    doc.body.push_str("</$tag></defs>")
+    "url(#gradient_$id)"
+}
+
+pub struct SvgStyle {
+    // Optional immutable image identity, scoped to one document.
+    tile_key: Option<u32> = .None
+    stroke: Option<Stroke> = .None
+    dash: Vec<f64> = []
+    offset: f64 = 0.0
+}
+
+priv fn svg_attributes(style: SvgStyle, color: str, alpha: u32) -> str {
+    let .Some(pen) = style.stroke else {
+        let fill = if color == "black" { "" } else { " fill=\"$color\"" }
+        return "$fill${svg_opacity("fill-opacity",alpha)}"
+    }
+    let attrs = std.text.Builder.new()
+    attrs.push_str(" fill=\"none\" stroke=\"$color\" stroke-width=\"${svg_scalar(pen.width)}\"")
+    if pen.cap == .Round { attrs.push_str(" stroke-linecap=\"round\"") }
+    if pen.cap == .Square { attrs.push_str(" stroke-linecap=\"square\"") }
+    if pen.join == .Round { attrs.push_str(" stroke-linejoin=\"round\"") }
+    if pen.join == .Bevel { attrs.push_str(" stroke-linejoin=\"bevel\"") }
+    if pen.join == .Miter && pen.miter_limit != 4.0 {
+        attrs.push_str(" stroke-miterlimit=\"${svg_scalar(pen.miter_limit)}\"")
+    }
+    attrs.push_str(svg_opacity("stroke-opacity",alpha))
+    if style.dash.len() > 0 {
+        attrs.push_str(" stroke-dasharray=\"")
+        for i in 0..style.dash.len() {
+            if i > 0 { attrs.push_str(" ") }
+            attrs.push_str(svg_scalar(style.dash[i]))
+        }
+        attrs.push_str("\"")
+        if style.offset != 0.0 { attrs.push_str(" stroke-dashoffset=\"${svg_scalar(style.offset)}\"") }
+    }
+    attrs.finish()
+}
+
+priv fn svg_draw(mut doc: SvgDocument, c: Canvas, tag: str, geometry: str, p: Paint, style: SvgStyle) fails { image.Error } {
+    if determinant(c.state.matrix) == 0.0 || doc.width == 0 || doc.height == 0 { return }
+    let alpha = c.state.alpha
+    let color = ""
+    if p.shader is .Solid(rgba) {
+        let value = rgba
+        if c.state.filters.len() > 0 {
+            let pixels = [premul(rgba,255)]
+            for i in 0..c.state.filters.len() {
+                filter_color(mut pixels,c.state.filters[i],i == 0,i+1 == c.state.filters.len())
+            }
+            value = straight(pixels[0])
+        }
+        alpha = scale_byte(value & 255,alpha)
+        color = svg_color(value)
+    } else {
+        if p.shader is .Pattern { repeat:_,matrix } && determinant(matrix) == 0.0 { return }
+        color = svg_shader(mut doc,p,style.tile_key)?
+    }
+    if alpha == 0 || color == "none" { return }
+    let m = c.state.matrix
+    if p.shader is .Pattern { repeat:_,matrix } { m = matrix_product(m,matrix) }
+    if casts_shadow(c) {
+        let shadow = c.state.shadow
+        let attr = ""
+        if p.shader is .Solid(_) {
+            attr = svg_attributes(style,svg_color(shadow.color),scale_byte(shadow.color & 255,alpha))
+        } else {
+            // Pattern and gradient alpha varies across the geometry.
+            let id = doc.id
+            doc.id += 1
+            let opacity = svg_opacity("flood-opacity",shadow.color & 255)
+            svg_line(mut doc,"<defs><filter id=\"shadow_$id\" color-interpolation-filters=\"sRGB\"><feFlood flood-color=\"${svg_color(shadow.color)}\"$opacity/><feComposite in2=\"SourceAlpha\" operator=\"in\"/></filter></defs>")
+            attr = "${svg_attributes(style,color,alpha)} filter=\"url(#shadow_$id)\""
+        }
+        let shifted = Matrix { a:m.a,b:m.b,c:m.c,d:m.d,e:m.e+shadow.offset_x,f:m.f+shadow.offset_y }
+        svg_line(mut doc,"<$tag$attr${svg_transform(shifted)}$geometry")
+    }
+    let attr = svg_attributes(style,color,alpha)
+    svg_line(mut doc,"<$tag$attr${svg_transform(m)}$geometry")
+}
+
+// Stroke in user space, then express the outline in tile space. Transforming
+// the centerline before stroking would change its width under shear or scale.
+priv fn pattern_path(mut doc: SvgDocument, c: Canvas, path: Path, p: Paint, rule: FillRule,
+                     style: SvgStyle) fails { image.Error, DashError } {
+    let .Pattern { repeat,matrix } = p.shader else { return }
+    let .Some(tile) = p.tile else { return }
+    if determinant(matrix) == 0.0 || determinant(c.state.matrix) == 0.0 { return }
+    let local = Path.new()
+    if style.stroke is .Some(pen) && style.dash.len() > 0 {
+        local = dashed_outline(c,path,pen,style.dash,style.offset)?
+    } else {
+        for part in path.contours {
+            let curves: Vec<Curve> = []
+            for v in part.curves { curves.push(Curve { index:v.index,bend:v.bend,svg_arc:v.svg_arc }) }
+            local.contours.push(Contour { points:part.points.clone(),curves:move curves,closed:part.closed })
+        }
+        if style.stroke is .Some(pen) { local.stroke(pen)? }
+    }
+    local.rebase(Matrix {},matrix)
+    if !local.has_extent() { return }
+    let depth = doc.depth
+    if repeat != .Both {
+        let (_,box) = local.bounds()
+        if repeat != .X {
+            box[0] = std.num.max(0.0,box[0])
+            box[2] = std.num.min(tile.width().to_f64(),box[2])
+        }
+        if repeat != .Y {
+            box[1] = std.num.max(0.0,box[1])
+            box[3] = std.num.min(tile.height().to_f64(),box[3])
+        }
+        if box[0] >= box[2] || box[1] >= box[3] { return }
+        let clip = Path.new()
+        clip.rect(box[0],box[1],box[2]-box[0],box[3]-box[1])
+        clip.transform(matrix_product(c.state.matrix,matrix))
+        svg_clip(mut doc,Matrix {},clip,.NonZero)
+    }
+    let d = local.to_canvas_svg(doc.flag == 4)
+    let attr = if rule is .EvenOdd { " fill-rule=\"evenodd\"" } else { "" }
+    svg_draw(mut doc,c,"path"," d=\"$d\"$attr/>",p,SvgStyle { tile_key:style.tile_key })?
+    end_clips(mut doc,depth)
+}
+
+pub fn SvgDocument.path(mut doc: SvgDocument, c: Canvas, path: Path, p: Paint, rule: FillRule,
+                        style: SvgStyle = SvgStyle {}) fails { image.Error, DashError } {
+    if !path.has_extent() { return }
+    if p.shader is .Pattern { repeat:_,matrix:_ } {
+        pattern_path(mut doc,c,path,p,rule,style)?
+        return
+    }
+    let d = path.to_canvas_svg(doc.flag == 4)
+    let attr = if rule is .EvenOdd { " fill-rule=\"evenodd\"" } else { "" }
+    svg_draw(mut doc,c,"path"," d=\"$d\"$attr/>",p,style)?
+}
+
+pub fn SvgDocument.rect(mut doc: SvgDocument, c: Canvas, x: f64, y: f64, w: f64, h: f64,
+                        p: Paint, style: SvgStyle = SvgStyle {}) fails { image.Error, DashError } {
+    let left = std.num.min(x,x+w)
+    let top = std.num.min(y,y+h)
+    let dx = if left == 0.0 { "" } else { " x=\"${svg_scalar(left)}\"" }
+    let dy = if top == 0.0 { "" } else { " y=\"${svg_scalar(top)}\"" }
+    if p.shader is .Pattern { repeat,matrix } {
+        if repeat == .Both && svg_matrix(matrix) == "" && style.stroke is .None &&
+            !casts_shadow(c) && determinant(c.state.matrix) != 0.0 {
+            if w == 0.0 || h == 0.0 || c.state.alpha == 0 { return }
+            // The nested viewport moves the origin. Keep the original tile
+            // phase by referencing the parent pattern with a local offset.
+            let color = svg_shader(mut doc,p,style.tile_key)?
+            let id = doc.id
+            doc.id += 1
+            let outer = id-1
+            let attr = svg_attributes(style,color,c.state.alpha)
+            let t = svg_transform(c.state.matrix)
+            let offset = if left == 0.0 && top == 0.0 { "" } else {
+                " patternTransform=\"${svg_matrix(Matrix { e:-left,f:-top })}\""
+            }
+            if t != "" { svg_line(mut doc,"<g$t>") }
+            svg_line(mut doc,"<svg$attr$dx$dy width=\"${svg_scalar(w.abs())}\" height=\"${svg_scalar(h.abs())}\">")
+            svg_line(mut doc,"<defs><pattern id=\"pattern_$id\" xlink:href=\"#pattern_$outer\"$offset/></defs>")
+            svg_line(mut doc,"<rect fill=\"url(#pattern_$id)\" width=\"100%\" height=\"100%\"/></svg>")
+            if t != "" { svg_line(mut doc,"</g>") }
+            return
+        }
+        let path = Path.new()
+        path.rect(left,top,w.abs(),h.abs())
+        pattern_path(mut doc,c,path,p,.NonZero,style)?
+        return
+    }
+    let rect = "$dx$dy width=\"${svg_scalar(w.abs())}\" height=\"${svg_scalar(h.abs())}\"/>"
+    svg_draw(mut doc,c,"rect",rect,p,style)?
+}
+
+pub fn SvgDocument.text(mut doc: SvgDocument, c: Canvas, text: str, x: f64, y: f64, size: f64, family: str,
+                        spacing: TextSpacing, p: Paint, style: SvgStyle = SvgStyle {}) fails { image.Error } {
+    let attrs = std.text.Builder.new()
+    attrs.push_str(" font-size=\"${svg_scalar(size)}\" font-family=\"${svg_escape(family)}\"")
+    if spacing.letter != 0.0 { attrs.push_str(" letter-spacing=\"${svg_scalar(spacing.letter)}\"") }
+    if spacing.word != 0.0 { attrs.push_str(" word-spacing=\"${svg_scalar(spacing.word)}\"") }
+    if spacing.rtl { attrs.push_str(" direction=\"rtl\" text-anchor=\"end\"") }
+    attrs.push_str(" x=\"${svg_scalar(x)}\" y=\"${svg_scalar(y)}\" xml:space=\"preserve\">${svg_escape(text)}</text>")
+    svg_draw(mut doc,c,"text",attrs.finish(),p,style)?
+}

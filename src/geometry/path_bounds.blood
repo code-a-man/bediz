@@ -1,0 +1,136 @@
+namespace bediz
+
+// Keep both boxes in left, top, right, bottom order. Each coordinate has
+// independent extrema, so no flattening tolerance enters a bounds query.
+priv fn extend_axis(mut box: [f64;4], axis: u64, v: f64) {
+    box[axis] = std.num.min(box[axis], v)
+    box[axis+2] = std.num.max(box[axis+2], v)
+}
+
+priv fn extend_box(mut box: [f64;4], p: Point) {
+    extend_axis(mut box, 0, p.x)
+    extend_axis(mut box, 1, p.y)
+}
+
+priv fn quad_extreme(mut box: [f64;4], axis: u64, a: f64, b: f64, c: f64) {
+    if (a <= b && b <= c) || (c <= b && b <= a) { return }
+    let t = (a-b)/((a-b)+(c-b))
+    extend_axis(mut box, axis, a+t*(b-a))
+}
+
+priv fn cubic_value(mut box: [f64;4], axis: u64, a: f64, b: f64, c: f64, d: f64, t: f64) {
+    if !(t > 0.0 && t < 1.0) { return }
+    let u = 1.0-t
+    extend_axis(mut box, axis, u*u*(a*u+3.0*b*t)+t*t*(3.0*c*u+d*t))
+}
+
+priv fn cubic_extrema(mut box: [f64;4], axis: u64, a: f64, b: f64, c: f64, d: f64) {
+    if (a <= b && b <= c && c <= d) || (d <= c && c <= b && b <= a) { return }
+    // Derivative / 3 = u*t² + 2*v*t + w. Use the product of the roots
+    // for the second solution to avoid subtracting near-equal values.
+    let w = b-a
+    let v = c-b-w
+    let u = d-c-(c-b)-v
+    if u == 0.0 {
+        if v != 0.0 { cubic_value(mut box, axis, a, b, c, d, -0.5*w/v) }
+        return
+    }
+    let disc = v*v-u*w
+    if disc < 0.0 { return }
+    let q = -v-disc.sqrt().copysign(v)
+    cubic_value(mut box, axis, a, b, c, d, q/u)
+    if q != 0.0 { cubic_value(mut box, axis, a, b, c, d, w/q) }
+}
+
+priv fn arc_axis(mut box: [f64;4], mut tight: [f64;4], axis: u64, origin: f64, a: f64, b: f64,
+                 start: f64, sweep: f64, svg: bool) {
+    // For f = A cos(t) + B sin(t), the maximum is at atan2(B,A).
+    let pi = std.f64.PI
+    let direction = 1.0f64.copysign(sweep)
+    let t = b.atan2(a)
+    let r = a.hypot(b)
+    if ((t-start)*direction).rem_euclid(2.0*pi) < sweep.abs() {
+        extend_axis(mut tight, axis, origin+r)
+    }
+    if ((t+pi-start)*direction).rem_euclid(2.0*pi) < sweep.abs() {
+        extend_axis(mut tight, axis, origin-r)
+    }
+    // Each rational quadratic's control is on its initial tangent.
+    // A quarter turn swaps axes exactly, including when one is zero.
+    let (s, c) = start.sin_cos()
+    let x = if start.rem_euclid(pi) == pi*0.5 { 0.0 } else { c }
+    let y = if start.rem_euclid(pi) == 0.0 { 0.0 } else { s }
+    // SVG endpoint arcs split into equal parts of at most 120 degrees.
+    // Canvas center arcs split at quarter turns and keep the remainder.
+    let n = (sweep.abs()/(if svg { 2.0*pi/3.0 } else { pi*0.5 })).ceil().to_u64()
+    for i in 0..n {
+        let span = if svg { sweep.abs()/n.to_f64() } else { std.num.min(pi*0.5, sweep.abs()-i.to_f64()*pi*0.5) }
+        let k = if span == pi*0.5 { direction } else { direction*(span*0.5).tan() }
+        extend_axis(mut box, axis, origin+a*(x-y*k)+b*(y+x*k))
+        if i+1 < n {
+            if span == pi*0.5 {
+                let tmp = x
+                x = -direction*y
+                y = direction*tmp
+            } else {
+                let (sin, cos) = (start+direction*span*(i+1).to_f64()).sin_cos()
+                x = cos
+                y = sin
+            }
+            extend_axis(mut box, axis, origin+a*x+b*y)
+        }
+    }
+}
+
+pub fn Path.bounds(p: Path) -> ([f64;4], [f64;4]) {
+    if p.contours.len() == 0 { return ([0.0f64;4], [0.0f64;4]) }
+    let box = [std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let curved = false
+    for part in p.contours {
+        if part.points.len() == 1 && !part.closed { continue }
+        for pt in part.points { extend_box(mut box, pt) }
+        curved = curved || part.curves.len() != 0
+    }
+    // A move alone sets the position. The tight curve iterator also sees
+    // the final pending move, unlike the control-point bounds.
+    if box[0] > box[2] { extend_box(mut box, current(p)) }
+    if !curved { return (box, box) }
+    let tight = box
+    extend_box(mut tight, current(p))
+    for part in p.contours {
+        for curve in part.curves {
+            let a = part.points[curve.index-1]
+            let d = part.points[curve.index]
+            match curve.bend {
+                .Quad { control } => {
+                    extend_box(mut box, control)
+                    quad_extreme(mut tight, 0, a.x, control.x, d.x)
+                    quad_extreme(mut tight, 1, a.y, control.y, d.y)
+                },
+                .Cubic { first, second } => {
+                    extend_box(mut box, first)
+                    extend_box(mut box, second)
+                    cubic_extrema(mut tight, 0, a.x, first.x, second.x, d.x)
+                    cubic_extrema(mut tight, 1, a.y, first.y, second.y, d.y)
+                },
+                .Arc { center, rx, ry, rotation, start, sweep } => {
+                    let (s, c) = rotation.sin_cos()
+                    arc_axis(mut box, mut tight, 0, center.x, rx*c, -ry*s, start, sweep, curve.svg_arc)
+                    arc_axis(mut box, mut tight, 1, center.y, rx*s, ry*c, start, sweep, curve.svg_arc)
+                }
+            }
+        }
+    }
+    (box, tight)
+}
+
+pub fn Path.equals(p: Path, other: Path) -> bool {
+    if p.contours.len() != other.contours.len() { return false }
+    for i in 0..p.contours.len() {
+        let a = p.contours[i]
+        let b = other.contours[i]
+        if a.closed != b.closed || !a.points.view_of().eq(b.points.view_of()) ||
+            !a.curves.view_of().eq(b.curves.view_of()) { return false }
+    }
+    true
+}

@@ -1,0 +1,222 @@
+namespace bediz
+
+@derive(Copy)
+pub struct InvalidRadius {}
+
+@derive(Copy, Eq)
+priv enum Bend {
+    Quad { control: Point },
+    Cubic { first: Point, second: Point },
+    Arc { center: Point, rx: f64, ry: f64, rotation: f64, start: f64, sweep: f64 }
+}
+
+// Straight paths keep a compact point array. Only curved segments carry extra data.
+@derive(Eq)
+priv struct Curve { index: u64, bend: Bend, svg_arc: bool }
+
+priv fn segment(mut p: Path, end: Point, bend: Bend, svg_arc: bool = false) {
+    p.line_to(end.x, end.y)
+    let i = p.contours.len()-1
+    let index = p.contours[i].points.len()-1
+    p.contours[i].curves.push(Curve { index, bend, svg_arc })
+}
+
+priv fn current(p: Path) -> Point {
+    let part = p.contours[p.contours.len()-1]
+    if part.closed { part.points[0] } else { part.points[part.points.len()-1] }
+}
+
+pub fn Path.cubic_to(mut p: Path, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) {
+    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite()
+        || !x.is_finite() || !y.is_finite() { return }
+    if p.contours.len() == 0 { p.move_to(x1, y1) }
+    segment(mut p, Point { x, y }, .Cubic {
+        first: Point { x: x1, y: y1 }, second: Point { x: x2, y: y2 }
+    })
+}
+
+pub fn Path.quad_to(mut p: Path, cx: f64, cy: f64, x: f64, y: f64) {
+    if !cx.is_finite() || !cy.is_finite() || !x.is_finite() || !y.is_finite() { return }
+    if p.contours.len() == 0 { p.move_to(cx, cy) }
+    segment(mut p, Point { x, y }, .Quad { control: Point { x: cx, y: cy } })
+}
+
+priv fn polar(center: Point, rx: f64, ry: f64, angle: f64, sin: f64, cos: f64) -> Point {
+    let (s, k) = angle.sin_cos()
+    Point { x: center.x+rx*k*cos-ry*s*sin, y: center.y+rx*k*sin+ry*s*cos }
+}
+
+pub fn Path.arc(mut p: Path, x: f64, y: f64, radius: f64, start: f64, end: f64, ccw: bool) fails { InvalidRadius } {
+    if radius < 0.0 { fail InvalidRadius {} }
+    append_arc(mut p, x, y, radius, start, end, ccw)
+}
+
+priv fn append_arc(mut p: Path, x: f64, y: f64, radius: f64, start: f64, end: f64, ccw: bool) {
+    append_ellipse(mut p, x, y, radius, radius, 0.0, start, end, ccw)
+}
+
+pub fn Path.ellipse(mut p: Path, x: f64, y: f64, rx: f64, ry: f64, rotation: f64,
+                    start: f64, end: f64, ccw: bool) fails { InvalidRadius } {
+    if rx < 0.0 || ry < 0.0 { fail InvalidRadius {} }
+    append_ellipse(mut p, x, y, rx, ry, rotation, start, end, ccw)
+}
+
+priv fn append_ellipse(mut p: Path, x: f64, y: f64, rx: f64, ry: f64, rotation: f64,
+                       start: f64, end: f64, ccw: bool) {
+    if !x.is_finite() || !y.is_finite() || !rx.is_finite() || !ry.is_finite()
+        || !rotation.is_finite() || !(end-start).is_finite() { return }
+    let turn = 2.0*std.f64.PI
+    let direction = if ccw { -1.0 } else { 1.0 }
+    let delta = (end-start)*direction
+    let sweep = direction*(if delta >= turn { turn } else { delta.rem_euclid(turn) })
+    let center = Point { x, y }
+    let angle = start.rem_euclid(turn)
+    let (sin, cos) = rotation.sin_cos()
+    let a = polar(center, rx, ry, angle, sin, cos)
+    let b = if sweep.abs() == turn { a } else { polar(center, rx, ry, angle+sweep, sin, cos) }
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() { return }
+    if p.contours.len() == 0 || p.contours[p.contours.len()-1].closed || !same(current(p), a) {
+        p.line_to(a.x, a.y)
+    }
+    if (rx != 0.0 || ry != 0.0) && sweep != 0.0 {
+        segment(mut p, b, .Arc { center, rx, ry, rotation, start: angle, sweep })
+    }
+}
+
+pub fn Path.circle(mut p: Path, x: f64, y: f64, radius: f64) fails { InvalidRadius } {
+    if radius < 0.0 { fail InvalidRadius {} }
+    append_circle(mut p, x, y, radius)
+}
+
+priv fn append_circle(mut p: Path, x: f64, y: f64, radius: f64) {
+    if !(x+radius).is_finite() || !y.is_finite() { return }
+    p.move_to(x+radius, y)
+    append_arc(mut p, x, y, radius, 0.0, 2.0*std.f64.PI, false)
+    p.close()
+}
+
+// Bound screen-space error using an upper bound on the matrix's maximum stretch.
+priv fn flatness(m: Matrix) -> f64 {
+    let scale = m.a.hypot(m.b).hypot(m.c.hypot(m.d))
+    0.0625 / std.num.max(scale, 1.0e-12)
+}
+
+// Homogeneous midpoint subdivision shared by raster and SVG output.
+priv fn split_axis(a: f32, b: f32, c: f32, weight: f32) -> (f64,f64,f64) {
+    let k = 1.0f32/(1.0f32+weight)
+    let middle = b*weight
+    let left = (a+middle)*k
+    let right = (middle+c)*k
+    let mid = ((a+2.0f32*middle+c)*k)*0.5f32
+    (left.to_f64(),mid.to_f64(),right.to_f64())
+}
+
+priv fn midpoint(a: Point, b: Point) -> Point {
+    Point { x: a.x*0.5+b.x*0.5, y: a.y*0.5+b.y*0.5 }
+}
+
+// Second differences retain collinear reversals and loops with identical endpoints.
+priv fn cubic(mut out: Vec<Point>, a: Point, b: Point, c: Point, d: Point, tol: f64, depth: u32, first: bool, last: bool) {
+    let u = std.num.max((a.x-2.0*b.x+c.x).abs(), (a.y-2.0*b.y+c.y).abs())
+    let v = std.num.max((b.x-2.0*c.x+d.x).abs(), (b.y-2.0*c.y+d.y).abs())
+    if depth == 12 || std.num.max(u, v) <= tol*0.9 {
+        // De Casteljau preserves endpoint tangents. Keep the adjacent
+        // handles on the two outer leaves for stroke caps and joins.
+        if first { out.push(b) }
+        if last { out.push(c) }
+        out.push(d)
+        return
+    }
+    let ab = midpoint(a, b)
+    let bc = midpoint(b, c)
+    let cd = midpoint(c, d)
+    let l = midpoint(ab, bc)
+    let r = midpoint(bc, cd)
+    let mid = midpoint(l, r)
+    cubic(mut out, a, ab, l, mid, tol, depth+1, first, false)
+    cubic(mut out, mid, r, cd, d, tol, depth+1, false, last)
+}
+
+// Ellipse derivative in path coordinates, signed for the sweep.
+priv fn arc_handle(p: Point, rx: f64, ry: f64, angle: f64, sin: f64, cos: f64, step: f64) -> Point {
+    let (s,k) = angle.sin_cos()
+    let dx = -rx*s*step
+    let dy = ry*k*step
+    Point { x: p.x+dx*cos-dy*sin, y: p.y+dx*sin+dy*cos }
+}
+
+priv fn flatten(part: Contour, tolerance: f64, mut out: Vec<Point>, limit: u64 = std.u64.MAX, stroke: bool = false) {
+    out.push(part.points[0])
+    let next: u64 = 0
+    for i in 1..part.points.len() {
+        if out.len() > limit { return }
+        let end = part.points[i]
+        if next == part.curves.len() || part.curves[next].index != i {
+            out.push(end)
+            continue
+        }
+        match part.curves[next].bend {
+            .Quad { control } => {
+                // Elevate only for the existing subdivision algorithm.
+                let a = part.points[i-1]
+                let b = Point { x: (a.x+2.0*control.x)/3.0, y: (a.y+2.0*control.y)/3.0 }
+                let c = Point { x: (end.x+2.0*control.x)/3.0, y: (end.y+2.0*control.y)/3.0 }
+                cubic(mut out, a, b, c, end, tolerance, 0, stroke, stroke)
+            },
+            .Cubic { first, second } => cubic(mut out, part.points[i-1], first, second, end, tolerance, 0, stroke, stroke),
+            .Arc { center, rx, ry, rotation, start, sweep } => {
+                let radius = std.num.max(rx.abs(), ry.abs())
+                let (sin, cos) = rotation.sin_cos()
+                // Inscribed chords lose coverage on every segment of a circular mask.
+                let arc_error = tolerance/8.0
+                let step = std.num.max(2.0*std.f64.acos(std.num.max(0.0, 1.0-arc_error/radius)), 2.0*std.f64.PI/4096.0)
+                let n = std.num.clamp((sweep.abs()/step).ceil(), 1.0, 4096.0).to_u64()
+                // Anchor round caps to the same angles as a full disk. Rotating
+                // a segment then leaves the shared circular boundary unchanged.
+                if !stroke && rx == ry && sweep == std.f64.PI && !part.curves[next].svg_arc {
+                    let turn = 2.0*std.f64.PI
+                    let grid = turn/(turn/step).ceil()
+                    let first = (start/grid).floor()+1.0
+                    for k in 0..n {
+                        let angle = (first+k.to_f64())*grid
+                        if angle >= start+sweep { break }
+                        out.push(polar(center, rx, ry, angle, sin, cos))
+                    }
+                } else {
+                    let handle = sweep/(3.0*n.to_f64())
+                    if stroke { out.push(arc_handle(part.points[i-1],rx,ry,start,sin,cos,handle)) }
+                    for k in 1..n {
+                        out.push(polar(center, rx, ry, start+sweep*k.to_f64()/n.to_f64(), sin, cos))
+                    }
+                    if stroke { out.push(arc_handle(end,rx,ry,start+sweep,sin,cos,-handle)) }
+                }
+                out.push(end)
+            }
+        }
+        next += 1
+    }
+}
+
+// The browser stores SVG ellipses as unit-circle arcs in single precision.
+// When the radii were enlarged to fit a diameter, rounding the endpoints
+// can leave a small distance between the chord midpoint and the center.
+priv fn browser_arc(a: Point, b: Point, bend: Bend) -> Bend {
+    let .Arc { center,rx,ry,rotation,start,sweep } = bend else { return bend }
+    if sweep.abs() != std.f64.PI { return bend }
+    let (s,c) = rotation.sin_cos()
+    let u = (c/rx).to_f32()
+    let v = (s/rx).to_f32()
+    let w = (c/ry).to_f32()
+    let z = (s/ry).to_f32()
+    let x = (b.x.to_f32()*u+b.y.to_f32()*v)-(a.x.to_f32()*u+a.y.to_f32()*v)
+    let y = (b.y.to_f32()*w-b.x.to_f32()*z)-(a.y.to_f32()*w-a.x.to_f32()*z)
+    let dist = x*x+y*y
+    // Ignore large cancellation errors from widely translated coordinates.
+    if !(dist >= 4.0f32*(1.0f32-1.0f32/4096.0f32) && dist < 4.0f32) { return bend }
+    let shift = (1.0f32/dist-0.25f32).sqrt().to_f64().copysign(sweep)
+    let dx = -y.to_f64()*shift*rx
+    let dy = x.to_f64()*shift*ry
+    let angle = (2.0*shift).atan()
+    .Arc { center: Point { x: center.x+dx*c-dy*s,y: center.y+dx*s+dy*c },
+        rx,ry,rotation,start: start+angle,sweep: sweep-2.0*angle }
+}

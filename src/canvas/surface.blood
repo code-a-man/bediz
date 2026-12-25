@@ -1,0 +1,221 @@
+namespace bediz
+
+// Packed 0xRRGGBBAA. Only the surface stores premultiplied channels.
+pub struct Surface {
+    priv width: u32
+    priv height: u32
+    priv pixels: Vec<u32>
+}
+
+pub fn Surface.new(width: u32, height: u32, background: u32 = 0) -> Surface fails { image.Error } {
+    let count = width.to_u64() * height.to_u64()
+    if count == 0 || count > image.DEFAULT_MAX_PIXELS {
+        fail image.Error.PixelLimit { w: width, h: height }
+    }
+    Surface { width, height, pixels: Vec.filled<u32>(count, premul(background,255)) }
+}
+
+@inline
+priv fn scale_byte(v: u32, a: u32) -> u32 { (v*a + 127) / 255 }
+
+@inline
+priv fn word4(n: u32) -> simd<u32, 4> { std.simd.u32x4.splat(n) }
+
+// Two independent 16-bit products per lane. The high byte correction
+// implements the same rounded division by 255 as scale_byte.
+@inline
+@overflow(wrap)
+priv fn scale_pair(v: simd<u32, 4>, alpha: simd<u32, 4>) -> simd<u32, 4> {
+    let mask = word4(0x00ff00ff)
+    let t = (v & mask)*alpha+word4(0x00800080)
+    ((t+((t >> word4(8)) & mask)) >> word4(8)) & mask
+}
+
+@inline
+priv fn scale4(v: simd<u32, 4>, alpha: simd<u32, 4>) -> simd<u32, 4> {
+    let rb = scale_pair(v >> word4(8), alpha)
+    (rb << word4(8)) | scale_pair(v, alpha)
+}
+
+// Four independent coverages. Round alpha before multiplying the RGB channels.
+@inline
+priv fn over4(color: u32, coverage: simd<u32, 4>, dst: simd<u32, 4>) -> simd<u32, 4> {
+    let opacity = if (color & 255) == 255 { coverage } else { scale_pair(coverage, word4(color & 255)) }
+    scale4(word4(color | 255), opacity)+scale4(dst, word4(255)-opacity)
+}
+
+@inline
+priv fn opaque4(v: simd<u32, 4>) -> bool {
+    ((v & std.simd.u32x4.splat(255)) != 255u32).bitmask() == 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scale_pixel(p: u32, a: u32) -> u32 {
+    // Spread RGBA into four 16-bit lanes. With byte opacity, even the
+    // rounded product (255*255 + 128 + 254) cannot carry into another lane.
+    let mask = 0x00ff00ff00ff00ffu64
+    let v = p.to_u64()
+    let lanes = (v | (v << 24)) & mask
+    let t = lanes*a.to_u64()+0x0080008000800080
+    let scaled = ((t+((t >> 8) & mask)) >> 8) & mask
+    ((scaled | (scaled >> 24)) & 0xffffffff).to_u32()
+}
+
+@inline
+priv fn premul(color: u32, coverage: u32) -> u32 {
+    let alpha = scale_byte(color & 255, coverage)
+    if alpha == 255 { return color }
+    scale_pixel(color | 255, alpha)
+}
+
+priv fn straight(p: u32) -> u32 {
+    let a = p & 255
+    if a == 0 || a == 255 { return p }
+    let r = ((p >> 24)*255 + a/2) / a
+    let g = (((p >> 16) & 255)*255 + a/2) / a
+    let b = (((p >> 8) & 255)*255 + a/2) / a
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+priv fn inside(s: Surface, x: i64, y: i64) -> bool {
+    x >= 0 && y >= 0 && x < s.width.to_i64() && y < s.height.to_i64()
+}
+
+pub fn Surface.pixel(s: Surface, x: i64, y: i64) -> u32 {
+    if !inside(s, x, y) { return 0 }
+    straight(s.pixels[y.to_u64()*s.width.to_u64()+x.to_u64()])
+}
+
+pub fn Surface.put_pixel(mut s: Surface, x: i64, y: i64, color: u32) {
+    if inside(s, x, y) {
+        s.pixels[y.to_u64()*s.width.to_u64()+x.to_u64()] = premul(color, 255)
+    }
+}
+
+pub fn Surface.width(s: Surface) -> u32 { s.width }
+pub fn Surface.height(s: Surface) -> u32 { s.height }
+
+pub fn Surface.decode(bytes: [u8]) -> Surface fails { image.Error } {
+    let decoded = image.decode(bytes, image.Caps.default())?
+    let source = png_color_space(bytes)
+    if source != .SRGB {
+        let d = ImageData { w: decoded.w, h: decoded.h, data: move decoded.pixels }
+        d.convert_colors(source,.SRGB)
+        decoded.pixels = move d.data
+    }
+    let count = decoded.w.to_u64()*decoded.h.to_u64()
+    let pixels = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        pixels.push(premul(std.bytes.load_u32_be(decoded.pixels, i*4), 255))
+    }
+    Surface { width: decoded.w, height: decoded.h, pixels: move pixels }
+}
+
+// Keep premultiplied channels for raw output. With a black matte
+// these are already the final JPEG colors, only alpha changes.
+priv fn packed_rgba(pixels: [u32], alpha: u32) -> Vec<u8> {
+    let out = Vec.filled<u8>(pixels.len()*4, 0)
+    let dst = out.view_of_mut()
+    let i = 0u64
+    while i+4 <= pixels.len() {
+        store_rgba(std.simd.u32x4.load_slice(pixels, i) | word4(alpha), mut dst, i*4)
+        i += 4
+    }
+    while i < pixels.len() {
+        std.bytes.store_u32_be_slice(mut dst, i*4, pixels[i] | alpha)
+        i += 1
+    }
+    move out
+}
+
+priv fn rgba(s: Surface, black_matte: bool, stored: bool = false) -> image.Image {
+    let pixels = if stored && black_matte {
+        let bytes = Vec.filled<u8>(s.pixels.len()*4,0)
+        let dst = bytes.view_of_mut()
+        for i in 0..s.pixels.len() {
+            std.bytes.store_u32_be_slice(mut dst,i*4,premul(s.pixels[i],255)|255)
+        }
+        move bytes
+    } else if stored { packed_rgba(s.pixels,0) } else if black_matte { packed_rgba(s.pixels, 255) } else {
+        let bytes = Vec.filled<u8>(s.pixels.len()*4, 0)
+        write_rgba(s.pixels, mut bytes.view_of_mut(), .Png)
+        move bytes
+    }
+    image.Image { w: s.width, h: s.height, pixels: move pixels }
+}
+
+pub fn Canvas.data(c: Canvas) -> Vec<u8> { packed_rgba(c.surface.pixels, 0) }
+
+pub fn Surface.png(s: Surface) -> Vec<u8> fails { image.Error } {
+    image.png_encode(rgba(s, false))?
+}
+
+pub fn Canvas.jpeg(c: Canvas, quality: u32) -> Vec<u8> fails { image.Error } {
+    image.jpeg_encode(rgba(c.surface, true, c.opaque), quality)?
+}
+
+pub fn Canvas.jpeg_420(c: Canvas, quality: u32) -> Vec<u8> fails { image.Error } {
+    image.jpeg_encode_420(rgba(c.surface, true, c.opaque), quality)?
+}
+
+pub fn Canvas.webp(c: Canvas) -> Vec<u8> fails { image.Error } {
+    image.webp_encode(rgba(c.surface, false, c.opaque))?
+}
+
+// A span has constant coverage. Packed addition is safe because each channel
+// is bounded by alpha, so source + scaled destination never exceeds 255.
+priv fn span(mut s: Surface, y: u64, start: u64, end: u64, color: u32, coverage: u32, clear: bool, rows: u64 = 1, browser: bool = false) {
+    if start >= end || coverage == 0 { return }
+    let src = if clear { 0u32 } else { premul(color, coverage) }
+    let keep = 255 - (if clear { coverage } else { src & 255 })
+    if keep == 255 { return }
+    let stride = s.width.to_u64()
+    if browser && keep != 0 {
+        for line in y..y+rows {
+            let row = s.pixels.slice_mut(line*stride+start,line*stride+end)
+            for pixel in mut row { pixel = src + grid_scale(pixel,keep+1) }
+        }
+        return
+    }
+    if end == start+1 {
+        let buf = s.pixels.view_of_mut()
+        let i = y*stride+start
+        for _ in 0..rows {
+            buf[i] = if keep == 0 { src } else { src + scale_pixel(buf[i], keep) }
+            i += stride
+        }
+        return
+    }
+    for line in y..y+rows {
+        let row = line*stride
+        let i = row+start
+        let stop = row+end
+        if keep == 0 {
+            // Check the bounds once so the compiler can vectorize the fill.
+            let run = s.pixels.slice_mut(i, stop)
+            for pixel in mut run { pixel = src }
+        } else {
+            let buf = s.pixels.view_of_mut()
+            let source = word4(src)
+            let alpha = word4(keep)
+            while i+4 <= stop {
+                let dst = std.simd.u32x4.load_slice(buf, i)
+                std.simd.u32x4.store_slice(source + scale4(dst, alpha), mut buf, i)
+                i += 4
+            }
+            while i < stop {
+                buf[i] = src + scale_pixel(buf[i], keep)
+                i += 1
+            }
+        }
+    }
+}
+
+// Consume a finished canvas when the caller can copy native words
+// directly to a little-endian RGBA byte buffer.
+pub fn Canvas.into_rgba_le(move c: Canvas) -> Vec<u32> {
+    let pixels = c.surface.pixels.view_of_mut()
+    for pixel in mut pixels { pixel = pixel.swap_bytes() }
+    move c.surface.pixels
+}

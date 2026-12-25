@@ -1,0 +1,92 @@
+namespace bediz
+
+// putImageData on an alpha:false canvas stores all four bytes verbatim.
+// Image sampling treats these bytes as premultiplied, whereas codecs take
+// them as straight RGBA. Normalize only the finished snapshot.
+pub fn Canvas.prepare_opaque_source(mut c: Canvas) {
+    if !c.opaque { return }
+    for pixel in mut c.surface.pixels {
+        let a = pixel & 255
+        if a != 255 {
+            pixel = (std.num.min(pixel>>24,a)<<24) | (std.num.min((pixel>>16)&255,a)<<16) |
+                    (std.num.min((pixel>>8)&255,a)<<8) | a
+        }
+    }
+    c.opaque = false
+}
+
+priv fn opaque_bounds(c: Canvas, x: f64, y: f64, w: f64, h: f64) -> Rect {
+    let box = [std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for dx in [x,x+w] {
+        for dy in [y,y+h] { extend_box(mut box,map_point(c.state.matrix,Point { x:dx,y:dy })) }
+    }
+    let clip = c.state.clip
+    Rect { left:std.num.max(clip.left,box[0]),top:std.num.max(clip.top,box[1]),
+           right:std.num.min(clip.right,box[2]),bottom:std.num.min(clip.bottom,box[3]) }
+}
+
+priv fn opaque_clip(c: Canvas, x: u64, y: u64) -> u32 {
+    let p = Point { x:x.to_f64()+0.5, y:y.to_f64()+0.5 }
+    for edge in c.planes { if side(edge,p) < 0.0 { return 0 } }
+    if c.masks.len() == 0 { 255u32 } else { coverage(c.masks[c.masks.len()-1],x,y) }
+}
+
+priv fn rounded_pixels(r: Rect) -> Rect {
+    Rect { left:(r.left+0.5).floor(),top:(r.top+0.5).floor(),
+           right:(r.right+0.5).floor(),bottom:(r.bottom+0.5).floor() }
+}
+
+priv fn clear_opaque(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) {
+    let m = c.state.matrix
+    let det = determinant(m)
+    if det == 0.0 || w == 0.0 || h == 0.0 || !(x+w).is_finite() || !(y+h).is_finite() { return }
+    let r = rounded_pixels(opaque_bounds(c,x,y,w,h))
+    if r.left >= r.right || r.top >= r.bottom { return }
+    if axis_aligned(m) && c.planes.len() == 0 && c.masks.len() == 0 {
+        draw_rect(mut c.surface,r,255,false)
+        return
+    }
+    for j in r.top.to_u64()..r.bottom.to_u64() {
+        for i in r.left.to_u64()..r.right.to_u64() {
+            let dx = i.to_f64()+0.5-m.e
+            let dy = j.to_f64()+0.5-m.f
+            let u = ((m.d*dx-m.c*dy)/det-x)/w
+            let v = ((m.a*dy-m.b*dx)/det-y)/h
+            if u <= 0.0 || u > 1.0 || v <= 0.0 || v > 1.0 { continue }
+            let at = j*c.surface.width.to_u64()+i
+            c.surface.pixels[at] = masked_composite(255,c.surface.pixels[at],.SourceOver,opaque_clip(c,i,j))
+        }
+    }
+}
+
+// Only modes that can reduce destination alpha need a repair. Layered
+// draws affect the whole clip, direct draws use rounded device bounds.
+priv fn restore_opaque(mut c: Canvas, path: Path, kind: SourceKind) {
+    let op = c.state.op
+    if !unbounded(op) && op != .DestinationOut && op != .Xor && op != .SourceAtop && op != .Clear { return }
+    let s = c.state.shadow
+    let shadow = (s.color&255) != 0 && (s.blur > 0.0 || s.offset_x != 0.0 || s.offset_y != 0.0)
+    let wide = (unbounded(op) && op != .Copy) || c.state.filters.len() != 0 ||
+        (shadow && (kind is .Pixels || op == .Xor))
+    let r = c.state.clip
+    let local = r
+    if !wide {
+        let (b,_) = path.bounds()
+        local = c.stroke_bounds ?? Rect { left: b[0],top: b[1],right: b[2],bottom: b[3] }
+        r = opaque_bounds(c,local.left,local.top,local.right-local.left,local.bottom-local.top)
+    }
+    r = rounded_pixels(r)
+    if r.left >= r.right || r.top >= r.bottom { return }
+    for y in r.top.to_u64()..r.bottom.to_u64() {
+        for x in r.left.to_u64()..r.right.to_u64() {
+            if !wide && !axis_aligned(c.state.matrix) {
+                let .Some(q) = local_query(c.state.matrix,x.to_f64()+0.5,y.to_f64()+0.5) else { continue }
+                if q.x < local.left || q.x >= local.right || q.y < local.top || q.y >= local.bottom { continue }
+            }
+            let a = opaque_clip(c,x,y)
+            let i = y*c.surface.width.to_u64()+x
+            let p = c.surface.pixels[i]
+            c.surface.pixels[i] = p+scale_byte(255-(p&255),a)
+        }
+    }
+}

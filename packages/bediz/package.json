@@ -1,0 +1,52 @@
+{
+  "name": "bediz",
+  "version": "0.0.1",
+  "license": "MPL-2.0",
+  "engines": { "node": ">=24" },
+  "os": ["darwin", "linux"],
+  "cpu": ["arm64", "x64"],
+  "files": [
+    "dist/index.cjs",
+    "dist/binding.cjs",
+    "dist/worker.cjs",
+    "dist/index.d.cts",
+    "dist/bediz.*.node",
+    "src/**/*.ts",
+    "vendor/geometry.cjs",
+    "vendor/geometry.d.cts",
+    "vendor/*LICENSE"
+  ],
+  "private": true,
+  "publishConfig": { "access": "public", "tag": "latest" },
+  "keywords": ["canvas", "png", "graphics", "blood", "node-api"],
+  "description": "A high-performance 2D graphics engine written in Blood.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/code-a-man/bediz.git",
+    "directory": "packages/bediz"
+  },
+  "homepage": "https://github.com/code-a-man/bediz#readme",
+  "bugs": "https://github.com/code-a-man/bediz/issues",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.cts",
+      "default": "./dist/index.cjs"
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit && rm -f dist/*.cjs && tsdown && sh ../../bindings/node/build.sh",
+    "test": "pnpm run build && tsc --noEmit -p test && vitest run",
+    "pack:release": "node ../pack.mjs",
+    "lint": "biome check src test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@types/node": "^24.19.5",
+    "tsdown": "^0.23.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

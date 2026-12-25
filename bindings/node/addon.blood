@@ -1,0 +1,135 @@
+namespace addon
+
+@repr(transparent) @derive(Copy)
+pub struct Handle { priv raw: u64 }
+
+extern service Node {
+    @c_symbol("bediz_drop_encoder") fn drop_encoder() -> std.ffi.CFn<fn(u64)>
+    fn cleanup(env: Handle, callback: std.ffi.CFn<fn(u64)>, data: u64) -> i32 = "napi_add_env_cleanup_hook"
+    @c_symbol("bediz_render") fn render() -> std.ffi.CFn<fn(Handle, Handle) -> Option<Handle>>
+    fn create_function(env: Handle, name: std.ffi.CStr, len: u64, callback: std.ffi.CFn<fn(Handle, Handle) -> Option<Handle>>, data: u64, mut result: u64) -> i32 = "napi_create_function"
+    fn set(env: Handle, obj: Handle, key: std.ffi.CStr, value: Handle) -> i32 = "napi_set_named_property"
+    fn args(env: Handle, info: Handle, mut argc: u64, @ptr mut argv: [u64], receiver: Option<Handle>, mut data: u64) -> i32 = "napi_get_cb_info"
+    fn element(env: Handle, array: Handle, index: u32, mut result: u64) -> i32 = "napi_get_element"
+    fn set_element(env: Handle, array: Handle, index: u32, value: Handle) -> i32 = "napi_set_element"
+    fn is_buffer(env: Handle, value: Handle, mut out: u8) -> i32 = "napi_is_buffer"
+    fn info(env: Handle, value: Handle, mut ptr: u64, mut len: u64) -> i32 = "napi_get_buffer_info"
+    fn copy(@ptr mut dst: [u8], ptr: u64, len: u64) -> u64 = "memcpy"
+    fn write_bytes(ptr: u64, @ptr src: [u8], len: u64) -> u64 = "memmove"
+    fn buffer(env: Handle, len: u64, @ptr bytes: [u8], copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
+    fn pixel_buffer(env: Handle, len: u64, @ptr bytes: [u32], copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
+    fn codec_buffer(env: Handle, len: u64, addr: u64, copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
+    fn system_shape(@ptr data: [u8], len: u64, @ptr axes: [u8], count: u64, @ptr text: [u8], bytes: u64, size: f64, flags: u32, @ptr mut glyphs: [f64], cap: u64) -> u64 = "bediz_system_shape"
+    fn system_mask(run: u64, @ptr origins: [f64], flags: u32, @ptr mut pixels: [u32], w: u32, h: u32) -> i32 = "bediz_system_mask"
+    fn system_free(run: u64) = "bediz_system_free"
+    fn avif_encode(@ptr data: [u32], w: u32, h: u32, quality: u32, alpha: u32, speed: u32, threads: u32, chroma: u32, p3: u32, mut size: u64) -> u64 = "bediz_avif_encode"
+    fn avif_decode(data: [u8], mut w: u32, mut h: u32, mut p3: u32) -> u64 = "bediz_avif_decode"
+    fn webp_encode(@ptr data: [u32], w: u32, h: u32, quality: f32, mut size: u64) -> u64 = "bediz_webp_encode"
+    fn webp_encode_bytes(@ptr data: [u8], w: u32, h: u32, quality: f32, mut size: u64) -> u64 = "bediz_webp_encode"
+    fn codec_free(addr: u64, owner: u32) = "bediz_codec_free"
+    fn type_error(env: Handle, code: Option<Handle>, message: std.ffi.CStr) -> i32 = "napi_throw_type_error"
+    fn error(env: Handle, code: Option<Handle>, message: std.ffi.CStr) -> i32 = "napi_throw_error"
+}
+
+@derive(Copy)
+priv struct Invalid {}
+@derive(Copy)
+priv struct Inputs { env: Handle, resources: Handle, encoder: u64 = 0, base: u32 = 0 }
+
+// Copy immediately, with no JS entry between checking the pointer and
+// reading it. No JS reference or raw memory survives a native call.
+priv fn buffer_info(env: Handle, value: Handle) -> (u64,u64) needs { Node } fails { Invalid } {
+    let yes = 0u8
+    let addr = 0u64
+    let n = 0u64
+    if Node.is_buffer(env, value, mut yes) != 0 || yes == 0 ||
+        Node.info(env, value, mut addr, mut n) != 0 || addr == 0 || n == 0 || n > 128*1024*1024 {
+        fail Invalid {}
+    }
+    (addr,n)
+}
+
+priv fn bytes(env: Handle, value: Handle) -> Vec<u8> needs { Node } fails { Invalid } {
+    let (addr,n) = buffer_info(env,value)?
+    let data = Vec.filled<u8>(n, 0)
+    let _ = Node.copy(mut data, addr, n)
+    data
+}
+
+priv fn asset(input: Inputs, index: u32) -> Vec<u8> needs { Node } fails { Invalid } {
+    let v = 0u64
+    if Node.element(input.env, input.resources, input.base+index, mut v) != 0 { fail Invalid {} }
+    bytes(input.env, Handle { raw: v })?
+}
+
+// The last resource is worker-local cache storage. Only grow it when
+// necessary, never retain its pointer or touch a returned image buffer.
+priv fn store_cache(input: Inputs, slot: u32, move masks: Vec<u8>) needs { Node } fails { Invalid } {
+    let v = 0u64
+    let yes = 0u8
+    let addr = 0u64
+    let n = 0u64
+    let env = input.env
+    if Node.element(env, input.resources, slot, mut v) != 0 ||
+        Node.is_buffer(env, Handle { raw: v }, mut yes) != 0 || yes == 0 ||
+        Node.info(env, Handle { raw: v }, mut addr, mut n) != 0 { fail Invalid {} }
+    if n >= masks.len() && addr != 0 {
+        let _ = Node.write_bytes(addr, masks, masks.len())
+        return
+    }
+    // Bound spare storage by the mask budget plus snapshot headers.
+    masks.resize_u8(std.num.min(masks.len()+masks.len()/4, 1048576+256*56+128*40+16), 0)
+    let result = 0u64
+    if Node.buffer(env, masks.len(), masks, .None, mut result) != 0 ||
+        Node.set_element(env, input.resources, slot, Handle { raw: result }) != 0 { fail Invalid {} }
+}
+
+priv fn failure(env: Handle) -> Option<Handle> needs { Node } {
+    let _ = Node.error(env, .None, c"Bediz Node-API call failed")
+    .None
+}
+
+@c_fn("bediz_drop_encoder")
+pub fn drop_encoder(handle: u64) {
+    std.hot.box_drop<bediz.PngEncoder>(handle)
+}
+
+@c_fn("bediz_render")
+pub fn render(env: Handle, info: Handle) -> Option<Handle> {
+    provide { Node } {
+        let argc = 2u64
+        let args = [0u64; 2]
+        let encoder = 0u64
+        if Node.args(env, info, mut argc, mut args, .None, mut encoder) != 0 { return failure(env) }
+        if argc != 2 {
+            let _ = Node.type_error(env, .None, c"Expected a command buffer and a list of assets")
+            return .None
+        }
+        let input = Inputs { env, encoder, resources: Handle { raw: args[1] } }
+        let result = 0u64
+        let response: Option<Vec<u8>> = provide { std.Unsafe } { try execute(input, Handle { raw: args[0] }, mut result) }
+        let .Some(output) = response else {
+            let _ = Node.error(env, .None, c"Invalid Bediz command, image, font or dimensions")
+            return .None
+        }
+        if result == 0 && Node.buffer(env, output.len(), output, .None, mut result) != 0 { return failure(env) }
+        .Some(Handle { raw: result })
+    }
+}
+
+@export("napi_register_module_v1")
+pub fn register(env: Handle, exports: Handle) -> Option<Handle> {
+    provide { Node } {
+        // One encoder per Node environment. Workers never share scratch
+        // memory, and teardown releases it on the owning thread.
+        let encoder = std.hot.box_new(bediz.PngEncoder.new())
+        if Node.cleanup(env,Node.drop_encoder(),encoder) != 0 {
+            std.hot.box_drop<bediz.PngEncoder>(encoder)
+            return failure(env)
+        }
+        let callback = 0u64
+        if Node.create_function(env, c"render", 6, Node.render(), encoder, mut callback) != 0 { return failure(env) }
+        if Node.set(env, exports, c"render", Handle { raw: callback }) != 0 { return failure(env) }
+        .Some(exports)
+    }
+}

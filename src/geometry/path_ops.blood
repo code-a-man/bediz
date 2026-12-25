@@ -1,0 +1,490 @@
+namespace bediz
+
+@derive(Copy, Eq)
+pub enum PathOp { Difference, Intersect, Union, Xor, ReverseDifference }
+
+@derive(Copy)
+pub enum PathOpError { TooComplex, OpenBoundary }
+
+priv fn combine_fill(op: PathOp, a: bool, b: bool) -> bool {
+    match op {
+        .Difference => a && !b,
+        .Intersect => a && b,
+        .Union => a || b,
+        .Xor => a != b,
+        .ReverseDifference => b && !a
+    }
+}
+
+priv fn inside_count(n: i64, rule: FillRule) -> bool {
+    if rule is .EvenOdd { n%2 != 0 } else { n != 0 }
+}
+
+priv fn delta_point(a: Point, b: Point) -> Point { Point { x: a.x-b.x, y: a.y-b.y } }
+priv fn det2(a: Point, b: Point) -> f64 { a.x*b.y-a.y*b.x }
+
+priv fn near_vertex(a: Point, b: Point) -> bool {
+    let scale = std.num.max(1.0,std.num.max(a.x.abs(),a.y.abs()))
+    (a.x-b.x).abs() <= scale*1.0e-11 && (a.y-b.y).abs() <= scale*1.0e-11
+}
+
+// Chords locate crossings. Keep the source verb and its parameter interval
+// so uncut curves and the surviving parts of cut curves remain editable.
+priv struct Chord {
+    a: Point, b: Point, part: u64, step: PathStep, u: f64, second: bool, curved: bool
+}
+
+// A polynomial deviates from its chord by at most max |f''| / (8 n²).
+// Circular arcs use the sagitta bound. No length table is needed here.
+priv fn span_count(a: Point, d: Point, curve: Curve) -> u64 {
+    let tolerance = 0.005f64
+    let n = match curve.bend {
+        .Quad { control } => {
+            let x = (a.x-2.0*control.x+d.x).abs()
+            let y = (a.y-2.0*control.y+d.y).abs()
+            (std.num.max(x,y)*0.25/tolerance).sqrt()
+        },
+        .Cubic { first, second } => {
+            let x = std.num.max((a.x-2.0*first.x+second.x).abs(),(first.x-2.0*second.x+d.x).abs())
+            let y = std.num.max((a.y-2.0*first.y+second.y).abs(),(first.y-2.0*second.y+d.y).abs())
+            (std.num.max(x,y)*0.75/tolerance).sqrt()
+        },
+        .Arc { center:_,rx,ry,rotation:_,start:_,sweep } => {
+            let radius = std.num.max(rx,ry)
+            sweep.abs()*(radius/(8.0*tolerance)).sqrt()
+        }
+    }
+    std.num.clamp(n.ceil(),2.0,1024.0).to_u64()
+}
+
+priv fn chords_of(mut chords: Vec<Chord>, path: Path, second: bool, mut budget: u64) fails { PathOpError } {
+    for i in 0..path.contours.len() {
+        let part = path.contours[i]
+        let count = part.points.len()
+        let end = if same(part.points[0],part.points[count-1]) { count } else { count+1 }
+        let k = 0u64
+        for index in 1..end {
+            let start = part.points[index-1]
+            let last = part.points[index%count]
+            let curved = k < part.curves.len() && part.curves[k].index == index
+            let n = if curved { span_count(start,last,part.curves[k]) } else { 1u64 }
+            if n > budget { fail PathOpError.TooComplex }
+            budget -= n
+            let a = start
+            let u: f64 = 0.0
+            for j in 1..n+1 {
+                let t = j.to_f64()/n.to_f64()
+                let b = last
+                if j != n {
+                    let curve = part.curves[k]
+                    if curve.bend is .Arc { center,rx,ry,rotation,start:angle,sweep } {
+                        let (s,c) = rotation.sin_cos()
+                        b = polar(center,rx,ry,angle+sweep*t,s,c)
+                    } else { b = path_sample(start,last,curve,t) }
+                }
+                if !same(a,b) {
+                    let step = PathStep { distance:0.0,edge:index,curve:if curved { k } else { part.curves.len() },t }
+                    chords.push(Chord { a,b,part:i,step,u,second,curved })
+                }
+                a = b
+                u = t
+            }
+            if curved { k += 1 }
+        }
+    }
+}
+
+priv fn line_param(d: Point, v: Point) -> f64 {
+    if d.x.abs() >= d.y.abs() { v.x/d.x } else { v.y/d.y }
+}
+
+// The same stroke edge may have been computed as a half edge at a
+// join and a full edge on the adjacent segment. Allow arithmetic roundoff.
+priv fn on_chord(d: Point, v: Point) -> bool {
+    det2(d,v).abs() <= 1.0e-12*(d.x.abs()+d.y.abs())*std.num.max(1.0,v.x.abs()+v.y.abs())
+}
+
+priv fn crossing_cuts(mut cuts: Vec<f64>, edge: Chord, chords: [Chord], candidates: [u64]) {
+    let a = edge.a
+    let b = edge.b
+    let d = delta_point(b,a)
+    let left = std.num.min(a.x,b.x)
+    let right = std.num.max(a.x,b.x)
+    let top = std.num.min(a.y,b.y)
+    let bottom = std.num.max(a.y,b.y)
+    for j in candidates {
+        let other = chords[j]
+        if other.a.x < left && other.b.x < left || other.a.x > right && other.b.x > right ||
+           other.a.y < top && other.b.y < top || other.a.y > bottom && other.b.y > bottom { continue }
+        let v = delta_point(other.a,a)
+        let e = delta_point(other.b,other.a)
+        let det = det2(d,e)
+        if on_chord(d,e) && on_chord(d,v) {
+            for t in [line_param(d,v), line_param(d,delta_point(other.b,a))] {
+                if t > 0.0 && t < 1.0 { cuts.push(t) }
+            }
+        } else if det != 0.0 {
+            let t = det2(v,e)/det
+            let s = det2(v,d)/det
+            if t > 0.0 && t < 1.0 && s >= -1.0e-12 && s <= 1.0+1.0e-12 { cuts.push(t) }
+        }
+    }
+    if cuts.len() > 1 {
+        cuts.sort_by { x,y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    }
+    cuts.push(1.0)
+}
+
+// Evaluate the two adjacent faces with one ray. Rotate horizontal edges
+// onto the y axis. Coincident spans contribute their signed multiplicity
+// to the winding counts but only their first copy can emit a boundary.
+priv fn boundary_side(chords: [Chord], candidates: [u64], index: u64, q: Point, vertical: bool, op: PathOp, rules: [FillRule;2]) -> i64 {
+    let edge = chords[index]
+    let d = delta_point(edge.b,edge.a)
+    let positive = if vertical { d.y > 0.0 } else { d.x > 0.0 }
+    let base = [0i64,0i64]
+    let change = [0i64,0i64]
+    for i in candidates {
+        let e = chords[i]
+        let y0 = if vertical { e.a.y-q.y } else { e.a.x-q.x }
+        let y1 = if vertical { e.b.y-q.y } else { e.b.x-q.x }
+        if (y0 > 0.0) == (y1 > 0.0) { continue }
+        let slot = if e.second { 1u64 } else { 0u64 }
+        let sign = if y1 > y0 { 1i64 } else { -1i64 }
+        let dir = delta_point(e.b,e.a)
+        if i == index || on_chord(d,dir) && on_chord(d,delta_point(e.a,edge.a)) {
+            if i < index { return 0 }
+            change[slot] += sign
+        } else if (det2(dir,delta_point(q,e.a)) > 0.0) == (sign > 0) {
+            base[slot] += sign
+        }
+    }
+    let outside = combine_fill(op,inside_count(base[0],rules[0]),inside_count(base[1],rules[1]))
+    let inside = combine_fill(op,inside_count(base[0]+change[0],rules[0]),inside_count(base[1]+change[1],rules[1]))
+    if outside == inside { return 0 }
+    if positive == outside { 1 } else { -1 }
+}
+
+@derive(Copy)
+priv struct Boundary {
+    a: Point, b: Point, chord: u64, u: f64, v: f64, used: bool = false
+}
+
+// Each bin also covers the next band. Short chords can then use a single
+// list for both intersection tests and the horizontal winding ray.
+priv fn band_of(y: f64, top: f64, scale: f64) -> u64 {
+    std.num.clamp((y-top)*scale,0.0,15.0).to_u64()
+}
+
+priv fn boundaries(chords: [Chord], op: PathOp, rules: [FillRule;2]) -> Vec<Boundary> fails { PathOpError } {
+    let edges: Vec<Boundary> = []
+    let cuts: Vec<f64> = []
+    let all = Vec.with_capacity<u64>(chords.len())
+    let top = std.f64.MAX
+    let bottom = -std.f64.MAX
+    for j in 0..chords.len() {
+        all.push(j)
+        top = std.num.min(top,chords[j].a.y)
+        bottom = std.num.max(bottom,chords[j].a.y)
+    }
+    let bands: Vec<Vec<u64>> = []
+    let indexed = chords.len() > 48 && bottom > top
+    let scale = if indexed { 16.0/(bottom-top) } else { 0.0 }
+    if indexed {
+        for _ in 0..16u64 { bands.push([]) }
+        for j in 0..chords.len() {
+            let e = chords[j]
+            let low = band_of(std.num.min(e.a.y,e.b.y),top,scale)
+            let high = band_of(std.num.max(e.a.y,e.b.y),top,scale)
+            let first = if low == 0 { 0u64 } else { low-1 }
+            for k in first..high+1 { bands[k].push(j) }
+        }
+    }
+    let budget = 64000000u64
+    for i in 0..chords.len() {
+        let e = chords[i]
+        cuts.clear()
+        let low = band_of(std.num.min(e.a.y,e.b.y),top,scale)
+        let high = band_of(std.num.max(e.a.y,e.b.y),top,scale)
+        let vertical = (e.a.y-e.b.y).abs() > 1.0e-10*(e.a.x-e.b.x).abs()
+        let candidates = if indexed && low+1 >= high && vertical { bands[low].view_of() } else { all.view_of() }
+        crossing_cuts(mut cuts,e,chords,candidates)
+        let start: f64 = 0.0
+        for end in cuts {
+            if end-start <= 1.0e-12 { continue }
+            if budget < chords.len() { fail PathOpError.TooComplex }
+            budget -= chords.len()
+            let side = boundary_side(chords,candidates,i,mix_point(e.a,e.b,(start+end)*0.5),vertical,op,rules)
+            let lo = start
+            start = end
+            if side == 0 { continue }
+            let a = mix_point(e.a,e.b,lo)
+            let b = mix_point(e.a,e.b,end)
+            if near_vertex(a,b) { continue }
+            let u = e.u+(e.step.t-e.u)*lo
+            let v = e.u+(e.step.t-e.u)*end
+            if edges.len() > 0 {
+                let j = edges.len()-1
+                let prev = chords[edges[j].chord]
+                if prev.second == e.second && prev.part == e.part && prev.step.edge == e.step.edge {
+                    if side > 0 && edges[j].v == u && edges[j].u < u {
+                        edges[j].b = b
+                        edges[j].v = v
+                        continue
+                    }
+                    if side < 0 && edges[j].u == u && edges[j].v < u {
+                        edges[j].a = b
+                        edges[j].u = v
+                        continue
+                    }
+                }
+            }
+            if edges.len() >= 8000 { fail PathOpError.TooComplex }
+            if side > 0 { edges.push(Boundary { a,b,chord:i,u,v }) }
+            else { edges.push(Boundary { a:b,b:a,chord:i,u:v,v:u }) }
+        }
+    }
+    move edges
+}
+
+// At a shared vertex turn toward the filled side to split touching lobes.
+priv fn next_boundary(edges: [Boundary], i: u64, join_lobes: bool) -> u64 {
+    let q = edges[i].b
+    let d = delta_point(q,edges[i].a)
+    let found = edges.len()
+    for j in 0..edges.len() {
+        if edges[j].used || !near_vertex(q,edges[j].a) { continue }
+        if found != edges.len() {
+            let a = delta_point(edges[found].b,q)
+            let b = delta_point(edges[j].b,q)
+            let turn_a = det2(d,a).atan2(d.x*a.x+d.y*a.y)
+            let turn_b = det2(d,b).atan2(d.x*b.x+d.y*b.y)
+            if (turn_a > turn_b) == join_lobes { continue }
+        }
+        found = j
+    }
+    found
+}
+
+// Correct a chord crossing on the two original verbs. A nearly tangent
+// pair may not converge, so only accept a local solution on both spans.
+priv fn vertex_sample(left: Path, right: Path, ch: Chord, t: f64) -> Point {
+    let p = if ch.second { right.contours[ch.part] } else { left.contours[ch.part] }
+    let a = p.points[ch.step.edge-1]
+    let b = p.points[ch.step.edge%p.points.len()]
+    if ch.step.curve == p.curves.len() { return mix_point(a,b,t) }
+    let curve = p.curves[ch.step.curve]
+    if curve.bend is .Arc { center,rx,ry,rotation,start,sweep } {
+        let (s,c) = rotation.sin_cos()
+        return polar(center,rx,ry,start+sweep*t,s,c)
+    }
+    path_sample(a,b,curve,t)
+}
+
+priv fn refine_vertex(left: Path, right: Path, chords: [Chord], mut edges: Vec<Boundary>, i: u64, j: u64) {
+    let a = chords[edges[i].chord]
+    let b = chords[edges[j].chord]
+    let u = edges[i].v
+    let v = edges[j].u
+    if u == 0.0 || u == 1.0 || v == 0.0 || v == 1.0 { return }
+    if !a.curved && !b.curved { return }
+    let h = 1.0e-6
+    for _ in 0..5u64 {
+        let p = vertex_sample(left,right,a,u)
+        let q = vertex_sample(left,right,b,v)
+        if near_vertex(p,q) {
+            let pos = if a.curved { p } else { q }
+            edges[i].b = pos
+            edges[j].a = pos
+            edges[i].v = u
+            edges[j].u = v
+            return
+        }
+        let du = delta_point(vertex_sample(left,right,a,u+h),p)
+        let dv = delta_point(vertex_sample(left,right,b,v+h),q)
+        let det = det2(du,dv)
+        if det == 0.0 { return }
+        let gap = delta_point(q,p)
+        u += h*det2(gap,dv)/det
+        v += h*det2(gap,du)/det
+        if !(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) ||
+            (u-edges[i].v).abs() > 0.01 || (v-edges[j].u).abs() > 0.01 { return }
+    }
+}
+
+priv fn draw_boundary(mut out: Path, part: Contour, chord: Chord, edge: Boundary) {
+    if chord.step.curve == part.curves.len() {
+        let k = out.contours.len()-1
+        let n = out.contours[k].points.len()
+        if n >= 2 && (out.contours[k].curves.len() == 0 ||
+            out.contours[k].curves[out.contours[k].curves.len()-1].index != n-1) {
+            let d = delta_point(edge.a,out.contours[k].points[n-2])
+            let e = delta_point(edge.b,edge.a)
+            if det2(d,e) == 0.0 && d.x*e.x+d.y*e.y > 0.0 {
+                out.contours[k].points[n-1] = edge.b
+                return
+            }
+        }
+        out.line_to(edge.b.x,edge.b.y)
+    } else if part.curves[chord.step.curve].bend is .Arc { center,rx,ry,rotation,start,sweep } {
+        segment(mut out,edge.b,.Arc { center,rx,ry,rotation,start:start+sweep*edge.u,
+            sweep:sweep*(edge.v-edge.u) },part.curves[chord.step.curve].svg_arc)
+    } else {
+        emit_piece(mut out,part,chord.step,edge.u,edge.v,false)
+        let k = out.contours.len()-1
+        let n = out.contours[k].points.len()
+        out.contours[k].points[n-1] = edge.b
+    }
+}
+
+priv fn boolean_path(left: Path, right: Path, op: PathOp, rules: [FillRule;2], simplify: bool, output: FillRule) -> Option<Path> fails { PathOpError } {
+    let chords: Vec<Chord> = []
+    let budget = 8000u64
+    let (_,left_box) = left.bounds()
+    let (_,right_box) = right.bounds()
+    let right_first = op == .ReverseDifference || op != .Difference && right_box[1] < left_box[1]
+    if right_first { chords_of(mut chords,right,true,mut budget)? }
+    chords_of(mut chords,left,false,mut budget)?
+    if !right_first { chords_of(mut chords,right,true,mut budget)? }
+    let edges = boundaries(chords,op,rules)?
+    if simplify && left.contours.len() == 1 && edges.len() > 0 {
+        let part = left.contours[0]
+        let count = part.points.len()-(if same(part.points[0],part.points[part.points.len()-1]) { 1u64 } else { 0u64 })
+        if edges.len() == count {
+            let unchanged = for i in 0..edges.len() {
+                if chords[edges[i].chord].step.edge != i+1 || (edges[i].u == 0.0) != (edges[0].u == 0.0) {
+                    break false
+                }
+            } else { true }
+            // A simple convex path already has its minimal boundary.
+            let turn: f64 = 0.0
+            for j in 0..chords.len() {
+                let a = chords[j]
+                let b = chords[(j+1)%chords.len()]
+                let cross = det2(delta_point(a.b,a.a),delta_point(b.b,b.a))
+                if turn*cross < 0.0 { unchanged = false; break }
+                if cross != 0.0 { turn = cross }
+            }
+            if unchanged { return .None }
+        }
+    }
+    // Intersections start along the input, other operations in reverse.
+    // Reverse all boundaries together to preserve holes for nonzero fill.
+    if edges.len() > 0 && (edges[0].u < edges[0].v) != (op == .Intersect) {
+        for e in mut edges {
+            let p = e.a
+            e.a = e.b
+            e.b = p
+            let t = e.u
+            e.u = e.v
+            e.v = t
+        }
+    }
+    let out = Path.new()
+    let ring: Vec<u64> = []
+    for seed in 0..edges.len() {
+        if edges[seed].used { continue }
+        let start = edges[seed].a
+        ring.clear()
+        let i = seed
+        loop {
+            ring.push(i)
+            edges[i].used = true
+            if near_vertex(edges[i].b,start) { break }
+            i = next_boundary(edges, i, op == .Xor)
+            if i == edges.len() { fail PathOpError.OpenBoundary }
+        }
+        for k in 0..ring.len() {
+            refine_vertex(left,right,chords,mut edges,ring[k],ring[(k+1)%ring.len()])
+        }
+        // When both ends were clipped, start at the first intersection
+        // in source order, even if the ring winds in reverse.
+        if simplify && edges[seed].u > edges[seed].v && edges[seed].u < 1.0 && edges[seed].v > 0.0 {
+            for k in 1..ring.len() { ring[k-1] = ring[k] }
+            ring[ring.len()-1] = seed
+        }
+        let origin = edges[ring[0]].a
+        edges[ring[ring.len()-1]].b = origin
+        out.move_to(origin.x,origin.y)
+        for j in ring {
+            let e = edges[j]
+            let source = chords[e.chord]
+            if source.second { draw_boundary(mut out,right.contours[source.part],source,e) }
+            else { draw_boundary(mut out,left.contours[source.part],source,e) }
+        }
+        out.close()
+        // Even-odd PathKit results follow the source direction per loop.
+        // Nonzero consumers need holes to wind opposite their parent.
+        if output is .EvenOdd && (edges[seed].u < edges[seed].v) != (op == .Intersect) {
+            let j = out.contours.len()-1
+            reverse_contour(mut out.contours[j])
+        }
+    }
+    .Some(move out)
+}
+
+pub fn Path.op(mut path: Path, other: Path, operation: PathOp, left: FillRule = .NonZero, right: FillRule = .NonZero,
+               output: FillRule = .NonZero) fails { PathOpError } {
+    let result = boolean_path(path,other,operation,[left,right],false,output)?
+    if result is .Some(out) { path = move out }
+}
+
+pub fn Path.simplify(mut path: Path, rule: FillRule = .NonZero) fails { PathOpError } {
+    let result = boolean_path(path,Path.new(),.Union,[rule,.NonZero],true,.NonZero)?
+    if result is .Some(out) { path = move out }
+}
+
+// Reverse the verbs as well as their endpoints. The close edge remains implicit.
+priv fn reverse_contour(mut part: Contour) {
+    let n = part.points.len()
+    for i in 0..n/2 {
+        let pt = part.points[i]
+        part.points[i] = part.points[n-1-i]
+        part.points[n-1-i] = pt
+    }
+    let curves: Vec<Curve> = []
+    for i in 0..part.curves.len() {
+        let c = part.curves[part.curves.len()-1-i]
+        let bend: Bend = match c.bend {
+            .Quad { control } => .Quad { control },
+            .Cubic { first, second } => .Cubic { first:second,second:first },
+            .Arc { center,rx,ry,rotation,start,sweep } => .Arc { center,rx,ry,rotation,start:start+sweep,sweep:-sweep }
+        }
+        curves.push(Curve { index:n-c.index,bend,svg_arc:c.svg_arc })
+    }
+    part.curves = move curves
+}
+
+// As in Canvas PathKit, convert nested, nonintersecting contours without
+// changing their order or closing open paths. Simplify intersections first.
+pub fn Path.as_winding(mut path: Path) fails { PathOpError } {
+    let n = path.contours.len()
+    if n < 2 { return }
+    let polys: Vec<Vec<Point>> = []
+    let areas: Vec<f64> = []
+    let budget = 64000000u64/n
+    for part in path.contours {
+        let poly: Vec<Point> = []
+        flatten(part,0.01,mut poly,budget)
+        if poly.len() > budget { fail PathOpError.TooComplex }
+        budget -= poly.len()
+        let area = 0.0
+        let a = poly[poly.len()-1]
+        for b in poly { area += det2(a,b); a = b }
+        areas.push(area)
+        polys.push(move poly)
+    }
+    for i in 0..n {
+        let outer = areas[i]
+        let depth = 0u64
+        for j in 0..n {
+            if areas[j].abs() <= areas[i].abs() { continue }
+            let hits = Crossings { edges:[] }
+            test_polygon(mut hits,polys[j],polys[i][0])
+            if hits.winding == 0 { continue }
+            depth += 1
+            if areas[j].abs() > outer.abs() { outer = areas[j] }
+        }
+        if (outer*areas[i] < 0.0) != (depth%2 != 0) { reverse_contour(mut path.contours[i]) }
+    }
+}

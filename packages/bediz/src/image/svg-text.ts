@@ -1,0 +1,333 @@
+import { Path2D } from '../canvas/path.js'
+import { color } from '../css/color.js'
+import { job, render } from '../native/binding.js'
+import { defaultFont, type FontStyle, parseFont } from '../text/fonts.js'
+import { fontRuns } from '../text/runs.js'
+import {
+  type Attrs,
+  documentTree,
+  type Element,
+  expansionGuard,
+  gradient,
+  length,
+  limit,
+  open,
+  type PatternSize,
+  positiveLength,
+  resolvePattern,
+  resources,
+  shapes,
+  visitLimit,
+} from './svg-document.js'
+
+type Glyph = { x: number; d: string }
+type Positioned = Glyph & { y: number; half: number; rotation?: number }
+function style(a: Attrs, parent: Attrs) {
+  const s = { ...parent }
+  for (const key of [
+    'font-size',
+    'font-family',
+    'font-stretch',
+    'font-style',
+    'font-weight',
+    'letter-spacing',
+    'word-spacing',
+    'text-anchor',
+    'xml:space',
+    'visibility',
+    'fill',
+    'stroke',
+  ]) {
+    if (a[key] && a[key] !== 'inherit') s[key] = a[key]
+  }
+  if (a['font-size']) {
+    const size = Number(parent['font-size'])
+    s['font-size'] = String(length(a['font-size'], { ...defaultFont, size }, size) ?? size)
+  }
+  return s
+}
+
+function fontFor(s: Attrs) {
+  const font = parseFont(
+    [s['font-style'], s['font-weight'], s['font-stretch'], `${s['font-size']}px`, s['font-family']]
+      .filter(Boolean)
+      .join(' '),
+  )
+  if (!font) throw Error('Invalid SVG font')
+  return font
+}
+
+class TextLine {
+  index = 0
+  x = 0
+  y = 0
+  start = 0
+  anchor = 'start'
+  space = false
+  chunk: Positioned[] = []
+  coords: Record<string, number[]> = { x: [], y: [], dx: [], dy: [] }
+
+  locate(attrs: Attrs, font: FontStyle, width: number, height: number) {
+    for (const key of Object.keys(this.coords)) {
+      if (!attrs[key]) continue
+      const list = attrs[key].trim().split(/[\s,]+/)
+      if (list.length > 65536) throw RangeError()
+      for (const [i, item] of list.entries()) {
+        const value = length(item, font, key.endsWith('x') ? width : height)
+        if (value !== undefined) this.coords[key][this.index + i] = value
+      }
+    }
+  }
+
+  align() {
+    const shift = (this.x - this.start) * (this.anchor === 'middle' ? 0.5 : this.anchor === 'end' ? 1 : 0)
+    for (const glyph of this.chunk) glyph.x -= shift
+    this.chunk = []
+  }
+
+  append(text: string, s: Attrs, out: (string | Positioned)[]) {
+    if (s['xml:space'] !== 'preserve') {
+      text = (this.space ? ' ' : '') + text
+      text = text.replace(/[ \t\r\n]+/g, ' ')
+      if (!this.index) text = text.replace(/^ /, '')
+      this.space = text.endsWith(' ')
+      if (this.space) text = text.slice(0, -1)
+    } else {
+      text = (this.space ? ' ' : '') + text.replace(/[\t\r\n]/g, ' ')
+      this.space = false
+    }
+    if (!text || Number(s['font-size']) <= 0) return 0
+    const font = fontFor(s)
+    const args = [
+      font.size,
+      length(s['letter-spacing'], font, 0) ?? 0,
+      length(s['word-spacing'], font, 0) ?? 0,
+    ]
+    const runs = fontRuns(font, text, false)
+    let total = 0
+    for (const run of runs) total += this.place(run.text, run.data, [...args, run.match.flags], s, out)
+    return total
+  }
+
+  place(text: string, data: Buffer, args: number[], s: Attrs, out: (string | Positioned)[]) {
+    const bytes = render(job(1, 1, [{ op: 'svgRun', args, text }], [data], 'svgRun'))
+    const run: { glyphs: Glyph[]; width: number } = JSON.parse(bytes.toString())
+    let previous = 0
+    for (let j = 0; j < run.glyphs.length; j++) {
+      const glyph = run.glyphs[j]
+      this.x += glyph.x - previous
+      previous = glyph.x
+      const i = this.index++
+      const { x, y, dx, dy } = this.coords
+      if (i === 0 || x[i] !== undefined || y[i] !== undefined) {
+        this.align()
+        this.x = x[i] ?? this.x
+        this.y = y[i] ?? this.y
+        this.start = this.x
+        this.anchor = s['text-anchor']
+      }
+      this.x += dx[i] ?? 0
+      this.y += dy[i] ?? 0
+      if (!glyph.d || s.visibility === 'hidden' || s.visibility === 'collapse') continue
+      const half = ((run.glyphs[j + 1]?.x ?? run.width) - glyph.x) / 2
+      const placed = { x: this.x, y: this.y, d: glyph.d, half }
+      this.chunk.push(placed)
+      out.push(placed)
+    }
+    this.x += run.width - previous
+    return bytes.length
+  }
+}
+
+function onPath(d: string, offset: string, font: FontStyle, output: (string | Positioned)[], from: number) {
+  const args = [length(offset, font, 100) ?? 0, Number(offset.endsWith('%'))]
+  const glyphs: Positioned[] = []
+  for (let i = from; i < output.length; i++) {
+    const p = output[i]
+    if (typeof p === 'string') continue
+    args.push(p.x, p.y, p.half)
+    glyphs.push(p)
+  }
+  if (!glyphs.length) return
+  const points: number[] = JSON.parse(
+    render(job(1, 1, [{ op: 'svgPlace', args, text: d }], [], 'svgPlace')).toString(),
+  )
+  for (let i = 0; i < glyphs.length; i++) {
+    const p = glyphs[i]
+    p.x = points[i * 3]
+    p.y = points[i * 3 + 1]
+    p.rotation = points[i * 3 + 2]
+    if (p.rotation === 360) p.d = ''
+  }
+}
+
+function format(v: string | Positioned) {
+  if (typeof v === 'string') return v
+  if (!v.d && v.rotation !== undefined) return ''
+  const angle = v.rotation ? ` rotate(${+v.rotation.toPrecision(8)})` : ''
+  return `<path transform="translate(${+v.x.toPrecision(8)} ${+v.y.toPrecision(8)})${angle}" d="${v.d}"/>`
+}
+
+// References have already been expanded. Emit the painted path with
+// absolute coordinates and omit presentation defaults inherited from SVG.
+function pathAttributes(attrs: Attrs, parent: Attrs) {
+  const { d, id: _id, ...a } = attrs
+  if (!a.stroke && !parent.stroke) delete a['stroke-width']
+  const fill = a.fill && color(a.fill)
+  if (typeof fill === 'number' && (fill & 255) === 255)
+    a.fill = `#${(fill >>> 8).toString(16).padStart(6, '0').toUpperCase()}`
+  return { ...a, d: new Path2D(d).toSVGString() }
+}
+
+function convert(data: Buffer) {
+  const { root, ids, hasUse } = documentTree(data)
+  const blocked = hasUse ? expansionGuard(root, ids) : undefined
+  const base = { 'font-family': 'serif', 'font-size': '16' }
+  const out: (string | Positioned)[] = []
+  const required = new Set<string>()
+  const gradientBudget = { left: visitLimit }
+  const patternBudget = { left: visitLimit }
+  const patternCache = new Map<Element, PatternSize>()
+  const visiting = new Set<Element>()
+  const empty = new Set<Element>()
+  const view = root.attrs.viewBox
+    ?.trim()
+    .split(/[\s,]+/)
+    .map(Number)
+  const width = view?.[2] || length(root.attrs.width, defaultFont, 300) || 300
+  const height = view?.[3] || length(root.attrs.height, defaultFont, 150) || 150
+  let visits = 0,
+    bytes = 0
+  const visit = (el: Element, parent: Attrs, line?: TextLine, copy = false) => {
+    if (++visits > visitLimit || visiting.size >= 256) throw RangeError()
+    if (visiting.has(el) || empty.has(el) || blocked?.has(el)) return
+    let { tag, attrs: a } = el
+    const text = tag === 'text' || tag === 'tspan' || tag === 'textPath'
+    let baseline: string | undefined
+    if (tag === 'textPath') {
+      const href = a.href ?? a['xlink:href']
+      const path = href?.startsWith('#') ? ids.get(href.slice(1)) : undefined
+      if (!line || path?.tag !== 'path' || !path.attrs.d || path.attrs.d.length > 1048576) return
+      baseline = path.attrs.d
+    }
+    if ((!text && !shapes.has(tag)) || (a.display === 'none' && el !== root) || tag === 'defs') return
+    if (copy && a.id) {
+      a = { ...a }
+      delete a.id
+    }
+    for (const key of ['fill', 'stroke', 'clip-path', 'mask']) {
+      const ref = a[key]?.trim().match(/^url\(#([\w.:-]+)\)(?:\s+([\w#]+))?$/)
+      if (!ref) continue
+      const target = ids.get(ref[1])
+      if (key === 'clip-path' && target && blocked?.has(target)) return
+      if (key === 'clip-path' || key === 'mask') {
+        if (target?.tag === (key === 'clip-path' ? 'clipPath' : 'mask')) required.add(ref[1])
+        else {
+          a = { ...a }
+          delete a[key]
+        }
+        continue
+      }
+      if (target?.tag === 'pattern') {
+        const size = resolvePattern(target, ids, patternCache, patternBudget)
+        if (positiveLength(size.width) && positiveLength(size.height)) {
+          if (
+            key === 'fill' &&
+            (!parent.fill || parent.fill === 'black' || parent.fill === '#000' || parent.fill === '#000000')
+          ) {
+            a = { ...a }
+            delete a.fill
+          } else a = { ...a, [key]: 'black' }
+        } else a = { ...a, [key]: ref[2] ?? 'none' }
+        continue
+      }
+      const valid = target?.tag === 'linearGradient' || target?.tag === 'radialGradient'
+      if (valid) {
+        required.add(ref[1])
+        if (ref[2]) a = { ...a, [key]: `url(#${ref[1]})` }
+      } else a = { ...a, [key]: ref[2] ?? 'none' }
+    }
+    const s = style(a, parent)
+    if (tag === 'text' || baseline) line = new TextLine()
+    if (text) line?.locate(a, fontFor(s), width, height)
+    const under = out.length
+    visiting.add(el)
+    if (tag === 'use') {
+      const href = a.href ?? a['xlink:href']
+      const target = href?.startsWith('#') ? ids.get(href.slice(1)) : undefined
+      if (target) {
+        const transform = [
+          a.transform,
+          `translate(${length(a.x, defaultFont, width) ?? 0} ${length(a.y, defaultFont, height) ?? 0})`,
+        ]
+          .filter(Boolean)
+          .join(' ')
+        out.push(open('g', { ...a, transform }, true))
+        visit(target, s, line, true)
+        if (out.length > under + 1) out.push('</g>')
+        else out.pop()
+      }
+    } else {
+      const name = text || (copy && tag === 'symbol') ? 'g' : tag
+      if (tag === 'path' && a.d) a = pathAttributes(a, parent)
+      if (text && a.fill && color(a.fill) === 255 && (!parent.fill || color(parent.fill) === 255)) {
+        a = { ...a }
+        delete a.fill
+      }
+      const header = open(name, a, text)
+      out.push(header)
+      for (const child of el.children) {
+        if (typeof child === 'string') {
+          if (line) bytes += line.append(child, s, out)
+        } else if (!resources.has(child.tag) && child.tag !== 'symbol') visit(child, s, line, copy)
+        if (bytes > limit) throw RangeError()
+      }
+      if (tag === 'text' && line?.space && line.chunk.length) {
+        // The final collapsed space has an origin and no visible outline.
+        out.push({ x: line.x, y: line.y, d: '', half: 0 })
+      }
+      if (tag === 'text' || baseline) line?.align()
+      if (baseline) onPath(baseline, a.startOffset?.trim() ?? '0', fontFor(s), out, under)
+      if (out.length === under + 1) {
+        if (name === 'g') out.pop()
+        else out[under] = `${header.slice(0, -1)}/>`
+      } else if (text && header === '<g>') out.splice(under, 1)
+      else out.push(`</${name}>`)
+    }
+    visiting.delete(el)
+    if (out.length === under && !text && !line) empty.add(el)
+    else if (out.length > under) bytes += (out[under] as string).length
+  }
+  visit(root, base)
+  if (required.size && out.length > 1) {
+    const end = out.pop()
+    out.push('<defs>')
+    for (const id of required) {
+      const target = ids.get(id)
+      if (!target || !resources.has(target.tag) || target.tag === 'pattern') continue
+      const resolved = target.tag.endsWith('Gradient') ? gradient(target, ids, gradientBudget) : target
+      const href = resolved.attrs.href ?? resolved.attrs['xlink:href']
+      if (href?.startsWith('#')) required.add(href.slice(1))
+      visit(resolved, base)
+    }
+    out.push('</defs>', end as string)
+  }
+  const lines = ['<?xml version="1.0" encoding="utf-8" ?>']
+  for (const item of out) {
+    const element = format(item)
+    if (element) lines.push(element.startsWith('<svg') || element === '</svg>' ? element : `\t${element}`)
+  }
+  const svg = Buffer.from(`${lines.join('\n')}\n`)
+  if (svg.length > limit) throw RangeError()
+  return svg
+}
+
+export function convertSVGTextToPath(svg: Buffer | string): Buffer {
+  if (typeof svg !== 'string' && !Buffer.isBuffer(svg)) throw TypeError('Expected an SVG string or Buffer')
+  try {
+    if (svg.length > limit) throw RangeError()
+    return convert(typeof svg === 'string' ? Buffer.from(svg) : svg)
+  } catch {
+    throw Error('Convert svg text to path failed')
+  }
+}

@@ -1,0 +1,172 @@
+namespace bediz
+
+priv struct Pen {
+    cursive: bool = false, shifts: Vec<f64> = []
+    run: Vec<u64> = [], cursor: u64 = 0
+    previous: u64 = std.u64.MAX, length: f64 = 0.0
+    offset: f64 = 0.0, extra: f64 = 0.0, completed: f32 = 0.0, first: bool = true, leading_space: bool = false
+}
+
+// Canvas spacing is signed 16.16 fixed point, truncated toward zero.
+priv fn spacing_px(value: f64) -> f64 {
+    if !value.is_finite() { return 0.0 }
+    std.num.clamp(value*65536.0, -2147483648.0, 2147483647.0).to_i64().to_f64()/65536.0
+}
+
+@derive(Copy)
+pub struct TextSpacing { letter: f64 = 0.0, word: f64 = 0.0, rtl: bool = false, installed: bool = false, horizontal_metrics: bool = false, grid_fit: bool = false, heavy: bool = false, italic: bool = false, bold: bool = false }
+
+pub fn Font.set_spacing(mut f: Font, spacing: TextSpacing) {
+    f.spacing = spacing
+    f.spacing.letter = spacing_px(spacing.letter)
+    f.spacing.word = spacing_px(spacing.word)
+}
+
+pub fn GlyphCache.set_spacing(mut cache: GlyphCache, spacing: TextSpacing) {
+    cache.font.set_spacing(spacing)
+}
+
+priv fn place(mut pen: Pen, f: Font, id: u64) -> f64 fails { FontError } {
+    if pen.previous != std.u64.MAX { pen.length += kerning(f, pen.previous, id)? }
+    let origin = pen.length
+    pen.length += advance(f, id)
+    pen.previous = id
+    origin
+}
+
+// Spaced words and separators are accumulated as single-precision runs.
+// Keep unspaced advances in original font units until the full sum is known.
+priv fn pen_width(pen: Pen, f: Font, size: f64) -> f64 {
+    let raw = pen.length*size/f.units.to_f64()
+    if pen.cursive || (f.spacing.letter == 0.0 && f.spacing.word == 0.0) { return raw }
+    (pen.completed + (raw+pen.extra).to_f32()).to_f64()
+}
+
+priv fn canvas_space(code: u32) -> bool { code == 32 || code == 0xa0 || (code >= 9 && code <= 13) }
+
+priv fn spaced_advance(width: f64, spacing: TextSpacing, word: bool) -> f64 {
+    let extra = spacing.letter + (if word { spacing.word } else { 0.0 })
+    let max = 32768.0 - 1.0/65536.0
+    std.num.clamp(width+std.num.clamp(extra, -32768.0, max), -32768.0, max)
+}
+
+// Outer whitespace swaps sides for a Latin run in an RTL paragraph.
+// Interior spaces still belong to the left-to-right run.
+priv fn canvas_pen(f: Font, text: str, scale: f64) -> Pen fails { FontError } {
+    let joining = joining_run(f,text)?
+    if joining.len() != 0 {
+        let shifts = joining_adjustments(f,joining.view_of())?
+        return Pen { run: move joining, cursive: true, shifts: move shifts }
+    }
+    let run = apple_run(f,text)?
+    if !f.spacing.rtl { return Pen { run: move run } }
+    let start = true
+    let leading = 0u64
+    let trailing = 0u64
+    let regular = 0u64
+    let first_regular = false
+    for code in text.chars() {
+        if !canvas_space(code) { start = false; trailing = 0; continue }
+        if start {
+            if leading == 0 { first_regular = code != 0xa0 }
+            leading += 1
+            if code != 0xa0 { regular += 1 }
+        } else { trailing += 1 }
+    }
+    let skip = first_regular && regular == 1 && trailing == 0
+    if start || (leading == 0 && trailing == 0) { return Pen { run: move run, leading_space: skip } }
+    let width = advance(f, f.glyph_id(32)?)*scale
+    let step = spaced_advance(width, f.spacing, true)
+    let offset = (trailing.to_f64()-leading.to_f64())*width
+    if f.spacing.letter != 0.0 || f.spacing.word != 0.0 {
+        let before = 0.0f32
+        for i in 0..leading {
+            before += (if skip && i == 0 { spaced_advance(width, f.spacing, false) } else { step }).to_f32()
+        }
+        offset = trailing.to_f64()*step-before.to_f64()
+    }
+    Pen { run: move run, offset, leading_space: skip }
+}
+
+// Canvas shapes words independently. A visible space advances the pen,
+// a zero-width separator only breaks the pair, and joiners preserve it.
+priv fn canvas_glyph(mut pen: Pen, f: Font, code: u32, scale: f64) -> Option<(u64, f64)> fails { FontError } {
+    let index = pen.cursor
+    pen.cursor += 1
+    let first = pen.first
+    pen.first = false
+    if code == 0x200c || code == 0x200d || code == 0x2060 { return .None }
+    if code == 0xad || code == 0x200b || code == 0x200e || code == 0x200f ||
+        (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) ||
+        code == 0xfeff || code == 0xfffc {
+        pen.previous = std.u64.MAX
+        return .None
+    }
+    let space = canvas_space(code)
+    let id = if space || code == 0x2028 || code == 0x2029 { f.glyph_id(32)? }
+        else if pen.run.len() == 0 { f.glyph_id(code)? } else { pen.run[index] }
+    if id == std.u64.MAX { return .None }
+    if space { pen.previous = std.u64.MAX }
+    if pen.shifts.len() != 0 { pen.length += pen.shifts[index] }
+    let origin = place(mut pen, f, id)?
+    if space { pen.previous = std.u64.MAX }
+    let x = origin*scale
+    if pen.cursive { return .Some((id,x)) }
+    if f.spacing.letter != 0.0 || f.spacing.word != 0.0 {
+        x += pen.extra
+        // A leading normalized space shares its unspaced advance with
+        // later regular spaces. NBSP always takes word spacing.
+        if first && !f.spacing.rtl { pen.leading_space = space && code != 0xa0 }
+        let word = space && (!pen.leading_space || code == 0xa0 || (f.spacing.rtl && !first))
+        let width = (pen.length-origin)*scale
+        let step = spaced_advance(width, f.spacing, word)
+        if space {
+            pen.completed += x.to_f32()
+            x = pen.completed.to_f64()
+            pen.completed += step.to_f32()
+            pen.length = 0.0
+            pen.extra = 0.0
+        } else {
+            x += pen.completed.to_f64()
+            pen.extra += step-width
+        }
+    }
+    .Some((id, x+pen.offset))
+}
+
+// Raw single-run advance, including the font's kerning across spaces.
+pub fn Font.measure_text(f: Font, text: str, size: f64) -> f64 fails { FontError } {
+    let pen = Pen {}
+    for code in text.chars() { let _ = place(mut pen, f, f.glyph_id(code)?)? }
+    pen.length*size/f.units.to_f64()
+}
+
+priv fn text_path(f: Font, text: str, x: f64, y: f64, size: f64) -> Path fails { FontError } {
+    let path = Path.new()
+    let scale = size/f.units.to_f64()
+    let pen = canvas_pen(f, text, scale)?
+    let shape = Outline { points: [], flags: [], ends: [] }
+    for code in text.chars() {
+        let .Some((id, origin)) = canvas_glyph(mut pen, f, code, scale)? else { continue }
+        place_outline(f,id,mut shape,mut path,x+origin,y,scale)?
+    }
+    path
+}
+
+pub fn Canvas.fill_text(mut c: Canvas, f: Font, text: str, x: f64, y: f64, size: f64, color: u32) fails { FontError } {
+    if text.len() == 0 || size <= 0.0 || !size.is_finite() || !x.is_finite() || !y.is_finite() { return }
+    let path = text_path(f, text, x, y, size)?
+    let saved = c.stroke_bounds
+    if c.opaque && c.browser_coverage && std.os.target() is .Linux {
+        let (box,_) = path.bounds()
+        c.stroke_bounds = .Some(Rect { left: box[0].floor(), top: box[1].floor(), right: box[2].ceil(), bottom: box[3].ceil() })
+    }
+    c.fill_path(path, color, .NonZero)
+    c.stroke_bounds = saved
+}
+
+pub fn Canvas.stroke_text(mut c: Canvas, f: Font, text: str, x: f64, y: f64, size: f64, color: u32, style: Stroke) fails { FontError } {
+    if text.len() == 0 || size <= 0.0 || !size.is_finite() || !x.is_finite() || !y.is_finite() { return }
+    let path = text_path(f, text, x, y, size)?
+    c.stroke_path(path, color, style)
+}

@@ -1,0 +1,73 @@
+namespace coast
+
+// Draw at a local origin so one contour can be reused at different scales.
+priv fn gull(mut c: bediz.Canvas, x: f64, y: f64, size: f64, tilt: f64) {
+    let p = bediz.Path.new()
+    p.move_to(-23.0, -5.0)
+    p.quad_to(-9.0, -5.0, 0.0, 4.0)
+    p.quad_to(6.0, -7.0, 20.0, -10.0)
+    c.save()
+    c.translate(x, y)
+    c.rotate(tilt)
+    c.scale(size, size)
+    c.stroke_path(p, 0x183451ff, bediz.Stroke { width: 3.4, cap: .Round, join: .Round })
+    c.restore()
+}
+
+priv fn swell(mut c: bediz.Canvas, y: f64, amplitude: f64, color: u32, rim: u32) {
+    let p = bediz.Path.new()
+    p.move_to(-12.0, y)
+    p.cubic_to(155.0, y-amplitude, 252.0, y+amplitude, 468.0, y)
+    p.cubic_to(695.0, y-amplitude, 832.0, y+amplitude, 978.0, y-amplitude*0.5)
+    c.stroke_path(p, rim, bediz.Stroke { width: 6.0 })
+    p.line_to(978.0, 486.0)
+    p.line_to(-12.0, 486.0)
+    c.fill_path(p, color, .NonZero)
+}
+
+pub fn main() fails { std.sys.IoError, image.Error, bediz.InvalidRadius } {
+    provide { std.sys.Host } {
+        let c = bediz.Canvas.new(960, 480)?
+        c.fill_rect(0.0, 0.0, 960.0, 480.0, 0xffdfadff)
+        let sun = bediz.Path.new()
+        sun.circle(631.0, 209.0, 137.0)?
+        c.fill_path(sun, 0xff6944ff, .NonZero)
+        let halos = bediz.Path.new()
+        for radius in [152.0f64, 163.0, 174.0] {
+            halos.move_to(631.0-radius, 209.0)
+            halos.arc(631.0, 209.0, radius, std.f64.PI, 2.0*std.f64.PI, false)?
+        }
+        c.stroke_path(halos, 0xff9a61ff, bediz.Stroke { width: 2.0, cap: .Round })
+        gull(mut c, 305.0, 106.0, 1.3, -0.1)
+        gull(mut c, 383.0, 82.0, 0.85, 0.2)
+        gull(mut c, 397.0, 149.0, 0.6, -0.23)
+
+        let ridge = bediz.Path.new()
+        ridge.move_to(0.0, 82.0)
+        ridge.cubic_to(170.0, 114.0, 222.0, 264.0, 462.0, 235.0)
+        ridge.quad_to(563.0, 213.0, 640.0, 282.0)
+        ridge.line_to(0.0, 282.0)
+        c.fill_path(ridge, 0xda685aff, .NonZero)
+        c.translate(-148.0, 18.0)
+        c.fill_path(ridge, 0x863f5aff, .NonZero)
+        c.reset_transform()
+        c.save()
+        c.translate(1120.0, 5.0)
+        c.scale(-0.7, 1.0)
+        c.fill_path(ridge, 0x512f52ff, .NonZero)
+        c.restore()
+
+        c.fill_rect(0.0, 266.0, 960.0, 214.0, 0x418e9cff)
+        for i in 0..7u64 {
+            let k = i.to_f64()
+            let length = 213.0-k*22.0
+            let x = 631.0 - length*0.5 + (k*2.2).sin()*17.0
+            c.fill_rect(x, 266.0+k*11.0, length, 6.0-k*0.5, 0xffd697ff)
+        }
+        swell(mut c, 335.0, 37.0, 0x26627fff, 0xffeed2ff)
+        swell(mut c, 359.0, -56.0, 0x164667ff, 0x78b8b5ff)
+        swell(mut c, 405.0, 93.0, 0x112d4dff, 0xade0cfff)
+        swell(mut c, 459.0, -80.0, 0x091e36ff, 0x356585ff)
+        std.sys.Fs.write("out/coast.png", c.png()?)?
+    }
+}

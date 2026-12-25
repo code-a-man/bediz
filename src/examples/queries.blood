@@ -1,0 +1,69 @@
+namespace queries
+
+// Paired with bench/raster/queries.mjs. Each query emits one byte for a direct
+// comparison with the independent Canvas implementation.
+priv fn queries() -> Vec<u8> fails { image.Error, bediz.InvalidRadius, bediz.DashError, bediz.ImageDataError } {
+    let c = bediz.Canvas.new(256, 256)?
+    let bytes = Vec.with_capacity_u8(256*256*4)
+    for alpha in 0..256u64 {
+        for i in 0..256u64 {
+            bytes.push_bytes([i.to_u8(), (255-i).to_u8(), (i%17).to_u8(), alpha.to_u8()])
+        }
+    }
+    let data = bediz.ImageData.from_rgba(256, 256, move bytes)?
+    c.put_image_data(data, 0, 0)?
+    let out = c.get_image_data(0, 0, 256, 256)?.data
+    c.clip_rect(0.0, 0.0, 1.0, 1.0)
+    c.set_transform(bediz.Matrix { a: 1.5, d: 0.75, e: 7.0, f: 3.0 })
+    c.put_image_data_rect(data, -18, -80, 56, 117, -44, -51)?
+    let patch = c.get_image_data(41, 41, -43, -43)?
+    out.push_bytes(patch.data)
+    let p = bediz.Path.new()
+    p.rect(3.0, 3.0, 26.0, 32.0)
+    p.ellipse(16.0, 19.0, 10.0, 7.0, 0.45, 0.0, 2.0*std.f64.PI, false)?
+    let line = bediz.Path.new()
+    line.move_to(4.0, 38.0)
+    line.line_to(20.0, 8.0)
+    line.line_to(32.0, 35.0)
+    let style = bediz.Stroke { width: 5.0, cap: .Round, join: .Miter }
+    for j in 0..48u64 {
+        for i in 0..64u64 {
+            let x = i.to_f64()+0.25
+            let y = j.to_f64()+0.25
+            out.push(if c.is_point_in_path(p, x, y, .NonZero) { 1 } else { 0 })
+            out.push(if c.is_point_in_path(p, x, y, .EvenOdd) { 1 } else { 0 })
+            out.push(if c.is_point_in_stroke(line, x, y, style) { 1 } else { 0 })
+            out.push(if c.is_point_in_dashed_stroke(line, x, y, style, [7.0,4.0], -2.0)? { 1 } else { 0 })
+        }
+    }
+    out
+}
+
+pub fn main() fails { std.sys.IoError, image.Error, bediz.ImageDataError, bediz.InvalidRadius, bediz.DashError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.write_out(queries()?)?
+            return
+        }
+        let c = bediz.Canvas.new(960, 320)?
+        let initial = c.create_image_data(960, 320)?
+        for i in 0..initial.width().to_u64()*initial.height().to_u64() {
+            initial.data[4*i] = (i%251).to_u8()
+            initial.data[4*i+1] = 127
+            initial.data[4*i+2] = 56
+            initial.data[4*i+3] = if args[0] == "opaque" { 255 } else { (i%256).to_u8() }
+        }
+        c.put_image_data(initial, 0, 0)?
+        let start = 0u64
+        for i in 0..210u64 {
+            if i == 10 { start = std.perf.now_ns() }
+            let pixels = c.get_image_data(0, 0, 960, 320)?
+            pixels.data[255*4] = i.to_u8()
+            c.put_image_data(pixels, 0, 0)?
+        }
+        let last = c.get_image_data(255, 0, 1, 1)?
+        let elapsed = std.perf.now_ns()-start
+        std.sys.Stdio.write_out("${200000000000/elapsed} ${last.data[0]}\n")?
+    }
+}

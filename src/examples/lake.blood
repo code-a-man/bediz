@@ -1,0 +1,73 @@
+namespace lake
+
+// A small pixel-art landscape, reflected in place and enlarged without filtering.
+pub fn main() fails { std.sys.IoError, image.Error, bediz.InvalidStop } {
+    provide { std.sys.Host } {
+        let c = bediz.Canvas.new(180, 96)?
+        let sky = bediz.Path.new()
+        sky.rect(0.0, 0.0, 180.0, 56.0)
+        let dusk = bediz.Paint.linear(0.0, 0.0, 0.0, 54.0)
+        dusk.add_stop(0.0, 0x252554ff)?
+        dusk.add_stop(0.45, 0xb05c90ff)?
+        dusk.add_stop(0.82, 0xff9563ff)?
+        dusk.add_stop(1.0, 0xffda8eff)?
+        c.fill_paint(sky, dusk, .NonZero)
+        let seed: u64 = 57
+        for i in 0..68u64 {
+            seed = (1664525*seed+1013904223)%4294967296
+            let x = seed%180
+            let y = (seed/180)%32
+            c.put_pixel(x.to_i64(), y.to_i64(), if i%6 == 0 { 0xffefd2ff } else { 0xd49fc5ff })
+        }
+        for i in 0..180i64 {
+            let x = i.to_f64()
+            let dx = x-104.0
+            if dx.abs() <= 14.0 {
+                let dy = (204.0-dx*dx).sqrt().floor()
+                c.fill_rect(x, 37.0-dy, 1.0, 2.0*dy+1.0, 0xffedafff)
+            }
+            let jagged = 2.0*(x*0.43).sin()+1.5*(x*0.72).sin()
+            let h = (11.0+5.0*(x*0.11).sin()+jagged+dx.abs()*0.11).floor()
+            c.fill_rect(x, 56.0-h, 1.0, h, 0xb95574ff)
+            let ridge = (5.0+dx.abs()*0.19+3.0*(x*0.19).sin()+0.5*jagged).floor()
+            c.fill_rect(x, 56.0-ridge, 1.0, ridge, 0x5d396aff)
+            let shore = (dx.abs()*0.135+2.0*(x*0.13).sin()).floor()
+            if shore <= 1.0 { continue }
+            c.fill_rect(x, 56.0-shore, 1.0, shore, 0x211d40ff)
+            if i%4 == 0 && shore > 4.0 {
+                let height = (shore*(0.9+0.6*(x*0.72).cos())).floor().to_u64()
+                for j in 0..height {
+                    let r = (j/4).to_f64()
+                    c.fill_rect(x-r, 57.0-shore-height.to_f64()+j.to_f64(), r*2.0+1.0, 1.0, 0x211d40ff)
+                }
+            }
+        }
+
+        c.save()
+        c.translate(0.0, 112.0)
+        c.scale(1.0, -1.0)
+        let reflection = bediz.ImageRect { x: 0.0, y: 16.0, w: 180.0, h: 40.0 }
+        c.draw_self(reflection, reflection)
+        c.restore()
+        c.fill_rect(0.0, 56.0, 180.0, 40.0, 0x2922606a)
+        let waves = bediz.Canvas.new(47, 13)?
+        for i in 0..20u64 {
+            seed = (1664525*seed+1013904223)%4294967296
+            waves.fill_rect((seed%47).to_f64(), (seed/47%13).to_f64(), (2+i%8).to_f64(), 1.0,
+                if i%3 == 0 { 0xffb28d47 } else { 0x231a4b55 })
+        }
+        let water = bediz.Path.new()
+        water.rect(0.0, 56.0, 180.0, 40.0)
+        c.fill_pattern(water, waves.snapshot(), .Both, .NonZero)
+        for y in 0..19u64 {
+            let width = 18.0-y.to_f64()*0.8
+            c.fill_rect(104.0-width*0.5+(y.to_f64()*2.1).sin()*5.0, 57.0+y.to_f64()*2.0, width, 1.0, 0xffbc72be)
+        }
+        let poster = bediz.Canvas.new(900, 480)?
+        poster.set_image_smoothing(false)
+        poster.draw_image_scaled(c.snapshot(), 0.0, 0.0, 900.0, 480.0)
+        std.sys.Fs.write("out/lake.png", poster.png()?)?
+        std.sys.Fs.write("out/lake.jpg", poster.jpeg(95)?)?
+        std.sys.Fs.write("out/lake.webp", poster.webp()?)?
+    }
+}

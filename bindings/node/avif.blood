@@ -1,0 +1,247 @@
+namespace addon
+
+// Only an RGB profile can describe an AVIF with chroma. Reject a truncated
+// header or tag table before handing the data to the shared P3 recognizer.
+@export("bediz_icc")
+pub fn avif_icc(p: [u8], gray: u32) -> u32 {
+    if p.len() < 132 || std.bytes.load_u32_be(p,0).to_u64() != p.len() ||
+        !std.bytes.eq(p[36..40],b"acsp") || (!std.bytes.eq(p[16..20],b"RGB ") &&
+        !(gray != 0 && std.bytes.eq(p[16..20],b"GRAY"))) { return 0 }
+    let tags = std.bytes.load_u32_be(p,128).to_u64()
+    if tags == 0 || tags > (p.len()-132)/12 { return 0 }
+    for i in 0..tags {
+        let at = std.bytes.load_u32_be(p,136+i*12).to_u64()
+        let size = std.bytes.load_u32_be(p,140+i*12).to_u64()
+        if at < 132+tags*12 || size < 8 || at+size > p.len() { return 0 }
+    }
+    if bediz.is_p3_profile(p) { 2 } else { 1 }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct YuvInfo {
+    w: u32, h: u32, sy: u32, su: u32, sv: u32, sa: u32, depth: u32
+    sub_x: u32, sub_y: u32, full: u32, matrix: u32, primaries: u32
+}
+
+// Six fractional bits for the RGB sums. The limited range blue gain
+// saturates at 128, matching the 8-bit libyuv conversion used by Chrome.
+@derive(Copy)
+priv struct Gains { y: i32, bias: i32, rv: i32, gu: i32, gv: i32, bu: i32 }
+
+priv fn gains(matrix: u32, full: bool) -> Gains {
+    if full {
+        if matrix == 1 { return Gains { y: 16320, bias: 32, rv: 101, gu: 12, gv: 30, bu: 119 } }
+        if matrix == 9 { return Gains { y: 16320, bias: 32, rv: 94, gu: 11, gv: 37, bu: 120 } }
+        return Gains { y: 16320, bias: 32, rv: 90, gu: 22, gv: 46, bu: 113 }
+    }
+    if matrix == 1 { return Gains { y: 18997, bias: -1160, rv: 115, gu: 14, gv: 34, bu: 128 } }
+    if matrix == 9 { return Gains { y: 19003, bias: -1160, rv: 107, gu: 12, gv: 42, bu: 128 } }
+    Gains { y: 18997, bias: -1160, rv: 102, gu: 25, gv: 52, bu: 128 }
+}
+
+@inline(always)
+priv fn sample(p: [u8], at: u64, depth: u32, drop: u32) -> i32 {
+    if depth == 8 { return p[at].to_i32() }
+    std.bytes.load_u16_le(p,at).to_i32() >> drop.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn chroma(p: [u8], stride: u64, col: u64, other: u64, row: u64, next: u64,
+               depth: u32, drop: u32) -> i32 {
+    let a = sample(p,row*stride+col,depth,drop)
+    if col == other && row == next { return a }
+    let b = sample(p,row*stride+other,depth,drop)
+    if row == next { return (3*a+b+2)>>2 }
+    let c = sample(p,next*stride+col,depth,drop)
+    let d = sample(p,next*stride+other,depth,drop)
+    (9*a+3*b+3*c+d+8)>>4
+}
+
+// The bitmap API stores straight RGBA. Choose the straight byte that
+// recovers the decoder's attenuated value on the next drawImage.
+@inline(always)
+@overflow(wrap)
+priv fn straight8(c: i32, a: i32) -> u8 {
+    if a == 255 { return c.to_u8() }
+    if a == 0 { return 0 }
+    let p = (c*a+255)>>8
+    ((p*255+a/2)/a).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn channel6(v: i32, a: i32) -> u8 { straight8(std.num.clamp(v>>6,0,255),a) }
+
+// Subsampled YCgCo and P3-derived matrices retain fractional chroma
+// through the matrix multiply. Round once, after applying opacity.
+priv fn filtered(p: [u8], stride: u64, x: u64, nx: u64, y: u64, ny: u64) -> f32 {
+    let a = (p[y*stride+x].to_f32()-128.0f32)/255.0f32
+    let b = (p[y*stride+nx].to_f32()-128.0f32)/255.0f32
+    let c = (p[ny*stride+x].to_f32()-128.0f32)/255.0f32
+    let d = (p[ny*stride+nx].to_f32()-128.0f32)/255.0f32
+    (a*9.0f32+b*3.0f32+c*3.0f32+d)/16.0f32
+}
+
+priv fn associated(c: f32, a: i32) -> u8 {
+    if a == 0 { return 0 }
+    let p = (std.num.clamp(c,0.0f32,1.0f32)*(a.to_f32()/255.0f32)*255.0f32+0.5f32).to_i32()
+    ((p*255+a/2)/a).to_u8()
+}
+
+priv fn fractional_rgb(mut dst: [u8], y: [u8], u: [u8], v: [u8], alpha: [u8], info: YuvInfo) {
+    let w = info.w.to_u64()
+    let h = info.h.to_u64()
+    for row in 0..h {
+        let r = row>>info.sub_y
+        let next = r
+        if info.sub_y != 0 && row != 0 {
+            if row&1 == 0 { next -= 1 } else if row+1 < h { next += 1 }
+        }
+        for x in 0..w {
+            let col = x>>1
+            let other = col
+            if x != 0 {
+                if x&1 == 0 { other -= 1 } else if x+1 < w { other += 1 }
+            }
+            let cb = filtered(u,info.su.to_u64(),col,other,r,next)
+            let cr = filtered(v,info.sv.to_u64(),col,other,r,next)
+            let l = y[row*info.sy.to_u64()+x].to_f32()/255.0f32
+            let (red,green,blue) = if info.matrix == 8 { (l-cb+cr,l+cb,l-cb-cr) } else {
+                let kr = 0.229f32
+                let kb = 0.0793f32
+                let g = 2.0f32*(kr*(1.0f32-kr)*cr+kb*(1.0f32-kb)*cb)/(1.0f32-kr-kb)
+                (l+2.0f32*(1.0f32-kr)*cr,l-g,l+2.0f32*(1.0f32-kb)*cb)
+            }
+            let a = if alpha.len() == 0 { 255i32 } else { alpha[row*info.sa.to_u64()+x].to_i32() }
+            let i = (row*w+x)*4
+            dst[i] = associated(red,a)
+            dst[i+1] = associated(green,a)
+            dst[i+2] = associated(blue,a)
+            dst[i+3] = a.to_u8()
+        }
+    }
+}
+
+// 0 rejects malformed planes, 1 returns RGBA, 2 requests libavif's
+// converter for the remaining matrix and sample format combinations.
+@export("bediz_yuv")
+pub fn avif_rgb(mut dst: [u8], y: [u8], u: [u8], v: [u8], alpha: [u8], info: YuvInfo) -> u32 {
+    let w = info.w.to_u64()
+    let h = info.h.to_u64()
+    let depth = info.depth
+    if w == 0 || h == 0 || w*h > image.DEFAULT_MAX_PIXELS || dst.len() != w*h*4 ||
+        info.sub_x > 1 || info.sub_y > info.sub_x || !(depth == 8 || depth == 10 || depth == 12) { return 0 }
+    let dx = if depth == 8 { 1u64 } else { 2u64 }
+    let cw = ((w+info.sub_x.to_u64())>>info.sub_x)*dx
+    let ch = (h+info.sub_y.to_u64())>>info.sub_y
+    let sy = info.sy.to_u64()
+    let su = info.su.to_u64()
+    let sv = info.sv.to_u64()
+    let sa = info.sa.to_u64()
+    if sy < w*dx || y.len() < sy*h ||
+        (alpha.len() > 0 && (sa < w*dx || alpha.len() < sa*h)) { return 0 }
+
+    if u.len() == 0 && v.len() == 0 {
+        let k = gains(info.matrix,info.full != 0)
+        let max = (1i32<<depth.to_i32())-1
+        for row in 0..h {
+            for x in 0..w {
+                let l = sample(y,row*sy+x*dx,depth,depth-8)
+                let a = if alpha.len() == 0 { 255i32 } else {
+                    (sample(alpha,row*sa+x*dx,depth,0)*255+max/2)/max
+                }
+                let gray = channel6(((l*257*k.y)>>16)+k.bias,a)
+                let i = (row*w+x)*4
+                dst[i] = gray
+                dst[i+1] = gray
+                dst[i+2] = gray
+                dst[i+3] = a.to_u8()
+            }
+        }
+        return 1
+    }
+    if su < cw || sv < cw || u.len() < su*ch || v.len() < sv*ch { return 0 }
+
+    let m = info.matrix
+    if m == 8 || (m == 12 && info.primaries == 12) {
+        if depth != 8 || info.full == 0 || info.sub_x == 0 { return 2 }
+        fractional_rgb(mut dst,y,u,v,alpha,info)
+        return 1
+    }
+    if m == 12 {
+        m = info.primaries
+        if m == 2 { m = 1 }
+        if !(m == 1 || m == 5 || m == 6 || m == 9) { return 2 }
+    }
+    if m == 0 && (depth != 8 || info.full == 0 || info.sub_x != 0) { return 2 }
+    if !(m == 0 || m == 1 || m == 2 || m == 5 || m == 6 || m == 9 || m == 15) { return 2 }
+    let k = gains(m,info.full != 0)
+    if depth == 8 {
+        fixed_rgb(mut dst,y,u,v,alpha,info,k,8)
+    } else {
+        fixed_rgb(mut dst,y,u,v,alpha,info,k,depth)
+    }
+    1
+}
+
+// Inline so the 8-bit loop can omit wide loads and shifts. Validated
+// plane lengths bound offsets, and 12-bit samples fit the 32-bit sums.
+@inline(always)
+@overflow(wrap)
+priv fn fixed_rgb(mut dst: [u8], y: [u8], u: [u8], v: [u8], alpha: [u8], info: YuvInfo, k: Gains, depth: u32) {
+    let w = info.w.to_u64()
+    let h = info.h.to_u64()
+    let dx = if depth == 8 { 1u64 } else { 2u64 }
+    let sy = info.sy.to_u64()
+    let su = info.su.to_u64()
+    let sv = info.sv.to_u64()
+    let sa = info.sa.to_u64()
+    // 12-bit 4:2:0 uses nearest chroma. Other 12-bit formats truncate
+    // to bytes before filtering. 10-bit keeps both extra bits until after.
+    let nearest = depth == 12 && info.sub_y != 0
+    let drop = if depth == 12 && !nearest { 4u32 } else { 0u32 }
+    let shift = (depth-8-drop).to_i32()
+    for row in 0..h {
+        let r = row>>info.sub_y
+        let next = r
+        if info.sub_y != 0 && !nearest && row != 0 {
+            if row&1 == 0 { next -= 1 } else if row+1 < h { next += 1 }
+        }
+        for x in 0..w {
+            let col = (x>>info.sub_x)*dx
+            let other = col
+            if info.sub_x != 0 && !nearest && x != 0 && x+1 < w {
+                if x&1 == 0 { other -= dx } else { other += dx }
+            }
+            let l = sample(y,row*sy+x*dx,depth,drop)
+            let cb = chroma(u,su,col,other,r,next,depth,drop)>>shift
+            let cr = chroma(v,sv,col,other,r,next,depth,drop)>>shift
+            let a = 255i32
+            if alpha.len() > 0 {
+                let value = sample(alpha,row*sa+x*dx,depth,drop)
+                a = if nearest { (value*255+2047)/4095 } else { value>>shift }
+            }
+            let i = (row*w+x)*4
+            dst[i+3] = a.to_u8()
+            if info.matrix == 0 {
+                dst[i] = straight8(cr,a)
+                dst[i+1] = straight8(l,a)
+                dst[i+2] = straight8(cb,a)
+                continue
+            }
+            let scaled = if shift == 0 { l*257 } else if shift == 2 { (l<<6)|(l>>4) } else { (l<<4)|(l>>8) }
+            let light = ((scaled*k.y)>>16)+k.bias
+            dst[i] = channel6(light+k.rv*(cr-128),a)
+            dst[i+1] = channel6(light-k.gu*(cb-128)-k.gv*(cr-128),a)
+            dst[i+2] = channel6(light+k.bu*(cb-128),a)
+        }
+    }
+}
+
+@export("bediz_cicp")
+pub fn convert_cicp(mut rgba: [u8], primaries: u32, transfer: u32) -> u32 {
+    bediz.cicp_to_srgb(mut rgba,primaries,transfer)
+    1
+}

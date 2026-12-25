@@ -1,0 +1,74 @@
+namespace bediz
+
+test "Display P3 preserves alpha and uses the destination gamut" {
+    assert srgb_to_p3(0x2080dfff) == 0x3f7ed8ff
+    assert srgb_to_p3(0xff0000ff) == 0xea3323ff
+    let pixels = ImageData.from_rgba(2, 1, [63,126,216,255,32,128,223,255])?
+    pixels.convert_colors(.DisplayP3,.SRGB)
+    assert std.bytes.load_u32_be(pixels.data,0) == 0x1f80dfff
+    assert std.bytes.load_u32_be(pixels.data,4) == 0x0082e6ff
+    pixels.data[3] = 128
+    pixels.convert_colors(.SRGB,.DisplayP3)
+    assert pixels.data[3] == 128
+}
+
+test "Display P3 PNG profile survives encoding and rejects malformed tag offsets" {
+    let profile = p3_profile()
+    assert is_p3_profile(profile)
+    profile[136] = 255
+    assert !is_p3_profile(profile)
+    let enc = PngEncoder.new()
+    let canvas = Canvas.new(1,1)?
+    canvas.put_pixel(0,0,0x3f7ed8ff)
+    let png = enc.encode(canvas,PngOptions { display_p3: true })
+    assert png_color_space(png) == .DisplayP3ICC
+    for i in 0..80u64 { assert png_color_space(png.view_of()[0..i]) == .SRGB }
+    assert png_color_space(enc.encode(canvas,PngOptions {})) == .SRGB
+}
+
+test "Display P3 vector and scalar conversions agree on mixed alpha, offsets and tails" {
+    for source in [ColorSpace.SRGB, .DisplayP3, .DisplayP3ICC] {
+        let target = if source == .SRGB { ColorSpace.DisplayP3 } else { ColorSpace.SRGB }
+        for n in [1u32,3,255,256,257,258,259,1031] {
+            let pixels = Vec.with_capacity_u8(n.to_u64()*4)
+            for i in 0..n.to_u64() {
+                pixels.push((i*61%256).to_u8())
+                pixels.push((i*113%256).to_u8())
+                pixels.push((i*17%256).to_u8())
+                pixels.push(if i%29 == 0 { (i%256).to_u8() } else { 255u8 })
+            }
+            for mode in [ColorTransfer.Read,.Write,.Draw,.Straight] {
+                let d = ImageData.from_rgba(n,1,pixels.clone())?
+                d.convert_colors(source,target,mode)
+                for i in 0..n.to_u64() {
+                    let expected = mapped_pixel(gamut_matrix(source),std.bytes.load_u32_be(pixels,i*4),mode)
+                    assert std.bytes.load_u32_be(d.data,i*4) == expected
+                }
+            }
+        }
+    }
+}
+
+test "CICP transfer curves and primaries match Chrome and preserve alpha" {
+    let transfer = [4u32,5,7,8,17,13,13]
+    let want = [0xfc00ac75u32,0xfb009b75,0xfc0ab475,0xfe1cd675,0xff00a775,0xfc03ab75,0xff33ab75]
+    for i in 0..transfer.len() {
+        let bytes = [252u8,3,171,117]
+        cicp_to_srgb(mut bytes,if i == 6 { 22u32 } else { 1u32 },transfer[i])
+        assert std.bytes.load_u32_be(bytes,0) == want[i]
+    }
+}
+
+test "CICP matrix SIMD matches single pixels on unaligned rows with tails" {
+    for transfer in [4u32,5,7,8,13,17] {
+        let bytes = [0u8;1037]
+        for i in 1..bytes.len() { bytes[i] = (i*61%251).to_u8() }
+        let all = bytes
+        cicp_to_srgb(mut all[1..all.len()],22,transfer)
+        for i in 0..259u64 {
+            let start = 1+i*4
+            cicp_to_srgb(mut bytes[start..start+4],22,transfer)
+        }
+        assert std.bytes.eq(all,bytes)
+    }
+}

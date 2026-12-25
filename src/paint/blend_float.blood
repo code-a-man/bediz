@@ -1,0 +1,176 @@
+namespace bediz
+
+// Four pixels in parallel. Keep channel operations in the same order as
+// blend_channel and blend_rgb so partial rows have identical rounding.
+@inline(always)
+priv fn unit4(v: simd<u32,4>) -> simd<f32,4> {
+    std.simd.u32x4.to_f32(v & word4(255))*four_f(1.0f32/255.0f32)
+}
+
+@inline(always)
+priv fn byte4(v: simd<f32,4>) -> simd<u32,4> {
+    // At 2^23 the mantissa holds the nearest even integer (see unscale4).
+    let bytes = [0u8;16]
+    let rounded = std.simd.f32x4.clamp(v,0.0,1.0)*four_f(255.0f32)+four_f(8388608.0f32)
+    std.simd.f32x4.store(rounded,mut bytes,0)
+    std.simd.u32x4.load(bytes,0) & word4(255)
+}
+
+@inline(always)
+priv fn nonzero4(v: simd<f32,4>) -> simd<f32,4> {
+    std.simd.f32x4.select(v == 0.0f32,four_f(1.0f32),v)
+}
+
+@inline(always)
+priv fn blend_channel4(x: simd<f32,4>, y: simd<f32,4>, a: simd<f32,4>, b: simd<f32,4>,
+                       op: Composite) -> simd<f32,4> {
+    let zero = four_f(0.0f32)
+    let one = four_f(1.0f32)
+    let overlap = if op == .ColorBurn {
+        let v = a*std.simd.f32x4.max(zero,b-(b-y)*a/nonzero4(x))
+        std.simd.f32x4.select(y == b,a*b,std.simd.f32x4.select(x == zero,zero,v))
+    } else if op == .ColorDodge {
+        let v = a*std.simd.f32x4.min(b,y*a/nonzero4(a-x))
+        std.simd.f32x4.select(y == zero,zero,std.simd.f32x4.select(x == a,a*b,v))
+    } else {
+        let m = y/nonzero4(b)
+        let curve = ((four_f(16.0f32)*m-four_f(12.0f32))*m+four_f(4.0f32))*m
+        let adjust = std.simd.f32x4.select(four_f(4.0f32)*y <= b,curve,std.simd.f32x4.sqrt(m))-m
+        let dark = y*(a+(x+x-a)*(one-m))
+        let light = y*a+b*(x+x-a)*adjust
+        std.simd.f32x4.select(x+x <= a,dark,light)
+    }
+    let result = x*(one-b)+y*(one-a)+overlap
+    // An alpha:false destination may contain nonzero bytes at zero alpha.
+    if op == .ColorDodge { result } else { std.simd.f32x4.select(b == zero,x+y,result) }
+}
+
+@inline(always)
+priv fn blend_rgb4(s: [simd<f32,4>;3], d: [simd<f32,4>;3], a: simd<f32,4>, b: simd<f32,4>,
+                   op: Composite) -> [simd<f32,4>;3] {
+    let one = four_f(1.0f32)
+    let from_src = op == .Hue || op == .Color
+    let c = if from_src { s } else { d }
+    let factor = if from_src { b } else { a }
+    for i in 0..3u64 { c[i] *= factor }
+    if op == .Hue || op == .Saturation {
+        let other = if from_src { d } else { s }
+        let min = std.simd.f32x4.min(c[0],std.simd.f32x4.min(c[1],c[2]))
+        let max = std.simd.f32x4.max(c[0],std.simd.f32x4.max(c[1],c[2]))
+        let hi = std.simd.f32x4.max(other[0],std.simd.f32x4.max(other[1],other[2]))
+        let lo = std.simd.f32x4.min(other[0],std.simd.f32x4.min(other[1],other[2]))
+        let scale = (hi-lo)*(if from_src { a } else { b })/nonzero4(max-min)
+        for i in 0..3u64 { c[i] = (c[i]-min)*scale }
+    }
+    let base = if op == .Luminosity { s } else { d }
+    let r = four_f(0.30f32)
+    let g = four_f(0.59f32)
+    let blue = four_f(0.11f32)
+    let light = std.simd.f32x4.fma(base[0],r,std.simd.f32x4.fma(base[1],g,base[2]*blue))
+    let target = light*(if op == .Luminosity { b } else { a })
+    let delta = target-std.simd.f32x4.fma(c[0],r,std.simd.f32x4.fma(c[1],g,c[2]*blue))
+    for i in 0..3u64 { c[i] += delta }
+    let limit = a*b
+    let lo = std.simd.f32x4.min(c[0],std.simd.f32x4.min(c[1],c[2]))
+    let hi = std.simd.f32x4.max(c[0],std.simd.f32x4.max(c[1],c[2]))
+    let scale = std.simd.f32x4.select(lo < 0.0f32,target/nonzero4(target-lo),one)
+    scale *= std.simd.f32x4.select(hi > std.simd.f32x4.max(limit,target),(limit-target)/nonzero4(hi-target),one)
+    for i in 0..3u64 {
+        let clipped = std.simd.f32x4.fma(c[i]-target,scale,target)
+        let overlap = std.simd.f32x4.select(scale == one,c[i],clipped)
+        c[i] = std.simd.f32x4.fma(s[i],one-b,std.simd.f32x4.fma(d[i],one-a,overlap))
+    }
+    c
+}
+
+// Image rows already hold premultiplied bytes. A solid paint arrives as a
+// straight color with independent global opacity, and has no source row.
+@inline(always)
+priv fn float_blocks(src: [u32], mut dst: [u32], op: Composite, color: u32, opacity: f32) -> u64 {
+    let solid = src.len() == 0
+    let i = 0u64
+    while i < dst.len() {
+        let tail = i+4 > dst.len()
+        if tail && !solid { break }
+        let x = if solid { word4(color) } else { std.simd.u32x4.load_slice(src,i) }
+        let y = if tail {
+            let buf = [0u32;4]
+            for j in 0..dst.len()-i { buf[j] = dst[i+j] }
+            std.simd.u32x4.from_array(buf)
+        } else { std.simd.u32x4.load_slice(dst,i) }
+        // Paint alpha is a normalized CSS number. Image bytes instead use
+        // the same reciprocal multiplication as the scalar sampler.
+        let a = if solid { four_f((color & 255).to_f32()/255.0f32*opacity) } else { unit4(x) }
+        let b = unit4(y)
+        let factor = if solid { a } else { four_f(1.0f32) }
+        let s = [unit4(x >> word4(24))*factor,unit4(x >> word4(16))*factor,unit4(x >> word4(8))*factor]
+        let d = [unit4(y >> word4(24)),unit4(y >> word4(16)),unit4(y >> word4(8))]
+        let separable = op == .SoftLight || op == .ColorBurn || op == .ColorDodge
+        let c = if separable {
+            [blend_channel4(s[0],d[0],a,b,op),blend_channel4(s[1],d[1],a,b,op),blend_channel4(s[2],d[2],a,b,op)]
+        } else { blend_rgb4(s,d,a,b,op) }
+        // The two source-over forms differ at half-byte ties.
+        let alpha = if separable {
+            byte4(std.simd.f32x4.fma(b,four_f(1.0f32)-a,a))
+        } else { byte4(a+std.simd.f32x4.fma(four_f(0.0f32)-a,b,b)) }
+        let out = (byte4(c[0]) << word4(24)) | (byte4(c[1]) << word4(16)) | (byte4(c[2]) << word4(8)) | alpha
+        if tail {
+            let buf = std.simd.u32x4.to_array(out)
+            for j in 0..dst.len()-i { dst[i+j] = buf[j] }
+            return dst.len()
+        }
+        std.simd.u32x4.store_slice(out,mut dst,i)
+        i += 4
+    }
+    i
+}
+
+priv fn float_mode(op: Composite) -> bool {
+    op == .SoftLight || op == .ColorBurn || op == .ColorDodge || op == .Hue ||
+    op == .Saturation || op == .Color || op == .Luminosity
+}
+
+priv fn solid_float_row(mut dst: [u32], color: u32, opacity: f32, op: Composite) {
+    let src: [u32;0] = []
+    match op {
+        .SoftLight => float_blocks(src, mut dst, .SoftLight, color, opacity),
+        .ColorDodge => float_blocks(src, mut dst, .ColorDodge, color, opacity),
+        .ColorBurn => float_blocks(src, mut dst, .ColorBurn, color, opacity),
+        .Hue => float_blocks(src, mut dst, .Hue, color, opacity),
+        .Saturation => float_blocks(src, mut dst, .Saturation, color, opacity),
+        .Color => float_blocks(src, mut dst, .Color, color, opacity),
+        .Luminosity => float_blocks(src, mut dst, .Luminosity, color, opacity),
+        _ => 0u64
+    }
+    ()
+}
+
+// With an opaque backdrop, each separable channel has just 256 possible
+// inputs. Evaluate all three mappings in one pass over a grayscale ramp.
+priv fn solid_float_rect(mut surface: Surface, r: Rect, color: u32, opacity: f32, op: Composite) {
+    let stride = surface.width.to_u64()
+    let pixels = surface.pixels.view_of_mut()
+    let width = (r.right-r.left).to_u64()
+    let separable = op == .SoftLight || op == .ColorDodge || op == .ColorBurn
+    let lookup = separable && width*(r.bottom-r.top).to_u64() >= 4096
+    let ramp = [0u32;256]
+    if lookup {
+        for v in 0..256u64 { ramp[v] = v.to_u32()*0x01010100 | 255 }
+        solid_float_row(mut ramp,color,opacity,op)
+    }
+    for y in r.top.to_u64()..r.bottom.to_u64() {
+        let start = y*stride+r.left.to_u64()
+        let i = 0u64
+        if lookup {
+            while i < width {
+                let p = pixels[start+i]
+                if (p & 255) != 255 { break }
+                pixels[start+i] = (ramp[(p>>24).to_u64()] & 0xff000000) |
+                         (ramp[((p>>16)&255).to_u64()] & 0x00ff0000) |
+                         (ramp[((p>>8)&255).to_u64()] & 0x0000ffff)
+                i += 1
+            }
+        }
+        if i < width { solid_float_row(mut pixels[start+i..start+width],color,opacity,op) }
+    }
+}

@@ -1,0 +1,54 @@
+namespace blends
+
+// Inputs from bench/raster/blends.mjs are shared by the reference and Bediz.
+pub fn main() fails { std.sys.IoError, image.Error, bediz.ImageDataError } {
+    provide { std.sys.Host } {
+        let modes = [bediz.Composite.SourceOver, .SourceIn, .SourceOut, .SourceAtop, .DestinationOver,
+                     .DestinationIn, .DestinationOut, .DestinationAtop, .Copy, .Xor, .Lighter, .Multiply, .Screen,
+                     .Clear, .Darken, .Lighten, .Difference, .Exclusion, .Overlay, .HardLight,
+                     .SoftLight, .ColorDodge, .ColorBurn, .Hue, .Saturation, .Color, .Luminosity]
+        let args = std.os.args()
+        let w = if args.len() == 0 { 256u32 } else { 960u32 }
+        let h = if args.len() == 0 { 256u32 } else { 320u32 }
+        let fg = bediz.ImageData.from_rgba(w, h, std.sys.Fs.read(".build/blend-fg.rgba")?)?
+        let bg = bediz.ImageData.from_rgba(w, h, std.sys.Fs.read(".build/blend-bg.rgba")?)?
+        let c = bediz.Canvas.new(w, h)?
+        c.put_image_data(fg, 0, 0)?
+        let src = c.snapshot()
+        if args.len() == 0 {
+            for mode in modes {
+                c.put_image_data(bg, 0, 0)?
+                c.set_composite(mode)
+                c.draw_image(src, 0.0, 0.0)
+                std.sys.Stdio.write_out(c.get_image_data(0, 0, 256, 256)?.data)?
+            }
+            return
+        }
+        c.put_image_data(bg, 0, 0)?
+        if args[0] == "mask" {
+            let clip = bediz.Path.new()
+            clip.rect(64.5, 0.0, 831.0, 320.0)
+            c.clip_path(clip, .NonZero)
+        }
+        if args[0] == "source-in" { c.set_composite(.SourceIn) }
+        if args[0] == "copy" { c.set_composite(.Copy) }
+        if args[0] == "xor" { c.set_composite(.Xor) }
+        if args[0] == "multiply" { c.set_composite(.Multiply) }
+        if args[0] == "screen" { c.set_composite(.Screen) }
+        if args[0] == "darken" { c.set_composite(.Darken) }
+        if args[0] == "lighten" { c.set_composite(.Lighten) }
+        if args[0] == "difference" { c.set_composite(.Difference) }
+        if args[0] == "exclusion" { c.set_composite(.Exclusion) }
+        if args[0] == "overlay" { c.set_composite(.Overlay) }
+        if args[0] == "hard-light" { c.set_composite(.HardLight) }
+        let start = 0u64
+        for i in 0..525u64 {
+            if i == 25 { start = std.perf.now_ns() }
+            c.draw_image(src, 0.0, 0.0)
+        }
+        let last = c.get_image_data(480, 160, 1, 1)?
+        let elapsed = std.perf.now_ns()-start
+        std.sys.Stdio.write_out("${500000000000/elapsed} ${std.bytes.load_u32_be(last.data, 0)}\n")?
+        std.sys.Stdio.write_out(c.get_image_data(0, 0, 960, 320)?.data)?
+    }
+}

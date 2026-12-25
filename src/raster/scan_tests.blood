@@ -1,0 +1,324 @@
+namespace bediz
+
+test "a crossing rounded to the band top cannot hide the next intersection" {
+    let edges = [
+        Edge { a: Point { x: 1.0, y: 10.0 }, b: Point { x: 7.0, y: 11.0 }, winding: 1 },
+        Edge { a: Point { x: 1.0000000000000002, y: 10.0 }, b: Point { x: 2.0, y: 11.0 }, winding: -1 },
+        Edge { a: Point { x: 4.0, y: 10.0 }, b: Point { x: 4.0, y: 11.0 }, winding: 1 },
+        Edge { a: Point { x: 9.0, y: 10.0 }, b: Point { x: 9.0, y: 11.0 }, winding: -1 }
+    ]
+    let row = Vec.filled<f64>(10, 0.0)
+    let hits: Vec<Hit> = []
+    scan(mut row, 0, Rect { left: 0.0, right: 10.0, top: 10.0, bottom: 11.0 }, edges, mut hits, .NonZero, 10.0, 11.0)
+    // The diagonal crosses x=4 halfway down. Each neighboring pixel
+    // contains one solid half and a triangle of height 1/6.
+    assert (row[3]-7.0/12.0).abs() < 1.0e-12
+    assert (row[4]-7.0/12.0).abs() < 1.0e-12
+}
+
+test "ellipse clip coverage agrees with independent strip integration" {
+    for pair in [[64.0f64,64.0], [76.0,76.0], [40.25,12.7], [9.0,90.0], [0.25,0.5]] {
+        let c = Canvas.new(200,200)?
+        let path = Path.new()
+        path.ellipse(100.0,100.0,pair[0],pair[1],0.0,0.0,2.0*std.f64.PI,false)?
+        c.clip_path(path,.NonZero)
+        let mask = c.masks[0]
+        for j in 0..pair[1].ceil().to_u64() {
+            let row = [0.0f64;100]
+            for k in 0..1024u64 {
+                let y = (j.to_f64()+(k.to_f64()+0.5)/1024.0)/pair[1]
+                if y >= 1.0 { break }
+                let x = pair[0]*(1.0-y*y).sqrt()
+                row[x.floor().to_u64()] += x-x.floor()
+                for i in 0..x.floor().to_u64() { row[i] += 1.0 }
+            }
+            for i in 0..100u64 {
+                let a = coverage(mask,100+i,100+j)
+                assert (a.to_f64()-row[i]*255.0/1024.0).abs() < 0.6
+                assert a == coverage(mask,99-i,100+j) && a == coverage(mask,100+i,99-j)
+            }
+        }
+    }
+}
+
+test "dense subpixel vertices preserve clipped areas and winding across rows" {
+    let p = Path.new()
+    // A ramp crossing the first row, then an empty interval and another ramp.
+    for base in [0.0f64, 0.75, 2.0] {
+        p.move_to(0.0, base)
+        for i in 1..257u64 {
+            p.line_to(i.to_f64()/16.0, base+i.to_f64()/512.0)
+        }
+        p.line_to(0.0, base+0.5)
+        p.close()
+    }
+    for rule in [FillRule.NonZero, FillRule.EvenOdd] {
+        let c = Canvas.new(16, 3)?
+        c.clip_rect(0.0, 0.125, 16.0, 2.375)
+        c.fill_path(p, 0xffffffff, rule)
+        for i in 0..16i64 {
+            let h = (i.to_f64()+0.5)/32.0
+            let a = 0.5-std.num.max(h,0.125)+std.num.max(0.25-h,0.0)
+            assert (c.pixel(i,0) & 255) == weight(a)
+            assert (c.pixel(i,1) & 255) == weight(std.num.min(0.5-h,0.25))
+            assert (c.pixel(i,2) & 255) == weight(0.5-h)
+        }
+    }
+}
+
+test "dense ribbons keep both orientations and fractional edges on masks and surfaces" {
+    for flip in [false, true] {
+        let p = Path.new()
+        for i in 0..257u64 {
+            let x = i.to_f64()/8.0
+            let y = if i%2 == 0 { 0.125 } else { 0.625 }
+            p.line_to(x+0.25, if flip { 4.0-y } else { y })
+        }
+        p.line_to(32.25, if flip { 0.25 } else { 3.75 })
+        p.line_to(0.25, if flip { 0.25 } else { 3.75 })
+        let c = Canvas.new(33,4)?
+        c.fill_path(p, 0xffffffff, .NonZero)
+        c.clip_path(p,.EvenOdd)
+        for x in 0..33u64 {
+            let width = if x == 0 { 0.75 } else if x == 32 { 0.25 } else { 1.0 }
+            for y in 0..4u64 {
+                let k = if flip { 3-y } else { y }
+                let a = weight(width * (if k == 0 { 0.625 } else if k == 3 { 0.75 } else { 1.0 }))
+                assert (c.pixel(x.to_i64(),y.to_i64()) & 255) == a
+                assert coverage(c.masks[0],x,y) == a
+            }
+        }
+    }
+}
+
+test "dense coverage runs match the sweep for short, unaligned and partial rows" {
+    for width in [1u64,3,4,5,8,11,32,65] {
+        let p = Path.new()
+        let right = width.to_f64()+0.875
+        for i in 0..161u64 {
+            let x = 1.125+(right-1.125)*i.to_f64()/160.0
+            p.line_to(x, 0.286+(i%11).to_f64()*0.22)
+        }
+        p.line_to(right, 6.875)
+        p.line_to(1.125, 5.85)
+        let a = Canvas.new(69,8,0x523984b1)?
+        let b = Canvas.new(69,8,0x523984b1)?
+        let mask = Mask { bytes: [] }
+        let clip = full_rect(a)
+        assert paint_ribbon(mut a.surface,mut mask,p.contours[0].points.view_of(),clip,false,0x5289ff79,false)
+        // A trailing isolated move forces the ordinary winding sweep.
+        p.move_to(0.0,0.0)
+        b.fill_path(p,0x5289ff79,.EvenOdd)
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    }
+}
+
+test "dense line paths respect device clips, transforms and curved closing edges" {
+    for mode in 0..4u64 {
+        let p = Path.new()
+        for i in 0..161u64 {
+            p.line_to(2.125+i.to_f64()/8.0, 2.125+(i%3).to_f64()/4.0)
+        }
+        p.line_to(22.125, 8.875)
+        if mode == 3 { p.quad_to(12.125, 12.875, 2.125, 8.875) }
+        else { p.line_to(2.125, 8.875) }
+        let pair = [Canvas.new(28,14)?, Canvas.new(28,14)?]
+        for c in mut pair {
+            if mode == 1 {
+                c.rotate(0.125)
+                c.clip_rect(4.0,0.0,13.0,11.0)
+                c.reset_transform()
+            }
+            if mode == 2 { c.translate(1.25,0.75) }
+            c.fill_path(p,0x9579ff85,.EvenOdd)
+            // An isolated move forces the general sweep on the second canvas.
+            p.move_to(0.0,0.0)
+        }
+        assert pair[0].surface.pixels.view_of().eq(pair[1].surface.pixels.view_of())
+    }
+}
+
+test "dense fast path rejects crossing chains, clipping and rounding ties before painting" {
+    let c = Canvas.new(8,8)?
+    let mask = Mask { bytes: [] }
+    let clip = full_rect(c)
+    let p = Path.new()
+    p.move_to(0.0,0.0)
+    p.line_to(7.0,6.0)
+    p.line_to(7.0,0.0)
+    p.line_to(0.0,6.0)
+    assert ribbon_bounds(p.contours[0].points.view_of(),clip) is .None
+    let q = Path.new()
+    q.rect(0.0,0.0,7.5,4.0)
+    let points = q.contours[0].points.view_of()
+    assert !paint_ribbon(mut c.surface,mut mask,points,clip,false,0xffffffff,false)
+    c.clip_rect(0.0,0.0,5.0,5.0)
+    assert ribbon_bounds(points,c.state.clip) is .None
+    for v in c.surface.pixels { assert v == 0 }
+}
+
+test "two-edge runs stop at fractional vertices, holes, clips and crossings" {
+    for end in [4.125f64, 30.75] {
+        let points = [
+            Point { x: 2.75, y: -1.0 }, Point { x: 29.25, y: -1.0 },
+            Point { x: 24.0, y: 7.625 }, Point { x: 33.0-end, y: 26.5 },
+            Point { x: end, y: 26.5 }
+        ]
+        let p = Path.new()
+        let edges: Vec<Edge> = []
+        let a = points[4]
+        p.move_to(a.x, a.y)
+        for b in points {
+            p.line_to(b.x, b.y)
+            if b.y > a.y { edges.push(Edge { a, b, winding: 1 }) }
+            if a.y > b.y { edges.push(Edge { a: b, b: a, winding: -1 }) }
+            a = b
+        }
+        p.rect(11.5, 3.75, 5.25, 5.5)
+        edges.push(Edge { a: Point { x: 11.5, y: 3.75 }, b: Point { x: 11.5, y: 9.25 }, winding: -1 })
+        edges.push(Edge { a: Point { x: 16.75, y: 3.75 }, b: Point { x: 16.75, y: 9.25 }, winding: 1 })
+        for rule in [FillRule.NonZero, .EvenOdd] {
+            let c = Canvas.new(32, 25)?
+            c.clip_rect(3.25, 0.125, 25.625, 24.25)
+            let mask = Mask { bytes: [] }
+            raster(mut c, p, rule, Matrix {}, .ClippedMask, mut mask)
+            c.fill_path(p, 0x9c6b17a9, rule)
+            let hits: Vec<Hit> = []
+            let clip = c.state.clip
+            for y in 0..25u64 {
+                let row = Vec.filled<f64>(32, 0.0)
+                scan(mut row, 0, clip, edges.view_of(), mut hits, rule, std.num.max(y.to_f64(), clip.top), std.num.min((y+1).to_f64(), clip.bottom))
+                for x in 0..32u64 {
+                    let alpha = weight(row[x])
+                    assert coverage(mask, x, y) == alpha
+                    assert c.surface.pixels[y*32+x] == premul(0x9c6b17a9, alpha)
+                }
+            }
+        }
+    }
+}
+
+test "multiple direct spans validate all slopes before touching a row" {
+    let r = Rect { left: 0.25, top: 0.0, right: 15.75, bottom: 1.0 }
+    for gap in [7.0f64, 7.125, 8.0] {
+        let edges = [
+            Edge { a: Point { x: 0.0, y: 0.0 }, b: Point { x: 2.5, y: 1.0 }, winding: 1 },
+            Edge { a: Point { x: 6.5, y: 0.0 }, b: Point { x: 7.125, y: 1.0 }, winding: -1 },
+            Edge { a: Point { x: gap, y: 0.0 }, b: Point { x: 9.0, y: 1.0 }, winding: -1 },
+            Edge { a: Point { x: 16.0, y: 0.0 }, b: Point { x: 14.0, y: 1.0 }, winding: 1 }
+        ]
+        let hits: Vec<Hit> = []
+        let row = Vec.filled<f64>(16, 0.0)
+        scan(mut row, 0, r, edges, mut hits, .NonZero, 0.0, 1.0)
+        let mask = new_mask(r, false)
+        let s = Surface.new(16, 1, 0xa64775dc)?
+        let expected = Surface.new(16, 1, 0xa64775dc)?
+        let ok = gap == 8.0
+        assert direct_spans(mut s, .ClippedMask, r, 0, edges, mut hits, .NonZero, mut mask) == ok
+        for clear in [false, true] {
+            let target = Target.Surface { color: 0x85174395, clear }
+            assert direct_spans(mut s, target, r, 0, edges, mut hits, .NonZero, mut mask) == ok
+            for x in 0..16u64 {
+                let alpha = if ok { weight(row[x]) } else { 0u32 }
+                assert coverage(mask, x, 0) == alpha
+                span(mut expected, 0, x, x+1, 0x85174395, alpha, clear)
+            }
+            assert s.pixels.view_of().eq(expected.pixels.view_of())
+        }
+    }
+}
+
+test "thin spans combine both edges before blending and stop at an upcoming vertex" {
+    let r = Rect { left: 0.25, top: 0.0, right: 7.75, bottom: 8.0 }
+    let edges = [
+        Edge { a: Point { x: 0.125, y: 0.0 }, b: Point { x: 7.0, y: 8.0 }, winding: 1 },
+        Edge { a: Point { x: 0.75, y: 0.0 }, b: Point { x: 7.625, y: 8.0 }, winding: -1 }
+    ]
+    let hits: Vec<Hit> = []
+    for clear in [false,true] {
+        let mask = new_mask(r,false)
+        let s = Surface.new(8,8,0x7819a7cc)?
+        let expected = Surface.new(8,8,0x7819a7cc)?
+        let target = Target.Surface { color: 0xff775588, clear }
+        assert direct_rows(mut s,mut mask,target,edges,r,0,6.75) == 6
+        assert direct_rows(mut s,mut mask,.ClippedMask,edges,r,0,6.75) == 6
+        for y in 0..6u64 {
+            let row = Vec.filled<f64>(8,0.0)
+            scan(mut row,0,r,edges,mut hits,.NonZero,y.to_f64(),(y+1).to_f64())
+            for x in 0..8u64 {
+                let a = weight(row[x])
+                assert coverage(mask,x,y) == a
+                span(mut expected,y,x,x+1,0xff775588,a,clear)
+            }
+        }
+        assert s.pixels.view_of().eq(expected.pixels.view_of())
+    }
+}
+
+test "browser grid fill replay is independent of the paint and destination" {
+    let path = Path.from_svg("M1.25 2.5L62 21.75L4 27.25Z")
+    let recorded = Canvas.new(64,32,0,false,.Browser)?
+    let data = recorded.record_fill(path,0x112233ff,.NonZero)
+    assert data.len() > 0
+    for ink in [0x33aa88ffu32,0xaa113388u32] {
+        let expected = Canvas.new(64,32,0x456789ff,false,.Browser)?
+        let actual = Canvas.new(64,32,0x456789ff,false,.Browser)?
+        expected.fill_path(path,ink,.NonZero)
+        assert actual.replay_fill(data.view_of(),ink)
+        assert actual.surface.pixels == expected.surface.pixels
+    }
+}
+
+test "browser circle clips preserve the transparent exterior and partial edge" {
+    let c = Canvas.new(72,72,0,false,.Browser)?
+    let p = Path.new()
+    p.circle(36.0,36.0,24.5)?
+    c.clip_path(p,.NonZero)
+    c.fill_rect(0.0,0.0,72.0,72.0,0xff000080)
+    assert c.pixel(10,36) == 0
+    assert c.pixel(36,36) == 0xff000080
+    let edge = c.pixel(11,36)&255
+    assert edge > 0 && edge < 128
+}
+
+test "interpolated ellipse edges keep an opaque destination opaque" {
+    let c = Canvas.new(96,96,0xffffffff,false,.Browser)?
+    let p = Path.new()
+    p.ellipse(47.5,48.25,39.2,29.7,0.0,0.0,2.0*std.f64.PI,false)?
+    c.fill_path(p,0x2088ffff,.NonZero)
+    for value in c.surface.pixels { assert value&255 == 255 }
+}
+
+test "vertical spans stop at holes and resume after the last inner edge" {
+    let path = Path.from_svg("M1 2L3 0H34L36 2V17L34 19H3L1 17ZM7 5H29V13H7Z")
+    let c = Canvas.new(37,19,0,false,.Browser)?
+    let data = c.record_fill(path,0x123456ff,.EvenOdd)
+    let replay = Canvas.new(37,19,0,false,.Browser)?
+    assert replay.replay_fill(data.view_of(),0x123456ff)
+    assert replay.surface.pixels == c.surface.pixels
+    for y in 2..17i64 {
+        for x in 0..37i64 {
+            let hole = y >= 5 && y < 13 && x >= 7 && x < 29
+            assert c.pixel(x,y) == (if x == 0 || x == 36 || hole { 0u32 } else { 0x123456ffu32 })
+        }
+    }
+}
+
+test "coverage runs preserve gaps, edge flags and unaligned tails" {
+    for n in [1u64,7,15,16,17,31,32,33,63,129] {
+        let c = Canvas.new(n.to_u32(),2,0,false,.Browser)?
+        let mask = Mask { bytes: Vec.filled<u8>(n*2,0) }
+        let row = Vec.filled<u16>(n,0)
+        for i in 0..n {
+            if i == 0 { row[i] = 256|4 }
+            else if i == n-1 { row[i] = 512|129 }
+            else if i < n/2 { row[i] = 256|250 }
+        }
+        coverage_row(mut c.surface,mut mask,mut row,0,1,0xffffffff,false,false)
+        for i in 0..n {
+            assert row[i] == 0 && mask.bytes[i] == 0
+            let expected = if i == 0 { 0u8 } else if i == n-1 { 129u8 } else if i < n/2 { 255u8 } else { 0u8 }
+            assert mask.bytes[n+i] == expected
+        }
+    }
+}

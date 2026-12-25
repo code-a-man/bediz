@@ -1,0 +1,50 @@
+namespace addon
+
+priv fn alignment(value: f64) -> bediz.TextAlign fails { Invalid } {
+    if value == 0.0 { return .Left }
+    if value == 1.0 { return .Center }
+    if value == 2.0 { return .Right }
+    fail Invalid {}
+}
+
+priv fn baseline(value: f64) -> bediz.TextBaseline fails { Invalid } {
+    let names = [bediz.TextBaseline.Alphabetic, .Top, .Hanging, .Middle, .Ideographic, .Bottom]
+    if value < 0.0 || value >= names.len().to_f64() { fail Invalid {} }
+    names[value.to_u64()]
+}
+
+// Fixed-size response in TextMetrics getter order. No canvas or mask cache
+// is allocated or replayed for a measurement.
+priv fn measure(input: Inputs, payload: [u8]) -> Vec<u8> needs { Node } fails { Invalid, bediz.FontError, std.Malformed } {
+    if payload.len() < 28 { fail Invalid {} }
+    let size = std.f64.from_bits(std.bytes.load_u64_be(payload, 3))
+    if size <= 0.0 || !size.is_finite() { fail Invalid {} }
+    let letter = std.f64.from_bits(std.bytes.load_u64_be(payload, 11))
+    let word = std.f64.from_bits(std.bytes.load_u64_be(payload, 19))
+    let text = std.text.from_utf8_slice(payload[28..payload.len()])?
+    let ink = if (payload[27]&4) != 0 { asset(input,1)? } else { [] }
+    let m = bediz.measure_with_cache(asset(input, 0)?, text, size, alignment(payload[1].to_f64())?, baseline(payload[2].to_f64())?, bediz.TextSpacing { letter, word, rtl: (payload[27]&1) != 0,
+        heavy: (payload[27]&128) != 0, grid_fit: std.os.target() is .Linux && (payload[27]&16) != 0, italic: (payload[27]&32) != 0,
+        bold: (payload[27]&64) != 0, installed: (payload[27]&8) != 0, horizontal_metrics: (payload[27]&2) != 0 }, (payload[27]&2) != 0,mut ink)?
+    if std.os.target() is .MacOs && (payload[27]&16) != 0 && word == 0.0 {
+        let i = if ink.len() > 0 { 2u32 } else { 1u32 }
+        let data = asset(input,i)?
+        let axes = if (payload[27]&128) != 0 { asset(input,i+1)? } else { [] }
+        if system_run(data.view_of(),axes.view_of(),text,size,(payload[27]>>4).to_u32(),letter) is .Some(run) {
+            Node.system_free(run.handle)
+            if run.glyphs[2] != 0.0 { m.width = run.width }
+            let x = payload[1].to_f64()*0.5*m.width
+            m.left = x-run.left
+            m.right = run.right-x
+            m.ascent = m.alphabetic-run.top
+            m.descent = run.bottom-m.alphabetic
+        }
+    }
+    if ink.len() > 0 { store_cache(input,1,move ink)? }
+    let out = Vec.with_capacity_u8(96)
+    for value in [m.width, m.left, m.right, m.font_ascent, m.font_descent, m.ascent, m.descent,
+                  m.hanging, m.alphabetic, m.ideographic, m.em_ascent, m.em_descent] {
+        out.push_u64_be(value.to_bits())
+    }
+    out
+}

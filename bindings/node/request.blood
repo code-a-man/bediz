@@ -1,0 +1,207 @@
+namespace addon
+
+@derive(std.Json)
+priv struct Command { op: str, args: Vec<f64>, text: str }
+@derive(std.Json)
+priv struct Request { w: u32, h: u32, format: str, level: u8, filters: u8, commands: Vec<Command> }
+
+priv fn path_bounds(path: bediz.Path) -> Vec<u8> {
+    let (box, tight) = path.bounds()
+    let data = Vec.with_capacity<u8>(32)
+    for v in box { data.push_u32_be(v.to_f32().to_bits()) }
+    for v in tight { data.push_u32_be(v.to_f32().to_bits()) }
+    return move data
+}
+
+priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs { Node, std.Unsafe } fails {
+    Invalid, bediz.InvalidStop, bediz.DashError, bediz.PathOpError, std.Malformed, std.json.Bad, image.Error, bediz.InvalidRadius, bediz.FontError, bediz.ImageDataError
+} {
+    let payload = bytes(input.env, buffer)?
+    if payload[0] == 0 { return measure(input, payload)? }
+    if payload[0] == 1 {
+        let d = std.text.from_utf8_slice(payload[1..payload.len()])?
+        let out = path_bounds(bediz.Path.from_svg(d))
+        let (addr, n) = buffer_info(input.env, input.resources)?
+        if n != out.len() { fail Invalid {} }
+        let _ = Node.write_bytes(addr, out, n)
+        result = input.resources.raw
+        return []
+    }
+    let json = std.text.from_utf8(payload)?
+    let req = std.json.decode<Request>(json)?
+    if req.format == "reduce" && req.commands.len() == 1 {
+        let a = req.commands[0].args.view_of()
+        if a.len() != 8 { fail Invalid {} }
+        let source = image_data(input, a)?
+        return source.canvas_reduced(a[3].to_u32(), a[4].to_u32(), a[5].to_u32(), a[6].to_u32(), a[7].to_u32(), req.w, req.h)?
+    }
+    if req.format == "convert" && req.commands.len() == 1 {
+        let a = req.commands[0].args.view_of()
+        if a.len() != 5 { fail Invalid {} }
+        let pixels = image_data(input, a)?
+        let source = if a[3] == 2.0 { bediz.ColorSpace.DisplayP3ICC }
+            else if a[3] == 1.0 { bediz.ColorSpace.DisplayP3 } else { bediz.ColorSpace.SRGB }
+        pixels.convert_colors(source, if a[4] == 1.0 { .DisplayP3 } else { .SRGB }, .Draw)
+        return move pixels.data
+    }
+    if req.format == "svgEvents" || req.format == "svgSize" {
+        let data = asset(input,0)?
+        let metrics: bediz.SvgFontMetrics = if req.commands.len() > 0 && req.commands[0].text == "system" { .System } else { .Portable }
+        if req.format == "svgEvents" {
+            let .Ok(events) = try bediz.svg_events(data,metrics) else { fail Invalid {} }
+            let out: Vec<u8> = []
+            out.push_str(events)
+            return move out
+        }
+        let .Ok(doc) = try bediz.SvgImage.parse(data,metrics) else { fail Invalid {} }
+        let (w,h) = doc.size(req.w,req.h)
+        let result_size = Vec.with_capacity_u8(8)
+        result_size.push_u32_be(w)
+        result_size.push_u32_be(h)
+        return move result_size
+    }
+    if req.format == "svgPlace" && req.commands.len() == 1 {
+        let cmd = req.commands[0]
+        if cmd.text.len() > 1048576 { fail Invalid {} }
+        let path = bediz.Path.from_svg(cmd.text)
+        let .Ok(placed) = try path.svg_placements(cmd.args.view_of()) else { fail Invalid {} }
+        let out: Vec<u8> = []
+        out.push_str(std.json.encode(placed))
+        return move out
+    }
+    if req.format == "svgRun" && req.commands.len() == 1 {
+        let a = req.commands[0].args.view_of()
+        if a.len() != 4 { fail Invalid {} }
+        let font = bediz.Font.parse(asset(input,0)?)?
+        font.set_spacing(bediz.TextSpacing { letter: a[1], word: a[2] })
+        let out: Vec<u8> = []
+        out.push_str(font.svg_run(req.commands[0].text,a[0],bediz.FontSynthesis { italic: (a[3].to_u32()&2) != 0, bold: (a[3].to_u32()&4) != 0 })?)
+        return move out
+    }
+    if req.format == "svgTile" && req.commands.len() == 1 {
+        let a = req.commands[0].args.view_of()
+        if a.len() != 3 { fail Invalid {} }
+        let data = asset(input,0)?
+        let .Ok(pixels) = try bediz.svg_tile(data,a[0].to_u32(),a[1].to_u32(),req.w,req.h,a[2] != 0.0,.Browser) else { fail Invalid {} }
+        return move pixels
+    }
+    if req.format == "decode" {
+        let encoded = asset(input, 0)?
+        let profile = 0u32
+        // ISO BMFF files carry an ftyp box. libavif validates the brands.
+        let decoded = if encoded.len() >= 12 && std.bytes.load_u32_be(encoded,4) == 0x66747970 {
+            let (w,h) = avif_pixels(input.env,encoded,mut profile,mut result)?
+            image.Image { w, h, pixels: [] }
+        } else {
+            let source = bediz.png_color_space(encoded)
+            if source != .SRGB { profile = if source == .DisplayP3 { 1u32 } else { 2u32 } }
+            image.decode(encoded, image.Caps.default())?
+        }
+        // Growing a full decoded buffer for an eight-byte trailer can
+        // relocate the entire image. Return dimensions in a separate slot.
+        let size = Vec.with_capacity_u8(9)
+        size.push_u32_be(decoded.w)
+        size.push_u32_be(decoded.h)
+        if profile != 0 { size.push(profile.to_u8()) }
+        let dimensions = 0u64
+        if Node.buffer(input.env, size.len(), size, .None, mut dimensions) != 0 ||
+            Node.set_element(input.env, input.resources, 1, Handle { raw: dimensions }) != 0 { fail Invalid {} }
+        return move decoded.pixels
+    }
+    if req.format == "collection" && req.commands.len() == 1 {
+        let args = req.commands[0].args.view_of()
+        if args.len() != 1 { fail Invalid {} }
+        let bytes = asset(input,0)?
+        return bediz.collection_face(bytes.view_of(),args[0].to_u64())?
+    }
+    if req.format == "woff" {
+        let data = asset(input,0)?
+        return bediz.woff_face(data.view_of())?
+    }
+    if req.format == "woff2Info" {
+        let data = asset(input,0)?
+        let (offset,length,size) = bediz.woff2_stream(data.view_of())?
+        let out = Vec.with_capacity_u8(12)
+        for n in [offset,length,size] { out.push_u32_be(n.to_u32()) }
+        return move out
+    }
+    if req.format == "woff2" {
+        let data = asset(input,0)?
+        let tables = asset(input,1)?
+        return bediz.woff2_face(data.view_of(),tables.view_of())?
+    }
+    if req.format == "fontInstance" && req.commands.len() == 1 {
+        let font = bediz.Font.for_drawing(asset(input,0)?)?
+        let cmd = req.commands[0]
+        return font.variable_snapshot(cmd.args.view_of(),cmd.text)?
+    }
+    if req.format == "fontCoverage" && req.commands.len() == 1 {
+        let font = bediz.Font.for_drawing(asset(input,0)?)?
+        let out: Vec<u8> = []
+        for code in req.commands[0].text.chars() {
+            out.push(if font.glyph_id(code)? == 0 { 0u8 } else { 1u8 })
+        }
+        return move out
+    }
+    if req.format == "fontPages" && req.commands.len() == 1 {
+        let args = req.commands[0].args.view_of()
+        if args.len() > 4 { fail Invalid {} }
+        let pages: Vec<u32> = []
+        for page in args {
+            if page < 0.0 || page > 4351.0 { fail Invalid {} }
+            pages.push(page.to_u32())
+        }
+        let font = bediz.Font.parse(asset(input,0)?)?
+        // Unsupported glyphs elsewhere in the requested page must not
+        // prevent drawing a valid label from the complete face.
+        let .Ok(bytes) = try font.page_snapshot(pages.view_of()) else { return [] }
+        return move bytes
+    }
+    if req.format == "font" {
+        let font = bediz.Font.parse(asset(input, 0)?)?
+        let units = font.spacing_units()?
+        let out = Vec.with_capacity_u8(32)
+        let ic = if font.glyph_id(0x6c34)? == 0 { -1.0f64 } else { units.ic }
+        let ex = if font.glyph_id(120)? == 0 { units.ex } else {
+            let m = font.text_metrics("x",1.0,.Left,.Alphabetic,true)?
+            std.num.max(m.ascent,0.0)
+        }
+        for v in [units.ex, units.ch, units.cap, ic, ex] { out.push_u64_be(v.to_bits()) }
+        let (weight,width,slant) = font.style_classes()
+        out.push_u16_be(weight)
+        out.push(width)
+        out.push(slant)
+        let axes = font.variation_axes()?
+        out.push_u16_be(axes.len().to_u16())
+        for axis in axes {
+            out.push_u32_be(axis.tag)
+            for v in [axis.min, axis.def, axis.max] { out.push_u64_be(v.to_bits()) }
+            out.push(if axis.hidden { 1u8 } else { 0u8 })
+        }
+        let family = font.family_utf16be()
+        out.push_u32_be(family.len().to_u32())
+        out.push_bytes(family.view_of())
+        let snapshot = font.metric_snapshot()?
+        out.push_bytes(snapshot.view_of())
+        return out
+    }
+    let pdf = bediz.PdfDocument.new()
+    if req.format == "pdf" {
+        if req.commands.len() == 0 || req.commands[0].op != "metadata" { fail Invalid {} }
+        pdf.start(std.json.decode<bediz.PdfMetadata>(req.commands[0].text)?)
+        for i in 1..req.commands.len() {
+            let page = req.commands[i]
+            if page.op != "page" || page.args.len() != 2 { fail Invalid {} }
+            let index = page.args[0].to_u32()
+            let data = asset(input,index)?
+            let sub = std.json.decode<Request>(std.text.from_utf8(data)?)?
+            if sub.format != "pdfPage" { fail Invalid {} }
+            pdf.begin_page(sub.w,sub.h)
+            let assets = Inputs { env:input.env,resources:input.resources,base:index+1 }
+            let _ = replay(sub,assets,mut result,mut pdf,page.args[1])?
+            pdf.end_page()
+        }
+        return pdf.finish()
+    }
+    replay(req,input,mut result,mut pdf,1.0)?
+}

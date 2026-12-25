@@ -1,0 +1,128 @@
+namespace bediz
+
+// Keep tokenization and entity decoding identical to the SVG image reader.
+// The host resolves CSS families from the same registry as Canvas text.
+@derive(std.Json)
+priv struct SvgEvent { tag: str, attrs: Vec<str>, text: str, close: bool }
+
+priv fn svg_event(token: xml.Token, buf: [u8], mut items: Vec<SvgEvent>, metrics: SvgFontMetrics) fails { InvalidSvg } {
+    if token.kind is .Text || token.kind is .Cdata {
+        let bytes = token.content(buf)
+        let value = if token.kind is .Text { xml.decode(bytes) } else {
+            let .Ok(s) = try std.text.from_utf8_slice(bytes) else { fail InvalidSvg {} }
+            s
+        }
+        items.push(SvgEvent { tag: "", attrs: [], text: value, close: false })
+    } else if token.kind is .StartTag || token.kind is .EmptyTag {
+        let .Ok(tag) = try std.text.from_utf8_slice(token.local(buf)) else { fail InvalidSvg {} }
+        let fields: Vec<str> = []
+        let attrs = token.attrs(buf)
+        loop {
+            let .Some(a) = attrs.next(buf) else { break }
+            let .Ok(key) = try std.text.from_utf8_slice(a.qualified(buf)) else { fail InvalidSvg {} }
+            let value = a.value(buf)
+            // Resolve root math before text placement reads the viewport.
+            if tag == "svg" && (key == "width" || key == "height") {
+                let n = intrinsic_length(value,metrics)
+                if n >= 0.0 { value = "${n}" }
+            }
+            fields.push(key)
+            fields.push(value)
+        }
+        items.push(SvgEvent { tag, attrs: move fields, text: "", close: false })
+    }
+    if token.kind is .EndTag || token.kind is .EmptyTag {
+        items.push(SvgEvent { tag: "", attrs: [], text: "", close: true })
+    }
+}
+
+pub fn svg_events(bytes: [u8], metrics: SvgFontMetrics = .System) -> str fails { InvalidSvg } {
+    let events: Vec<SvgEvent> = []
+    let _ = svg_scan(bytes,true,mut events,metrics)?
+    std.json.encode(events)
+}
+
+@derive(std.Json)
+priv struct SvgGlyph { x: f64, d: str }
+@derive(std.Json)
+priv struct SvgRun { width: f64, glyphs: Vec<SvgGlyph> }
+
+// Return local paths and origins separately so x/y lists and text-anchor can
+// reposition glyphs without losing pair advances or rounding coordinates.
+pub fn Font.svg_run(f: Font, text: str, size: f64, style: FontSynthesis = FontSynthesis { bold:false,italic:false }) -> str fails { FontError } {
+    if size <= 0.0 || !size.is_finite() || size > 1.0e8 || text.len() > 65536 { fail FontError.Limit }
+    let scale = size/f.units.to_f64()
+    let pen = canvas_pen(f,text,scale)?
+    let glyphs: Vec<SvgGlyph> = []
+    // Reuse the immutable path spelling, not the position, for repeated glyphs.
+    let ids = [std.u64.MAX;128]
+    let slots = [0u64;128]
+    let bytes = 0u64
+    for code in text.chars() {
+        let .Some((id,x)) = canvas_glyph(mut pen,f,code,scale)? else { continue }
+        let slot = id%128
+        let d = if ids[slot] == id { glyphs[slots[slot]].d } else {
+            ids[slot] = id
+            slots[slot] = glyphs.len()
+            svg_letter(f,id,size,style)?
+        }
+        bytes += d.len()
+        if bytes > 16777216 { fail FontError.Limit }
+        glyphs.push(SvgGlyph { x, d })
+    }
+    std.json.encode(SvgRun { width: pen_width(pen,f,size), glyphs: move glyphs })
+}
+
+@derive(Copy)
+priv struct TextSegment { end: Point, tangent: Point, distance: f64 }
+
+// Index the flattened baseline once. Absolute positioning and negative
+// spacing can make successive character centers move backwards.
+pub fn Path.svg_placements(path: Path, args: [f64]) -> Vec<f64> fails { InvalidSvg } {
+    if args.len() < 2 || (args.len()-2)%3 != 0 { fail InvalidSvg {} }
+    let segments: Vec<TextSegment> = []
+    let points: Vec<Point> = []
+    let total = 0.0
+    for part in path.contours {
+        if part.curves.len() > 512 || part.points.len() > 262144 { fail InvalidSvg {} }
+        points.clear()
+        flatten(part,0.03125,mut points)
+        if part.closed { points.push(points[0]) }
+        if points.len()+segments.len() > 262144 { fail InvalidSvg {} }
+        for i in 1..points.len() {
+            let a = points[i-1]
+            let b = points[i]
+            if same(a,b) { continue }
+            let (tangent,len) = tangent_length(a,b)
+            total += len
+            segments.push(TextSegment { end: b,tangent,distance: total })
+        }
+    }
+    let start = if args[1] == 0.0 { args[0] } else { args[0]*total/100.0 }
+    let output: Vec<f64> = []
+    for i in 0..(args.len()-2)/3 {
+        let j = 2+i*3
+        let half = args[j+2]
+        let distance = start+args[j]+half
+        if segments.len() == 0 || distance < 0.0 || distance > total {
+            output.push(0.0)
+            output.push(0.0)
+            // atan2 only emits [-180,180]. Mark an omitted glyph in the same stride.
+            output.push(360.0)
+            continue
+        }
+        let lo = 0u64
+        let hi = segments.len()-1
+        while lo < hi {
+            let mid = (lo+hi)/2
+            if segments[mid].distance < distance { lo = mid+1 } else { hi = mid }
+        }
+        let t = segments[lo].tangent
+        let origin = offset(segments[lo].end,t,distance-segments[lo].distance-half)
+        let at = offset(origin,normal(t),args[j+1])
+        output.push(at.x)
+        output.push(at.y)
+        output.push(t.y.atan2(t.x)*180.0/std.f64.PI)
+    }
+    move output
+}

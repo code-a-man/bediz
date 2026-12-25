@@ -1,0 +1,127 @@
+namespace bediz
+
+test "pattern rows match individual samples for partial alpha, shear and reflected tiles" {
+    for transform in [Matrix {}, Matrix { a: -2.0, d: 1.5, e: 1.25 },
+        Matrix { b: 0.5, c: -0.25, f: -4.5 }, Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0 },
+        Matrix { a: 1.23, d: 0.91 }, Matrix { a: 0.0 }] {
+        for smooth in [true, false] {
+            let src = Surface.new(6, 4)?
+            for y in 0..4i64 {
+                for x in 0..6i64 {
+                    src.put_pixel(x, y, 0x70406000+(x+6*y).to_u32()*0x0506030a)
+                }
+            }
+            let paint = Paint.pattern(move src, .Both, transform)
+            for width in [3i64, 8, 17, 51] {
+                let a = Canvas.new(57, 29)?
+                let b = Canvas.new(57, 29)?
+                a.fill_rect(0.0, 0.0, 57.0, 29.0, 0xe0a075ab)
+                b.fill_rect(0.0, 0.0, 57.0, 29.0, 0xe0a075ab)
+                a.set_image_smoothing(smooth)
+                b.set_image_smoothing(smooth)
+                a.translate(2.0, 1.0)
+                b.translate(2.0, 1.0)
+                a.set_global_alpha(0.7)
+                b.set_global_alpha(0.7)
+                a.fill_paint_rect(1.0, 1.0, width.to_f64(), 24.0, paint)
+                let path = Path.new()
+                path.rect(1.0, 1.0, width.to_f64(), 24.0)
+                b.fill_paint(path, paint, .NonZero)
+                assert a.surface.pixels == b.surface.pixels
+            }
+        }
+    }
+}
+
+test "pattern SIMD bilinear samples match scalar weights across seams and half ties" {
+    let tile = Surface.new(3, 2)?
+    for i in 0..6i64 {
+        tile.put_pixel(i%3, i/3, 0x10324060 + i.to_u32()*0x26130f1d)
+    }
+    for i in 0..1025i64 {
+        let u = (i-512).to_f64()/512.0
+        for j in [-1281i64,-769,-514,-256,-1,0,1,234,255,256,257,512,768,1280] {
+            let v = j.to_f64()/512.0
+            let expected = filtered(tile, u.rem_euclid(3.0), v.rem_euclid(2.0), .Both, true, true)
+            assert tile_bilinear(tile, u, v) == expected
+        }
+    }
+}
+
+test "decoded pattern SIMD matches scalar taps across seams and unaligned tails" {
+    let src = Surface.new(19, 7)?
+    for i in 0..133u64 {
+        src.pixels[i] = premul(0xb251c500 | ((i.to_u32()*37) & 255), 255)
+    }
+    let bg = 0x3c271d7fu32
+    for scale in [-0.053f64, 0.035, 0.083, 0.123] {
+        for n in [1u64, 3, 4, 7, 8, 9, 31, 127, 258] {
+            let taps: Vec<TileTap> = []
+            for i in 0..n { taps.push(tile_tap(i.to_f64()*scale-0.02, 19)) }
+            let runs = tile_runs(taps, 19)
+            for v in [-0.002f64, 0.4, 0.95] {
+                let y = tile_tap(v, 7)
+                let dst = [bg;260]
+                tile_span(src.pixels, taps, runs, y, 19, mut dst[1..n+1])
+                assert dst[0] == bg && dst[n+1] == bg
+                for i in 0..n {
+                    assert dst[i+1] == composite(tile_mix(src.pixels, taps[i], y, 19), bg, .SourceOver)
+                }
+            }
+        }
+    }
+}
+
+test "affine pattern sampling matches scalar coordinates at wraps and span boundaries" {
+    let src = Surface.new(19, 7)?
+    for i in 0..133u64 {
+        src.pixels[i] = premul((i.to_u32()*32123873) ^ 0xaf10924b, 255)
+    }
+    let pixels = src.pixels.view_of()
+    let packed = packed_tiles(src)
+    let bg = 0x3c271d7fu32
+    for a in [-0.175f32, 0.003, 0.065, 0.19] {
+        let m = PatternMap { a, b: -a*0.4f32, c: -0.017, d: 0.134, e: -0.32, f: -1.2, fixed: true }
+        for n in [1u64, 3, 4, 5, 7, 8, 9, 63, 64, 65, 129, 258] {
+            for over in [false, true] {
+                let dst = [bg;260]
+                let direct = [bg;260]
+                affine_tiles(src, packed, m, 3, 4.5, mut dst[1..n+1], over)
+                affine_tiles(src, [], m, 3, 4.5, mut direct[1..n+1], over)
+                assert dst[0] == bg && dst[n+1] == bg
+                assert direct[0] == bg && direct[n+1] == bg
+                for i in 0..n {
+                    let px = (3+i-i%64).to_f32()+0.5f32
+                    let u = (px*m.a+4.5f32*m.c+m.e).to_f64()
+                    let v = (px*m.b+4.5f32*m.d+m.f).to_f64()
+                    let dx = (i%64).to_f64()
+                    let x = tile_tap(u+dx*m.a.to_f64(), 19)
+                    let y = tile_tap(v+dx*m.b.to_f64(), 7)
+                    let color = tile_mix(pixels, x, y, 19)
+                    let expected = if over { composite(color,bg,.SourceOver) } else { color }
+                    assert dst[i+1] == expected && direct[i+1] == expected
+                }
+            }
+        }
+    }
+}
+
+test "packed pattern dot products preserve all 256 bilinear weight pairs" {
+    let src = Surface.new(2, 2)?
+    src.pixels[0] = 0xffffffff
+    src.pixels[1] = 0x00000000
+    src.pixels[2] = 0x8217718a
+    src.pixels[3] = 0xfa0917ff
+    let packed = packed_tiles(src)
+    let indices = std.simd.u32x4.from_array([0,1,2,3])
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let colors = std.simd.u32x4.to_array(packed_samples(packed,indices,word4(x),word4(y)))
+            for i in 0..4u64 {
+                let u = TileTap { lo: i%2, hi: 1-i%2, weight: x.to_u64() }
+                let v = TileTap { lo: i/2, hi: 1-i/2, weight: y.to_u64() }
+                assert colors[i] == tile_mix(src.pixels,u,v,2)
+            }
+        }
+    }
+}

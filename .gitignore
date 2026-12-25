@@ -1,0 +1,17 @@
+.DS_Store
+.blood/
+.build/
+node_modules/
+/others/
+/out/
+/packages/bediz/dist/
+
+*.tgz
+*.tsbuildinfo
+npm-debug.log*
+
+.env
+.env.*
+!.env.example
+*.pem
+*.key

@@ -1,0 +1,206 @@
+namespace bediz
+
+// CFF 1 offsets are relative to the CFF table. INDEX offsets are one-based
+// relative to the data immediately following the offset array.
+@derive(Copy)
+priv struct CffIndex { count: u64 = 0, offsets: u64 = 0, width: u64 = 0, data: u64 = 0 }
+
+priv struct Cff {
+    table: Table = Table {}
+    chars: CffIndex = CffIndex {}
+    globals: CffIndex = CffIndex {}
+    locals: Vec<CffIndex>
+    select: u64 = 0
+}
+
+priv fn cff_offset(b: [u8], index: CffIndex, i: u64) -> u64 fails { FontError } {
+    let pos = index.offsets+i*index.width
+    let v = 0u64
+    for j in 0..index.width { v = (v << 8) | b[pos+j].to_u64() }
+    if v == 0 || index.data+v-1 > b.len() { fail FontError.Malformed }
+    index.data+v-1
+}
+
+priv fn cff_index(b: [u8], mut pos: u64) -> CffIndex fails { FontError } {
+    let count = word(b,pos)?
+    pos += 2
+    if count == 0 { return CffIndex {} }
+    let width = octet(b,pos)?.to_u64()
+    let data = pos+1+(count+1)*width
+    if width < 1 || width > 4 || data > b.len() { fail FontError.Malformed }
+    let index = CffIndex { count, offsets: pos+1, width, data }
+    if cff_offset(b,index,0)? != data { fail FontError.Malformed }
+    pos = cff_offset(b,index,count)?
+    index
+}
+
+priv fn cff_item(b: [u8], index: CffIndex, i: u64) -> Table fails { FontError } {
+    if i >= index.count { fail FontError.Malformed }
+    let start = cff_offset(b,index,i)?
+    let end = cff_offset(b,index,i+1)?
+    if end < start || end > cff_offset(b,index,index.count)? { fail FontError.Malformed }
+    Table { start, end }
+}
+
+priv fn cff_number(b: [u8], mut pos: u64, op: u8) -> f64 fails { FontError } {
+    if op == 28 {
+        pos += 2
+        return signed_word(b,pos-2)?.to_f64()
+    }
+    if op == 29 || op == 255 {
+        pos += 4
+        let raw = dword(b,pos-4)?.to_i64()
+        let value = if raw >= 2147483648 { raw-4294967296 } else { raw }
+        return if op == 255 { value.to_f64()/65536.0 } else { value.to_f64() }
+    }
+    if op == 30 {
+        let digits: Vec<u8> = []
+        while digits.len() < 64 {
+            let byte = octet(b,pos)?
+            pos += 1
+            for v in [byte >> 4,byte & 15] {
+                if v == 15 {
+                    let .Ok(x) = try std.num.parse_f64_bytes(digits.view_of()) else { fail FontError.Malformed }
+                    if !x.is_finite() { fail FontError.Malformed }
+                    return x
+                }
+                if v <= 9 { digits.push(48+v) }
+                else if v == 10 { digits.push(46) }
+                else if v == 11 { digits.push(69) }
+                else if v == 12 { digits.push_bytes(b"E-") }
+                else if v == 14 { digits.push(45) }
+                else { fail FontError.Malformed }
+            }
+        }
+        fail FontError.Limit
+    }
+    if op < 32 { fail FontError.Malformed }
+    if op < 247 { return op.to_f64()-139.0 }
+    let low = octet(b,pos)?.to_f64()
+    pos += 1
+    if op <= 250 { (op.to_f64()-247.0)*256.0+low+108.0 }
+    else { -(op.to_f64()-251.0)*256.0-low-108.0 }
+}
+
+@derive(Copy)
+priv struct CffDict {
+    chars: u64 = 0, private_at: u64 = 0, size: u64 = 0, subrs: u64 = 0, array: u64 = 0, select: u64 = 0
+}
+
+priv fn cff_uint(v: f64) -> u64 fails { FontError } {
+    if v < 0.0 || v > 4294967295.0 || v != v.floor() { fail FontError.Malformed }
+    v.to_u64()
+}
+
+priv fn cff_dict(b: [u8], units: u64) -> CffDict fails { FontError } {
+    let result = CffDict {}
+    let pos = 0u64
+    let args = [0.0f64;48]
+    let n = 0u64
+    while pos < b.len() {
+        let op = b[pos]
+        pos += 1
+        if op >= 28 {
+            if op == 255 || n == 48 { fail FontError.Malformed }
+            args[n] = cff_number(b,mut pos,op)?
+            n += 1
+            continue
+        }
+        if op == 12 {
+            let key = octet(b,pos)?
+            pos += 1
+            if key == 6 && (n != 1 || args[0] != 2.0) { fail FontError.Unsupported }
+            if key == 7 {
+                // OpenType coordinates already use the head table's em.
+                let factor = units.to_f64()
+                if n != 6 || (args[0]*factor-1.0).abs() > 0.00001 || (args[3]*factor-1.0).abs() > 0.00001 ||
+                    args[1] != 0.0 || args[2] != 0.0 || args[4] != 0.0 || args[5] != 0.0 { fail FontError.Unsupported }
+            }
+            if key == 36 || key == 37 {
+                if n != 1 { fail FontError.Malformed }
+                if key == 36 { result.array = cff_uint(args[0])? }
+                else { result.select = cff_uint(args[0])? }
+            }
+        } else if op == 17 || op == 19 {
+            if n != 1 { fail FontError.Malformed }
+            if op == 17 { result.chars = cff_uint(args[0])? }
+            else { result.subrs = cff_uint(args[0])? }
+        } else if op == 18 {
+            if n != 2 { fail FontError.Malformed }
+            result.size = cff_uint(args[0])?
+            result.private_at = cff_uint(args[1])?
+        }
+        n = 0
+    }
+    if n != 0 { fail FontError.Malformed }
+    result
+}
+
+priv fn cff_locals(b: [u8], dict: CffDict) -> CffIndex fails { FontError } {
+    let end = dict.private_at+dict.size
+    if end > b.len() { fail FontError.Malformed }
+    let subrs = cff_dict(b[dict.private_at..end],1)?.subrs
+    if subrs == 0 { return CffIndex {} }
+    let pos = dict.private_at+subrs
+    cff_index(b,mut pos)?
+}
+
+priv fn cff_info(b: [u8], table: Table, glyphs: u64, units: u64) -> Cff fails { FontError } {
+    if b.len() < 4 || b[0] != 1 || b[2] < 4 || b[3] == 0 || b[3] > 4 { fail FontError.Malformed }
+    let pos = b[2].to_u64()
+    let names = cff_index(b,mut pos)?
+    let dicts = cff_index(b,mut pos)?
+    if names.count != 1 || dicts.count != 1 { fail FontError.Unsupported }
+    let r = cff_item(b,dicts,0)?
+    let top = cff_dict(b[r.start..r.end],units)?
+    let _ = cff_index(b,mut pos)? // String INDEX
+    let globals = cff_index(b,mut pos)?
+    if top.chars < pos { fail FontError.Malformed }
+    pos = top.chars
+    let chars = cff_index(b,mut pos)?
+    if chars.count != glyphs { fail FontError.Malformed }
+    let locals: Vec<CffIndex> = []
+    let select = top.select
+    if top.array == 0 && select == 0 {
+        locals.push(cff_locals(b,top)?)
+    } else {
+        if top.array == 0 || select == 0 { fail FontError.Malformed }
+        pos = top.array
+        let array = cff_index(b,mut pos)?
+        if array.count == 0 || array.count > 256 { fail FontError.Malformed }
+        for i in 0..array.count {
+            let fd = cff_item(b,array,i)?
+            locals.push(cff_locals(b,cff_dict(b[fd.start..fd.end],1)?)?)
+        }
+        let format = octet(b,select)?
+        if format == 0 {
+            if select+1+glyphs > b.len() { fail FontError.Malformed }
+        } else if format == 3 {
+            let n = word(b,select+1)?
+            if n == 0 || word(b,select+3)? != 0 || word(b,select+3+3*n)? != glyphs { fail FontError.Malformed }
+            for i in 0..n {
+                let start = select+3+3*i
+                if word(b,start)? >= word(b,start+3)? || b[start+2].to_u64() >= array.count { fail FontError.Malformed }
+            }
+        } else { fail FontError.Unsupported }
+    }
+    Cff { table, chars, globals, locals: move locals, select }
+}
+
+priv fn cff_local(b: [u8], c: Cff, id: u64) -> CffIndex fails { FontError } {
+    if c.select == 0 { return c.locals[0] }
+    let fd = 0u64
+    if b[c.select] == 0 { fd = b[c.select+1+id].to_u64() }
+    else {
+        let first = c.select+3
+        let lo = 0u64
+        let hi = word(b,c.select+1)?
+        while lo+1 < hi {
+            let mid = (lo+hi)/2
+            if word(b,first+3*mid)? <= id { lo = mid } else { hi = mid }
+        }
+        fd = b[first+3*lo+2].to_u64()
+    }
+    if fd >= c.locals.len() { fail FontError.Malformed }
+    c.locals[fd]
+}

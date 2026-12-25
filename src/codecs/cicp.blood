@@ -1,0 +1,52 @@
+namespace bediz
+
+// ITU-T H.273 transfer characteristics. Decode into linear light before
+// changing primaries. The existing raster transfer functions handle sRGB.
+priv fn cicp_linear(byte: u32, transfer: u32) -> f32 {
+    let v = unit(byte)
+    if byte == 0 { return 0.0 }
+    match transfer {
+        4 => transfer_pow(v,2.2f32),
+        5 => transfer_pow(v,2.8f32),
+        7 => if v <= 0.0912863389f32 { v*0.25f32 }
+            else { transfer_pow(std.f32.fma(v,0.899626672f32,0.100373324f32),2.22222233f32) },
+        8 => v,
+        17 => transfer_pow(v*1.03408051f32,2.6f32),
+        _ => linear_channel(v),
+    }
+}
+
+// Straight RGBA8. A transfer-only conversion needs one byte lookup per
+// channel. Primaries 22 also need a linear-light matrix (D50 to sRGB).
+pub fn cicp_to_srgb(mut rgba: [u8], primaries: u32, transfer: u32) {
+    if primaries != 22 {
+        if !(transfer == 4 || transfer == 5 || transfer == 7 || transfer == 8 || transfer == 17) { return }
+        let lut = [0u8;256]
+        for i in 0..256u64 { lut[i] = encoded_channel(cicp_linear(i.to_u32(),transfer),1.0).to_u8() }
+        for p in 0..rgba.len()/4 {
+            for c in 0..3u64 {
+                let i = p*4+c
+                rgba[i] = lut[rgba[i].to_u64()]
+            }
+        }
+        return
+    }
+
+    let m = [1.02513921f32,-0.0267267115f32,0.00129284605f32,
+             0.0194139779f32,0.948114872f32,0.0325916819f32,
+            -0.00175504969f32,-0.00143034477f32,1.00334489f32]
+    let lut = [0.0f32;256]
+    for i in 0..256u64 { lut[i] = cicp_linear(i.to_u32(),transfer) }
+    let at = 0u64
+    while at+16 <= rgba.len() {
+        let a = std.simd.u32x4.load(rgba,at) >> word4(24)
+        let pixels = map_four(m,linear_four(rgba,at,lut),linear_four(rgba,at+1,lut),linear_four(rgba,at+2,lut))
+        store_rgba((pixels & word4(0xffffff00)) | a,mut rgba,at)
+        at += 16
+    }
+    while at+4 <= rgba.len() {
+        let pixel = mapped_rgb(m,lut[rgba[at].to_u64()],lut[rgba[at+1].to_u64()],lut[rgba[at+2].to_u64()],1.0)
+        std.bytes.store_u32_le_slice(mut rgba,at,(pixel | rgba[at+3].to_u32()).swap_bytes())
+        at += 4
+    }
+}

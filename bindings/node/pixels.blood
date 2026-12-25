@@ -1,0 +1,110 @@
+namespace addon
+
+priv fn pixel_result(env: Handle, move pixels: Vec<u32>, mut result: u64) needs { Node } fails { Invalid } {
+    if Node.pixel_buffer(env,pixels.len()*4,pixels,.None,mut result) != 0 { fail Invalid {} }
+}
+
+priv fn image_data(input: Inputs, a: [f64]) -> bediz.ImageData needs { Node } fails { Invalid, bediz.ImageDataError } {
+    let data = asset(input, a[0].to_u32())?
+    bediz.ImageData.from_rgba(a[1].to_u32(), a[2].to_u32(), move data)?
+}
+
+priv fn rgba_address(input: Inputs, a: [f64]) -> u64 needs { Node } fails { Invalid } {
+    let v = 0u64
+    if Node.element(input.env,input.resources,input.base+a[0].to_u32(),mut v) != 0 { fail Invalid {} }
+    let (addr,n) = buffer_info(input.env,Handle { raw: v })?
+    let w = a[1].to_u32()
+    let h = a[2].to_u32()
+    if n%4 != 0 || w.to_u64()*h.to_u64() != n/4 { fail Invalid {} }
+    addr
+}
+
+// Node owns this buffer until return. Both callers read synchronously with
+// no JS calls, and request only the remaining bytes for the partial block.
+@inline(always)
+priv fn rgba_block(addr: u64, count: u64) -> [u8;32] needs { Node, std.Unsafe } {
+    if count == 32 { return std.ffi.Ptr.from_raw<[u8;32]>(addr).read() }
+    let bytes = [0u8;32]
+    let _ = Node.copy(mut bytes,addr,count)
+    bytes
+}
+
+priv fn image_surface(input: Inputs, a: [f64]) -> bediz.Surface needs { Node, std.Unsafe } fails { Invalid, image.Error } {
+    let addr = rgba_address(input,a)?
+    bediz.Surface.read_rgba_blocks(a[1].to_u32(),a[2].to_u32(),{ offset,count => rgba_block(addr+offset,count) })?
+}
+
+// Only an initial, non-overlapping run can copy translucent sprites
+// without reading the destination. Validate the whole run before writing.
+priv fn initial_sprites(mut c: bediz.Canvas, src: bediz.Surface, a: [f64], width: u32, height: u32) -> bool {
+    let w = src.width().to_f64()
+    let h = src.height().to_f64()
+    if a[3] != 0.0 || a[4] != 0.0 || a[5] != w || a[6] != h { return false }
+    let right = 0.0f64
+    let bottom = 0.0f64
+    let i = 8u64
+    while i < a.len() {
+        let x = a[i]
+        let y = a[i+1]
+        if a[i+2] != w || a[i+3] != h || x != x.floor() || y != y.floor() || x < 0.0 || y < 0.0 ||
+            x+w > width.to_f64() || y+h > height.to_f64() || (x < right && y < bottom) { return false }
+        right = std.num.max(right,x+w)
+        bottom = std.num.max(bottom,y+h)
+        i += 4
+    }
+    i = 8
+    while i < a.len() {
+        c.put_surface(src,a[i].to_u32(),a[i+1].to_u32())
+        i += 4
+    }
+    true
+}
+
+priv fn draw_images(mut c: bediz.Canvas, src: bediz.Surface, a: [f64]) {
+    let from = bediz.ImageRect { x: a[3], y: a[4], w: a[5], h: a[6] }
+    let run = a.len() > 12
+    let q = if run { a[7] } else if a.len() == 12 { a[11] } else { 0.0 }
+    let quality = if q == 4.0 { bediz.ImageQuality.Mitchell }
+        else if q == 3.0 { bediz.ImageQuality.NearestMip }
+        else if q == 2.0 { bediz.ImageQuality.High }
+        else if q == 1.0 { bediz.ImageQuality.Medium } else { bediz.ImageQuality.CanvasLow }
+    let i = if run { 8u64 } else { 7u64 }
+    while i+4 <= a.len() {
+        let to = bediz.ImageRect { x: a[i], y: a[i+1], w: a[i+2], h: a[i+3] }
+        c.draw_sampled_rect(src,from,to,quality)
+        i += 4
+    }
+}
+
+// Opaque, unmodified RGBA needs neither premultiplication nor a canvas.
+// The caller still receives an independent, writable Node buffer.
+priv fn direct_read(req: Request, input: Inputs, mut result: u64) -> bool needs { Node, std.Unsafe } fails { Invalid } {
+    if req.commands.len() != 2 || req.commands[0].op != "putImageData" || req.commands[1].op != "read" { return false }
+    let a = req.commands[0].args.view_of()
+    let b = req.commands[1].args.view_of()
+    if a.len() != 9 || b.len() != 4 || a[1] != req.w.to_f64() || a[2] != req.h.to_f64() ||
+       a[3] != 0.0 || a[4] != 0.0 || a[5] != 0.0 || a[6] != 0.0 || a[7] != a[1] || a[8] != a[2] ||
+       b[0] != 0.0 || b[1] != 0.0 || b[2] != a[1] || b[3] != a[2] { return false }
+    let n = req.w.to_u64()*req.h.to_u64()
+    if n == 0 || n > 32000000 { return false }
+    let addr = rgba_address(input,a)?
+    if !opaque_rgba(addr,n) { return false }
+    if Node.codec_buffer(input.env,n*4,addr,.None,mut result) != 0 { fail Invalid {} }
+    true
+}
+
+priv fn opaque_rgba(addr: u64, n: u64) -> bool needs { Node, std.Unsafe } {
+    let alpha = std.simd.u32x4.splat(0xff000000)
+    let i = 0u64
+    while i+8 <= n {
+        let bytes = rgba_block(addr+i*4,32)
+        let v = std.simd.u32x4.load(bytes,0) & std.simd.u32x4.load(bytes,16)
+        if ((v & alpha) != alpha).bitmask() != 0 { return false }
+        i += 8
+    }
+    if i < n {
+        let tail = rgba_block(addr+i*4,(n-i)*4)
+        for j in 0..(n-i) { if tail[j*4+3] != 255 { return false } }
+    }
+    true
+}

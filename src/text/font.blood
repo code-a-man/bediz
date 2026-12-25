@@ -1,0 +1,394 @@
+namespace bediz
+
+@derive(Copy, Eq)
+pub enum FontError { Malformed, Unsupported, Limit }
+
+@derive(Copy)
+priv struct Table { start: u64 = 0, end: u64 = 0 }
+
+pub struct Font {
+    priv bytes: Vec<u8>
+    priv units: u64
+    priv ascent: i64
+    priv descent: i64
+    priv hhea_ascent: i64
+    priv hhea_descent: i64
+    priv typo_ascent: i64
+    priv typo_descent: i64
+    priv os2: Table
+    priv fvar: Table
+    priv avar: Table
+    priv gvar: Table
+    priv gsub: Table = Table {}
+    priv gdef: Table
+    priv substitutions: Table
+    priv instance: Table
+    priv instance_ink: Table
+    priv coords: Vec<f64> = []
+    priv name: Table
+    priv spacing: TextSpacing = TextSpacing {}
+    priv cmap: Table
+    priv cff: Cff
+    priv glyf: Table
+    priv gpos: Table
+    priv legacy: Table
+    priv ligatures: Vec<Table> = []
+    priv pairs: Vec<u64>
+    priv kern: Vec<u64>
+    priv glyphs: u64
+    priv loca: Table
+    priv long_offsets: bool
+    priv hmtx: Table
+    priv metrics: u64
+}
+
+// Each reader sees only its own table (or glyph), never the whole font.
+priv fn word(b: [u8], at: u64) -> u64 fails { FontError } {
+    if at+2 > b.len() { fail FontError.Malformed }
+    std.bytes.load_u16_be(b, at).to_u64()
+}
+
+priv fn dword(b: [u8], at: u64) -> u64 fails { FontError } {
+    if at+4 > b.len() { fail FontError.Malformed }
+    std.bytes.load_u32_be(b, at).to_u64()
+}
+
+priv fn signed_word(b: [u8], at: u64) -> i64 fails { FontError } {
+    let v = word(b, at)?.to_i64()
+    if v >= 32768 { v-65536 } else { v }
+}
+
+priv fn unicode_map(b: [u8], base: u64) -> Table fails { FontError } {
+    let count = word(b, 2)?
+    let result = Table {}
+    for i in 0..count {
+        let rec = 4+8*i
+        let platform = word(b, rec)?
+        let encoding = word(b, rec+2)?
+        let off = dword(b, rec+4)?
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let format = word(b, off)?
+        if format != 4 && format != 12 { continue }
+        let size = if format == 4 { word(b, off+2)? } else { dword(b, off+4)? }
+        if off+size > b.len() || size < 16 { fail FontError.Malformed }
+        if format == 12 {
+            if 16+12*dword(b, off+12)? > size { fail FontError.Malformed }
+        } else {
+            let twice = word(b, off+6)?
+            if twice == 0 || twice%2 != 0 || 16+4*twice > size { fail FontError.Malformed }
+        }
+        result = Table { start: base+off, end: base+off+size }
+        if format == 12 { break }
+    }
+    if result.end == 0 { fail FontError.Unsupported }
+    result
+}
+
+pub fn Font.parse(move bytes: Vec<u8>) -> Font fails { FontError } {
+    let f = font_tables(move bytes)?
+    if f.cff.table.end != 0 {
+        let b = f.bytes.view_of()[f.cff.table.start..f.cff.table.end]
+        for i in 0..f.glyphs {
+            let _ = cff_item(b,f.cff.chars,i)?
+            let _ = cff_local(b,f.cff,i)?
+        }
+        return move f
+    }
+    let loc = f.bytes.view_of()[f.loca.start..f.loca.end]
+    let prev = 0u64
+    for i in 0..f.glyphs+1 {
+        let off = glyph_offset(loc, i, f.long_offsets)
+        if off > f.glyf.end-f.glyf.start || off < prev { fail FontError.Malformed }
+        prev = off
+    }
+    move f
+}
+
+// Registration checks the full loca table. Replay checks offsets on
+// demand in glyph_range, including each component of a composite glyph.
+pub fn Font.for_drawing(move bytes: Vec<u8>) -> Font fails { FontError } {
+    font_tables(move bytes)?
+}
+
+priv fn font_tables(move bytes: Vec<u8>, measuring: bool = false) -> Font fails { FontError } {
+    let b = bytes.view_of()
+    let version = dword(b,0)?
+    if version != 0x00010000 && version != 0x4f54544f && !(measuring && version == METRIC_VERSION) { fail FontError.Unsupported }
+    let count = word(b, 4)?
+    let head = Table {}
+    let maxp = Table {}
+    let hhea = Table {}
+    let os2 = Table {}
+    let fvar = Table {}
+    let avar = Table {}
+    let gvar = Table {}
+    let gsub = Table {}
+    let gdef = Table {}
+    let substitutions = Table {}
+    let instance = Table {}
+    let instance_ink = Table {}
+    let name = Table {}
+    let hmtx = Table {}
+    let cmap = Table {}
+    let loca = Table {}
+    let compact = Table {}
+    let glyf = Table {}
+    let legacy = Table {}
+    let morx = Table {}
+    let gpos = Table {}
+    for i in 0..count {
+        let at = 12+16*i
+        let tag = dword(b, at)?
+        let start = dword(b, at+8)?
+        let end = start+dword(b, at+12)?
+        if end > b.len() { fail FontError.Malformed }
+        let t = Table { start, end }
+        if tag == 0x66766172 { fvar = t }
+        if tag == 0x61766172 { avar = t }
+        if tag == 0x67766172 { gvar = t }
+        if tag == 0x47535542 { gsub = t }
+        if tag == 0x47444546 { gdef = t }
+        if tag == 0x42445342 { substitutions = t }
+        if tag == 0x42444258 { instance_ink = t }
+        if tag == 0x42444156 { instance = t }
+        if tag == 0x6e616d65 { name = t }
+        if tag == 0x68656164 { head = t }
+        if tag == 0x6d617870 { maxp = t }
+        if tag == 0x4f532f32 { os2 = t }
+        if tag == 0x68686561 { hhea = t }
+        if tag == 0x686d7478 { hmtx = t }
+        if tag == 0x636d6170 { cmap = t }
+        if tag == 0x6c6f6361 { loca = t }
+        if tag == 0x6d6f7278 { morx = t }
+        if tag == 0x6b65726e { legacy = t }
+        if tag == 0x47504f53 { gpos = t }
+        if tag == 0x43464620 { compact = t }
+        if tag == 0x676c7966 { glyf = t }
+    }
+    let units = word(b[head.start..head.end], 18)?
+    let long = word(b[head.start..head.end], 50)?
+    let n = word(b[maxp.start..maxp.end], 4)?
+    let horizontal = b[hhea.start..hhea.end]
+    let metrics = word(horizontal, 34)?
+    let ascent = signed_word(horizontal, 4)?
+    let descent = -signed_word(horizontal, 6)?
+    let hhea_ascent = ascent
+    let hhea_descent = descent
+    let typo_ascent = ascent
+    let typo_descent = descent
+    let os = b[os2.start..os2.end]
+    if os.len() >= 72 {
+        let top = signed_word(os, 68)?
+        let bottom = -signed_word(os, 70)?
+        if top > 0 && bottom >= 0 {
+            typo_ascent = top
+            typo_descent = bottom
+            // USE_TYPO_METRICS requests the OS/2 values for line layout too.
+            if (word(os, 62)? & 128) != 0 { ascent = top; descent = bottom }
+        }
+    }
+    if units < 16 || units > 16384 || long > 1 || metrics == 0 || metrics > n {
+        fail FontError.Malformed
+    }
+    if substitutions.end != 0 && substitutions.end-substitutions.start != n*2 { fail FontError.Malformed }
+    // Internal BDAV records hold 16.16 advances followed by normalized axes.
+    if instance_ink.end != 0 && instance_ink.end-instance_ink.start != 16*n { fail FontError.Malformed }
+    if instance.end != 0 && (instance.end-instance.start < 4*n || instance.end-instance.start > 4*n+64 ||
+        (instance.end-instance.start)%2 != 0) { fail FontError.Malformed }
+    let map = unicode_map(b[cmap.start..cmap.end], cmap.start)?
+    let loc = b[loca.start..loca.end]
+    let widths = b[hmtx.start..hmtx.end]
+    if widths.len() < 4*metrics+2*(n-metrics) { fail FontError.Malformed }
+    let long_offsets = long == 1
+    let cff = if version == 0x4f54544f {
+        if compact.end == 0 { fail FontError.Unsupported }
+        cff_info(b[compact.start..compact.end],compact,n,units)?
+    } else {
+        if glyf.end == 0 || loc.len() < (n+1)*(if long_offsets { 4u64 } else { 2u64 }) { fail FontError.Malformed }
+        Cff { locals: [] }
+    }
+    let kern = kern_lookups(b[gpos.start..gpos.end])?
+    let ligatures = apple_ligatures(b,morx)?
+    let pairs = if kern.len() == 0 { legacy_pairs(b[legacy.start..legacy.end]) } else { [] }
+    Font {
+        legacy, ligatures: move ligatures, pairs: move pairs, bytes: move bytes, units, ascent, descent, hhea_ascent, hhea_descent, typo_ascent, typo_descent,
+        cmap: map, cff: move cff, glyf, gpos, os2, fvar, avar, gvar, gsub, gdef, instance, instance_ink, substitutions, name, kern: move kern, glyphs: n, loca, long_offsets, hmtx, metrics
+    }
+}
+
+// OpenType OS/2 weight and width classes, then upright/italic/oblique.
+pub fn Font.style_classes(f: Font) -> (u16,u8,u8) {
+    let b = f.bytes.view_of()[f.os2.start..f.os2.end]
+    if b.len() < 8 { return (400,5,0) }
+    let weight = std.bytes.load_u16_be(b,4)
+    let width = std.bytes.load_u16_be(b,6)
+    let flags = if b.len() >= 64 { std.bytes.load_u16_be(b,62) } else { 0u16 }
+    if weight == 0 || weight > 1000 { weight = 400 }
+    if width == 0 || width > 9 { width = 5 }
+    (weight,width.to_u8(),if flags&1 != 0 { 1u8 } else if flags&512 != 0 { 2u8 } else { 0u8 })
+}
+
+@derive(Copy)
+pub struct FontAxis {
+    tag: u32
+    min: f64
+    def: f64
+    max: f64
+    hidden: bool
+}
+
+priv fn fixed_16_16(b: [u8], pos: u64) -> f64 {
+    let raw = std.bytes.load_u32_be(b,pos).to_i64()
+    if raw >= 2147483648 { raw -= 4294967296 }
+    raw.to_f64()/65536.0
+}
+
+priv fn read_axes(b: [u8]) -> Vec<FontAxis> fails { FontError } {
+    if b.len() == 0 { return [] }
+    if b.len() < 16 || word(b,0)? != 1 { fail FontError.Malformed }
+    let start = word(b,4)?
+    let count = word(b,8)?
+    let stride = word(b,10)?
+    if start < 16 || stride < 20 || start+count*stride > b.len() { fail FontError.Malformed }
+    let result: Vec<FontAxis> = []
+    for i in 0..count {
+        let at = start+i*stride
+        let lo = fixed_16_16(b,at+4)
+        let mid = fixed_16_16(b,at+8)
+        let hi = fixed_16_16(b,at+12)
+        if lo > mid || mid > hi { fail FontError.Malformed }
+        result.push(FontAxis { tag: std.bytes.load_u32_be(b,at), min: lo, def: mid, max: hi,
+            hidden: (std.bytes.load_u16_be(b,at+16)&1) != 0 })
+    }
+    move result
+}
+
+pub fn Font.variation_axes(f: Font) -> Vec<FontAxis> fails { FontError } {
+    read_axes(f.bytes.view_of()[f.fvar.start..f.fvar.end])?
+}
+
+// Unicode family names in the TrueType name table are stored as UTF-16BE.
+// Prefer a typographic family (16), then a legacy family (1).
+pub fn Font.family_utf16be(f: Font) -> Vec<u8> {
+    let b = f.bytes.view_of()[f.name.start..f.name.end]
+    if b.len() < 6 { return [] }
+    let count = std.bytes.load_u16_be(b, 2).to_u64()
+    let base = std.bytes.load_u16_be(b, 4).to_u64()
+    if base < 6+12*count || base > b.len() { return [] }
+    let best = 0u64
+    let first = 0u64
+    let last = 0u64
+    for i in 0..count {
+        let at = 6+i*12
+        let platform = std.bytes.load_u16_be(b, at)
+        let encoding = std.bytes.load_u16_be(b, at+2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let id = std.bytes.load_u16_be(b, at+6)
+        if id != 1 && id != 16 { continue }
+        let size = std.bytes.load_u16_be(b, at+8).to_u64()
+        let start = base+std.bytes.load_u16_be(b, at+10).to_u64()
+        if size == 0 || size%2 != 0 || start+size > b.len() { continue }
+        let score = id.to_u64()
+        if std.bytes.load_u16_be(b, at+4) == 0x409 { score += 1 }
+        if score > best {
+            first = start
+            last = start+size
+            best = score
+        }
+    }
+    let out = Vec.with_capacity_u8(last-first)
+    out.push_bytes(b[first..last])
+    out
+}
+
+priv fn cmap_index(b: [u8], code: u64) -> u64 fails { FontError } {
+    let wide = word(b, 0)? == 12
+    if !wide && code > 65535 { return 0 }
+    let n = if wide { dword(b, 12)? } else { word(b, 6)?/2 }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let last = if wide { dword(b, 20+mid*12)? } else { word(b, 14+mid*2)? }
+        if last < code { lo = mid+1 } else { hi = mid }
+    }
+    if lo == n { return 0 }
+    if wide {
+        let first = dword(b, 16+lo*12)?
+        if code < first { return 0 }
+        return dword(b, 24+lo*12)? + (code-first)
+    }
+    let start = 16+2*n+2*lo
+    let first = word(b, start)?
+    if code < first { return 0 }
+    let delta = word(b, start+2*n)?
+    let at = start+4*n
+    let offset = word(b, at)?
+    if offset == 0 { return (code+delta)%65536 }
+    let raw = word(b, at+offset+2*(code-first))?
+    if raw == 0 { 0 } else { (raw+delta)%65536 }
+}
+
+pub fn Font.glyph_id(f: Font, code: u32) -> u64 fails { FontError } {
+    let glyph = cmap_index(f.bytes.view_of()[f.cmap.start..f.cmap.end], code.to_u64())?
+    if glyph >= f.glyphs { fail FontError.Malformed }
+    if f.substitutions.end != 0 {
+        glyph = word(f.bytes.view_of(),f.substitutions.start+2*glyph)?
+        if glyph >= f.glyphs { fail FontError.Malformed }
+    }
+    glyph
+}
+
+// Keep the validated loca and hmtx tables in the original font buffer.
+// Expanding every offset and advance is expensive for short strings.
+@inline
+priv fn glyph_offset(loc: [u8], i: u64, long: bool) -> u64 {
+    if long { std.bytes.load_u32_be(loc, i*4).to_u64() }
+    else { 2*std.bytes.load_u16_be(loc, i*2).to_u64() }
+}
+
+priv fn glyph_range(f: Font, id: u64) -> Table fails { FontError } {
+    if id >= f.glyphs || f.cff.table.end != 0 { fail FontError.Malformed }
+    let loc = f.bytes.view_of()[f.loca.start..f.loca.end]
+    let start = f.glyf.start+glyph_offset(loc, id, f.long_offsets)
+    let end = f.glyf.start+glyph_offset(loc, id+1, f.long_offsets)
+    if start > end || end > f.glyf.end { fail FontError.Malformed }
+    Table { start, end }
+}
+
+priv fn advance(f: Font, id: u64) -> f64 {
+    if f.instance.end != 0 {
+        let width = std.bytes.load_u32_be(f.bytes.view_of(),f.instance.start+4*id).to_f64()/65536.0
+        // Fontations rounds variable advances in design units before scaling.
+        return if std.os.target() is .Linux { width.round() } else { width }
+    }
+    let i = std.num.min(id, f.metrics-1)
+    std.bytes.load_u16_be(f.bytes.view_of(), f.hmtx.start+i*4).to_f64()
+}
+
+// A TTC references shared tables by absolute offset. Pack one face so the
+// resulting recording, glyph cache and worker only retain its own tables.
+pub fn collection_face(b: [u8], index: u64) -> Vec<u8> fails { FontError } {
+    if dword(b,0)? != 0x74746366 { fail FontError.Unsupported }
+    let count = dword(b,8)?
+    if index >= count || 12+count*4 > b.len() { fail FontError.Malformed }
+    let start = dword(b,12+4*index)?
+    let flavor = dword(b,start)?
+    if flavor != 0x00010000 && flavor != 0x4f54544f { fail FontError.Unsupported }
+    let n = word(b,start+4)?
+    let size = 12+16*n
+    if start+size > b.len() { fail FontError.Malformed }
+    let out = Vec.with_capacity_u8(size)
+    out.push_bytes(b[start..start+size])
+    for i in 0..n {
+        let pos = 20+16*i
+        let offset = dword(b,start+pos)?
+        let length = dword(b,start+pos+4)?
+        if offset+length > b.len() || out.len()+length > b.len() { fail FontError.Malformed }
+        let dst = out.len().to_u32()
+        std.bytes.store_u32_be_slice(mut out,pos,dst)
+        out.push_bytes(b[offset..offset+length])
+        while out.len()%4 != 0 { out.push(0) }
+    }
+    move out
+}

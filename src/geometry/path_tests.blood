@@ -1,0 +1,242 @@
+namespace bediz
+
+test "path extent ignores isolated moves but includes controls and complete arcs" {
+    let p = Path.new()
+    assert !p.has_extent()
+    p.move_to(1.0, 2.0)
+    p.line_to(1.0, 2.0)
+    p.move_to(5.0, 6.0)
+    assert !p.has_extent()
+    p.line_to(5.0, 6.0)
+    assert p.has_extent()
+    let q = Path.new()
+    q.move_to(0.0, 0.0)
+    q.cubic_to(1.0, 1.0, 2.0, 0.0, 0.0, 0.0)
+    assert q.has_extent()
+    let ring = Path.new()
+    ring.circle(5.0, 6.0, 4.0)?
+    assert ring.has_extent()
+}
+
+test "analytic coverage retains a thin band between sample rows" {
+    let c = Canvas.new(3, 1)?
+    let p = Path.new()
+    p.rect(0.25, 0.0, 2.5, 0.02)
+    c.fill_path(p, 0xffffffff, .NonZero)
+    assert c.pixel(0, 0) == 0xffffff04
+    assert c.pixel(1, 0) == 0xffffff05
+    assert c.pixel(2, 0) == 0xffffff04
+}
+
+test "opposite winding halves share a fully covered pixel" {
+    let c = Canvas.new(1, 1)?
+    let p = Path.new()
+    p.rect(0.0, 0.0, 0.5, 1.0)
+    p.rect(1.0, 0.0, -0.5, 1.0)
+    c.fill_path(p, 0xff000080, .NonZero)
+    assert c.pixel(0, 0) == 0xff000080
+}
+
+test "crossing edges swap order inside the same pixel" {
+    let c = Canvas.new(1, 1)?
+    let p = Path.new()
+    p.move_to(0.0, 0.0)
+    p.line_to(1.0, 1.0)
+    p.line_to(0.0, 1.0)
+    p.line_to(1.0, 0.0)
+    c.fill_path(p, 0x00ff00ff, .EvenOdd)
+    assert c.pixel(0, 0) == 0x00ff0080
+}
+
+test "even odd and nonzero fill the same nested contours differently" {
+    let c = Canvas.new(8, 4)?
+    let p = Path.new()
+    p.rect(0.0, 0.0, 4.0, 4.0)
+    p.rect(1.0, 1.0, 2.0, 2.0)
+    c.fill_path(p, 0xffffffff, .EvenOdd)
+    c.translate(4.0, 0.0)
+    c.fill_path(p, 0xffffffff, .NonZero)
+    assert c.pixel(0, 0) == 0xffffffff && c.pixel(1, 1) == 0
+    assert c.pixel(4, 0) == 0xffffffff && c.pixel(5, 1) == 0xffffffff
+}
+
+test "clipping a triangle integrates sloped edges within fractional pixels" {
+    let c = Canvas.new(3, 2)?
+    c.clip_rect(0.5, 0.0, 2.0, 2.0)
+    let p = Path.new()
+    p.move_to(0.0, 0.0)
+    p.line_to(2.0, 0.0)
+    p.line_to(0.0, 2.0)
+    c.fill_path(p, 0xffffffff, .NonZero)
+    assert c.pixel(0, 0) == 0xffffff80
+    assert c.pixel(1, 0) == 0xffffff80
+    assert c.pixel(0, 1) == 0xffffff20
+    assert c.pixel(1, 1) == 0
+}
+
+test "a rectangle and its two triangle contours cover identical pixels" {
+    for k in 0..16u64 {
+        let a = Canvas.new(13, 5)?
+        let b = Canvas.new(13, 5)?
+        let x = k.to_f64()*0.25 - 1.0
+        let y = 0.125
+        let p = Path.new()
+        p.move_to(x, y)
+        p.line_to(x+8.0, y)
+        p.line_to(x, y+3.5)
+        p.move_to(x+8.0, y+3.5)
+        p.line_to(x, y+3.5)
+        p.line_to(x+8.0, y)
+        a.fill_rect(x, y, 8.0, 3.5, 0x4466ccff)
+        b.fill_path(p, 0x4466ccff, .NonZero)
+        for j in 0..5i64 {
+            for i in 0..13i64 { assert a.pixel(i, j) == b.pixel(i, j) }
+        }
+    }
+}
+
+test "packed mask spans match individual pixel areas for offset rows and gaps" {
+    for width in [1u32, 3, 4, 5, 8, 17, 128] {
+        let c = Canvas.new(width+3, 5)?
+        let p = Path.new()
+        p.rect(1.25, 0.25, width.to_f64(), 4.25)
+        p.rect(4.0, 1.0, 8.0, 2.0)
+        c.clip_path(p, .NonZero)
+        for y in 0..5u64 {
+            for x in 0..width.to_u64()+3 {
+                let h = if y == 0 { 0.75 } else if y == 4 { 0.5 } else { 1.0 }
+                let w = if x == 1 { 0.75 } else if x == width.to_u64()+1 { 0.25 }
+                    else if x > 1 && x <= width.to_u64() { 1.0 } else { 0.0 }
+                let box = x >= 4 && x < 12 && y >= 1 && y < 3
+                assert coverage(c.masks[0], x, y) == (if box { 255u32 } else { weight(w*h) })
+            }
+        }
+    }
+}
+
+test "short and long crossing lists keep tie order for both fill rules" {
+    for n in [1u64, 2, 4, 6, 8, 9, 16, 17, 23, 24, 25, 32] {
+        let p = Path.new()
+        for j in 0..n {
+            let x = (n-1-j).to_f64()
+            p.move_to(x, 0.0)
+            p.line_to(x+1.0, 1.0)
+            p.line_to(x, 1.0)
+            p.line_to(x+1.0, 0.0)
+            p.close()
+        }
+        for rule in [FillRule.EvenOdd, .NonZero] {
+            let c = Canvas.new(n.to_u32(), 1)?
+            c.fill_path(p, 0xffffffff, rule)
+            for j in 0..n { assert c.pixel(j.to_i64(), 0) == 0xffffff80 }
+            // Masks always scan all contours together, including the 48-hit boundary.
+            c.clip_path(p, rule)
+            for j in 0..n { assert coverage(c.masks[0], j, 0) == 128 }
+        }
+    }
+}
+
+test "independent rectangles preserve fractional clips, winding and sloped neighbors" {
+    let p = Path.new()
+    p.rect(-0.5, -0.25, 2.75, 5.0)
+    p.rect(4.75, 3.5, -0.5, -3.25)
+    p.move_to(6.25, 0.25)
+    p.line_to(7.0, 3.75)
+    p.line_to(9.0, 3.75)
+    p.line_to(8.25, 0.25)
+    for rule in [FillRule.NonZero, .EvenOdd] {
+        let c = Canvas.new(9, 4)?
+        c.clip_rect(0.375, 0.125, 8.25, 3.5)
+        let mask = Mask { bytes: [] }
+        raster(mut c, p, rule, c.get_transform(), .ClippedMask, mut mask)
+        c.fill_path(p, 0x00ff0080, rule)
+        for y in 0..4u64 {
+            for x in 0..9u64 {
+                assert (c.pixel(x.to_i64(), y.to_i64()) & 255) == scale_byte(128, coverage(mask, x, y))
+            }
+        }
+    }
+}
+
+test "separate contours share a pixel only after coverage is combined" {
+    let p = Path.new()
+    for i in 0..24u64 {
+        let x = 3.0*i.to_f64()
+        p.rect(x, 0.0, 1.5, 3.0)
+        p.rect(x+1.5, 0.0, 1.5, 3.0)
+    }
+    for rule in [FillRule.NonZero, .EvenOdd] {
+        let c = Canvas.new(72, 3)?
+        c.fill_path(p, 0x00ff0080, rule)
+        for x in 0..72i64 { assert c.pixel(x, 1) == 0x00ff0080 }
+    }
+}
+
+test "disjoint stroke contours agree with joint rasterization under a transform" {
+    let p = Path.new()
+    p.move_to(0.0, 0.0)
+    p.line_to(245.0, 0.0)
+    let c = Canvas.new(224, 98)?
+    c.clip_rect(0.5, 3.5, 221.25, 80.25)
+    c.translate(-3.0, 5.0)
+    c.rotate(0.32)
+    let style = Stroke { width: 3.25, cap: .Square }
+    let outline = dashed_outline(c, p, style, [5.0, 9.0], 2.0)?
+    let mask = Mask { bytes: [] }
+    raster(mut c, outline, .NonZero, c.get_transform(), .ClippedMask, mut mask)
+    c.stroke_dashed(p, 0xffffff80, style, [5.0, 9.0], 2.0)?
+    for y in 0..98u64 {
+        for x in 0..224u64 {
+            assert (c.pixel(x.to_i64(), y.to_i64()) & 255) == scale_byte(128, coverage(mask, x, y))
+        }
+    }
+}
+
+test "mixed coverage rows match scalar spans and clear their scratch space" {
+    for n in [1u64, 3, 4, 5, 7, 8, 9, 17, 48, 65] {
+        let actual = Surface.new(n.to_u32()+3, 2)?
+        let expected = Surface.new(n.to_u32()+3, 2)?
+        for color in [0xf05a00ffu32, 0xbee74197, 0xff00aa00, 0x013ed001] {
+            for clear in [false, true] {
+                let row = Vec.filled<f64>(n, 0.0)
+                for i in 0..n {
+                    let a = if i%9 >= 5 { 1.0 } else { (i%5).to_f64()/4.0 }
+                    row[i] = a
+                    span(mut expected, 1, i+1, i+2, color, weight(a), clear)
+                }
+                let buf = row.view_of_mut()
+                flush_row(mut actual, mut buf, 1, 1, color, clear)
+                for v in row { assert v == 0.0 }
+                assert actual.pixels.view_of().eq(expected.pixels.view_of())
+            }
+        }
+    }
+}
+
+test "two-edge mask and surface bands match the area integral through slopes, clips and crossings" {
+    let bounds = Rect { left: 1.25, top: 0.125, right: 68.7, bottom: 2.75 }
+    for pair in [[0.0f64, 6.25], [66.5, 4.0], [30.25, 25.75], [5.0, 70.0], [30.5, 30.75]] {
+        let edges = [
+            Edge { a: Point { x: pair[0], y: 1.0 }, b: Point { x: pair[1], y: 2.0 }, winding: 1 },
+            Edge { a: Point { x: 63.5, y: 1.0 }, b: Point { x: 71.25, y: 2.0 }, winding: -1 }
+        ]
+        let mask = new_mask(bounds, false)
+        let s = Surface.new(71, 3, 0x716395cb)?
+        assert direct_rows(mut s, mut mask, .ClippedMask, edges, bounds, 0, bounds.bottom) == 0
+        let direct = direct_rows(mut s, mut mask, .ClippedMask, edges, bounds, 1, bounds.bottom) == 2
+        assert direct == (pair[0] < 63.5 && pair[1] < 63.5)
+        let row = Vec.filled<f64>(68, 0.0)
+        let hits: Vec<Hit> = []
+        scan(mut row, 1, bounds, edges, mut hits, .NonZero, 1.0, 2.0)
+        if direct { for i in 0..68u64 { assert weight(row[i]) == coverage(mask, i+1, 1) } }
+        let expected = Surface.new(71, 3, 0x716395cb)?
+        for clear in [false, true] {
+            let target = Target.Surface { color: 0xf64923b5, clear }
+            assert (direct_rows(mut s, mut mask, target, edges, bounds, 1, bounds.bottom) == 2) == direct
+            if direct {
+                for i in 0..68u64 { span(mut expected, 1, i+1, i+2, 0xf64923b5, weight(row[i]), clear) }
+            }
+            for i in 0..213u64 { assert s.pixels[i] == expected.pixels[i] }
+        }
+    }
+}
