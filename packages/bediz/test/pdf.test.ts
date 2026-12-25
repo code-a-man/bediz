@@ -1,4 +1,4 @@
-import { createCanvas, PDFDocument } from 'bediz'
+import { createCanvas, PDFDocument } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 test('PDF freezes pages and references byte offsets across binary streams', () => {

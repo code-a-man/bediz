@@ -1,4 +1,4 @@
-import { createCanvas, Image, ImageData, loadImage } from 'bediz'
+import { createCanvas, Image, ImageData, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 function stripes() {

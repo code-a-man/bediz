@@ -14,7 +14,7 @@ Use Node.js 24 or newer. Install both codec libraries before loading Bediz, even
 | Linux x64, glibc 2.38+ | `libavif.so.16` and `libwebp.so.7`. On Ubuntu 24.04 use `sudo apt install libavif16 libwebp7` |
 
 ```sh
-npm install bediz
+npm install @code-a-man/bediz
 ```
 
 The package needs no compiler. Intel Macs, Linux ARM64, musl and Windows are unsupported. For text on servers without system fonts, register a font with `GlobalFonts.registerFromPath()` or install `fonts-dejavu-core` on Ubuntu.
@@ -41,7 +41,7 @@ Save this as `progress.mjs` and run `node progress.mjs`.
 
 ```js
 import { writeFile } from 'node:fs/promises'
-import { createCanvas } from 'bediz'
+import { createCanvas } from '@code-a-man/bediz'
 
 const canvas = createCanvas(480, 120)
 const ctx = canvas.getContext('2d')
@@ -63,10 +63,10 @@ For code using supported Canvas 2D calls, change the module specifier.
 
 ```diff
 - import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas'
-+ import { createCanvas, GlobalFonts, loadImage } from 'bediz'
++ import { createCanvas, GlobalFonts, loadImage } from '@code-a-man/bediz'
 ```
 
-CommonJS can use `const { createCanvas } = require('bediz')`. TypeScript projects should install `@types/node` for their Node version.
+CommonJS can use `const { createCanvas } = require('@code-a-man/bediz')`. TypeScript projects should install `@types/node` for their Node version.
 
 - Register the font once with `GlobalFonts.registerFromPath(path, 'Card')`. Check the return value before drawing with `ctx.font = '28px Card'`.
 - Pass a downloaded avatar buffer to `await loadImage(bytes)`. Use `ctx.drawImage(image, x, y, width, height)` to place it.

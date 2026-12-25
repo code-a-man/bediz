@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { convertSVGTextToPath, createCanvas, GlobalFonts, Image } from 'bediz'
+import { convertSVGTextToPath, createCanvas, GlobalFonts, Image } from '@code-a-man/bediz'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 
 const face = readFileSync('../../assets/SpaceGrotesk-Bold.ttf')

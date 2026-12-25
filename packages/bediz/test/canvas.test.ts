@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { Worker } from 'node:worker_threads'
-import { Canvas, createCanvas, GlobalFonts, ImageData, loadImage } from 'bediz'
+import { Canvas, createCanvas, GlobalFonts, ImageData, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 const require = createRequire(import.meta.url)
 test('ESM, CommonJS, independent readbacks and resize', () => {
-  for (const api of [{ createCanvas, Canvas }, require('bediz')]) {
+  for (const api of [{ createCanvas, Canvas }, require('@code-a-man/bediz')]) {
     const canvas = api.createCanvas(2, 1)
     expect(canvas).toBeInstanceOf(api.Canvas)
     const ctx = canvas.getContext('2d')
@@ -100,7 +100,7 @@ test('invalid assets fail, registered TrueType draws Turkish letters', async () 
 
 test('a worker can be the only thread to load and release the addon', () => {
   const draw = `
-    const { createCanvas } = require(${JSON.stringify(require.resolve('bediz'))})
+    const { createCanvas } = require(${JSON.stringify(require.resolve('@code-a-man/bediz'))})
     const ctx = createCanvas(2, 2).getContext('2d')
     ctx.fillRect(0, 0, 1, 1)
     if (ctx.getImageData(0, 0, 1, 1).data[3] !== 255) throw Error('pixel not drawn')
@@ -116,7 +116,7 @@ test('the addon loads in concurrent isolated workers', async () => {
         new Promise<void>((resolve, reject) => {
           const worker = new Worker(
             `
-      const {createCanvas} = require(${JSON.stringify(require.resolve('bediz'))})
+      const {createCanvas} = require(${JSON.stringify(require.resolve('@code-a-man/bediz'))})
       for(let i=0; i<50; i++){
         const c=createCanvas(4,4)
         c.getContext('2d').fillRect(0,0,1,1)

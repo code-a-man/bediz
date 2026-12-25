@@ -1,4 +1,4 @@
-import { createCanvas, DOMMatrix, GlobalFonts } from 'bediz'
+import { createCanvas, DOMMatrix, GlobalFonts } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 test('transform changes leave the current path fixed, including across restore', () => {
@@ -140,7 +140,7 @@ test('gradient strokes, text and paths share a paint without changing the curren
 })
 
 test('Path2D copies keep their own coordinates and never replace the current path', async () => {
-  const { Path2D } = await import('bediz')
+  const { Path2D } = await import('@code-a-man/bediz')
   const p = new Path2D()
   p.rect(0, 0, 4, 4)
   const clone = new Path2D(p)
@@ -217,7 +217,7 @@ test('fill snapshots gradient stops before a delayed read', () => {
 })
 
 test('stroke skips a one-point path but keeps hit testing and dots in longer paths', async () => {
-  const { Path2D } = await import('bediz')
+  const { Path2D } = await import('@code-a-man/bediz')
   const c = createCanvas(100, 100).getContext('2d')
   c.lineCap = 'round'
   c.lineWidth = 20

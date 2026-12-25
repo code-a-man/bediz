@@ -1,4 +1,4 @@
-import { createCanvas, PngFilter, type SKRSContext2D } from 'bediz'
+import { createCanvas, PngFilter, type SKRSContext2D } from '@code-a-man/bediz'
 
 const canvas = createCanvas(16, 16)
 const ctx: SKRSContext2D = canvas.getContext('2d')
@@ -8,7 +8,16 @@ void png
 // @ts-expect-error drawImage requires two, four or eight numeric arguments
 ctx.drawImage(canvas, 1)
 
-import { DOMMatrix, DOMPoint, DOMRect, FillType, Path2D, PathOp, StrokeCap, StrokeJoin } from 'bediz'
+import {
+  DOMMatrix,
+  DOMPoint,
+  DOMRect,
+  FillType,
+  Path2D,
+  PathOp,
+  StrokeCap,
+  StrokeJoin,
+} from '@code-a-man/bediz'
 
 const path = new Path2D()
 path.setFillType(FillType.EvenOdd)
@@ -29,7 +38,7 @@ ctx.isPointInPath(path, bounds.width, bounds.height)
 ctx.textAlign = 'center'
 ctx.direction = 'ltr'
 ctx.textBaseline = 'middle'
-const m: import('bediz').TextMetrics = ctx.measureText('Bediz')
+const m: import('@code-a-man/bediz').TextMetrics = ctx.measureText('Bediz')
 ctx.fillText('Bediz', 8, 8, m.width)
 // @ts-expect-error text metrics are read-only
 m.width = 12
@@ -48,7 +57,7 @@ canvas.encodeSync('jpeg', { quality: 95 })
 void stream
 void blob
 
-import { type SvgCanvas, SvgExportFlag } from 'bediz'
+import { type SvgCanvas, SvgExportFlag } from '@code-a-man/bediz'
 
 const svg: SvgCanvas = createCanvas(20, 10, SvgExportFlag.RelativePathEncoding)
 const content: Buffer = svg.getContent()

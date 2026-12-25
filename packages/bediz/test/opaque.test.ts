@@ -1,4 +1,4 @@
-import { createCanvas, ImageData, loadImage } from 'bediz'
+import { createCanvas, ImageData, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 test('opaque contexts keep their first alpha setting through resize and reset', () => {

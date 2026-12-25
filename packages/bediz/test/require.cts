@@ -1,4 +1,4 @@
-import bediz = require('bediz')
+import bediz = require('@code-a-man/bediz')
 
 const canvas = bediz.createCanvas(16, 16)
 const ctx: bediz.SKRSContext2D = canvas.getContext('2d')

@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { brotliCompressSync, deflateSync } from 'node:zlib'
-import { createCanvas, GlobalFonts } from 'bediz'
+import { createCanvas, GlobalFonts } from '@code-a-man/bediz'
 import { afterEach, expect, test } from 'vitest'
 
 const ttf = readFileSync('../../assets/SpaceGrotesk-Bold.ttf')

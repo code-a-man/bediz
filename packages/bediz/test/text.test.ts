@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { createCanvas, GlobalFonts } from 'bediz'
+import { createCanvas, GlobalFonts } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 const font = '../../assets/SpaceGrotesk-Bold.ttf'

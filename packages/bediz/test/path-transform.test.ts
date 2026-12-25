@@ -1,4 +1,4 @@
-import { createCanvas, Path2D } from 'bediz'
+import { createCanvas, Path2D } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 function alphaSum(ctx: ReturnType<ReturnType<typeof createCanvas>['getContext']>) {

@@ -1,4 +1,4 @@
-import { createCanvas, getTextRenderer, Image, loadImage, setTextRenderer } from 'bediz'
+import { createCanvas, getTextRenderer, Image, loadImage, setTextRenderer } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 const icon =

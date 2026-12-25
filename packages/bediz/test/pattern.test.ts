@@ -1,4 +1,4 @@
-import { createCanvas, GlobalFonts, Image, ImageData } from 'bediz'
+import { createCanvas, GlobalFonts, Image, ImageData } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 function tile() {

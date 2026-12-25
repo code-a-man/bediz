@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCanvas, FontKey, GlobalFonts, getTextRenderer, setTextRenderer } from 'bediz'
+import { createCanvas, FontKey, GlobalFonts, getTextRenderer, setTextRenderer } from '@code-a-man/bediz'
 import { afterEach, expect, test } from 'vitest'
 
 const face = readFileSync('../../assets/SpaceGrotesk-Bold.ttf')

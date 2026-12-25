@@ -1,4 +1,4 @@
-import { createCanvas, GlobalFonts } from 'bediz'
+import { createCanvas, GlobalFonts } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 test('shadow state is saved, restored and validated', () => {

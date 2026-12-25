@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { type AvifConfig, ChromaSubsampling, createCanvas, loadImage } from 'bediz'
+import { type AvifConfig, ChromaSubsampling, createCanvas, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 function patternCanvas() {

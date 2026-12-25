@@ -70,11 +70,11 @@ try {
     if (!valid) throw new Error(`Unexpected native target for ${file}`)
     copy(source, file)
   }
-  const archive = `${manifest.name}-${manifest.version}.tgz`
-  execFileSync('npm', ['pack', '--ignore-scripts', '--pack-destination', temp], {
+  const archive = execFileSync('npm', ['pack', '--ignore-scripts', '--pack-destination', temp], {
     cwd: stage,
-    stdio: 'inherit',
-  })
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  }).trim()
   writeFileSync(join(temp, 'package.json'), '{"private":true}')
   copyFileSync(join(import.meta.dirname, 'smoke.mjs'), join(temp, 'smoke.mjs'))
   const run = { cwd: temp, stdio: 'inherit' }

@@ -1,4 +1,4 @@
-import { createCanvas } from 'bediz'
+import { createCanvas } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 test('filters keep the last valid string and restore the entire chain', () => {

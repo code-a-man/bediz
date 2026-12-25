@@ -35,14 +35,14 @@ Build the same revision on both target machines. On macOS set `MACOSX_DEPLOYMENT
 ```sh
 npm run pack:release
 cd out
-shasum -a 256 -c bediz-0.0.1.tgz.sha256
-npm publish ./bediz-0.0.1.tgz --tag latest --access public --dry-run
+shasum -a 256 -c code-a-man-bediz-0.0.1.tgz.sha256
+npm publish ./code-a-man-bediz-0.0.1.tgz --tag latest --access public --dry-run
 ```
 
 Set `BEDIZ_BLOOD_DIR` if the toolchain notices are outside `~/.blood/toolchains/v0.0.22`. The dry run leaves the registry unchanged. To test before publishing, copy the archive and [smoke.mjs](../packages/smoke.mjs) into a fresh directory on each platform, then run the following commands there.
 
 ```sh
-npm install --ignore-scripts ./bediz-0.0.1.tgz
+npm install --ignore-scripts ./code-a-man-bediz-0.0.1.tgz
 node smoke.mjs
 ```
 

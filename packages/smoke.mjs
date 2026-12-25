@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
-import { createCanvas, DOMMatrix, loadImage } from 'bediz'
+import { createCanvas, DOMMatrix, loadImage } from '@code-a-man/bediz'
 
 const require = createRequire(import.meta.url)
-const root = dirname(dirname(require.resolve('bediz')))
+const root = dirname(dirname(require.resolve('@code-a-man/bediz')))
 const read = file => readFileSync(join(root, file), 'utf8')
 const manifest = JSON.parse(read('package.json'))
 assert.equal(manifest.scripts, undefined)
@@ -43,7 +43,7 @@ for (const [bundle, source] of [
   assert.ok(read(`dist/${bundle}.cjs`).includes(`// ${source}\n`), `Missing source label for ${bundle}`)
   assert.ok(read(source).length > 0)
 }
-assert.equal(require('bediz').createCanvas, createCanvas)
+assert.equal(require('@code-a-man/bediz').createCanvas, createCanvas)
 assert.equal(new DOMMatrix().translate(3, 4).e, 3)
 const canvas = createCanvas(48, 26)
 const ctx = canvas.getContext('2d')

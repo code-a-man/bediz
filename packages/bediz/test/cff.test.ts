@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { createCanvas, GlobalFonts } from 'bediz'
+import { createCanvas, GlobalFonts } from '@code-a-man/bediz'
 import { afterEach, expect, test } from 'vitest'
 
 // Reuse the bundled cmap and horizontal advances. Replace the outlines

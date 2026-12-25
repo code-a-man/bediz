@@ -1,4 +1,4 @@
-import { createCanvas, FillType, Path2D, PathOp, StrokeCap, StrokeJoin } from 'bediz'
+import { createCanvas, FillType, Path2D, PathOp, StrokeCap, StrokeJoin } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 test('path bounds are independent copies and are invalidated by edits and append', () => {

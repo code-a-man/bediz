@@ -8,7 +8,7 @@ Run these ES modules with Node.js 24+ after [installing Bediz](../packages/bediz
 
 ```js
 import { writeFile } from 'node:fs/promises'
-import { createCanvas, SvgExportFlag } from 'bediz'
+import { createCanvas, SvgExportFlag } from '@code-a-man/bediz'
 
 const canvas = createCanvas(960, 180, SvgExportFlag.NoPrettyXML)
 const ctx = canvas.getContext('2d')
@@ -33,7 +33,7 @@ Place a PNG named `report.png` in the working directory. This example keeps its 
 
 ```js
 import { writeFile } from 'node:fs/promises'
-import { createCanvas, loadImage } from 'bediz'
+import { createCanvas, loadImage } from '@code-a-man/bediz'
 
 const image = await loadImage('report.png')
 const canvas = createCanvas(image.width, image.height)

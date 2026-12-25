@@ -1,4 +1,4 @@
-import { createCanvas, ImageData, loadImage } from 'bediz'
+import { createCanvas, ImageData, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 const p3 = { colorSpace: 'display-p3' } as const

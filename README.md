@@ -9,12 +9,12 @@ Bediz is a CPU renderer written in [Blood](https://blood-lang.org/). Use the Can
 Use Node.js 24+ on Apple Silicon or Linux x64. Install the [system libraries](packages/bediz/README.md#installation) first.
 
 ```sh
-npm install bediz
+npm install @code-a-man/bediz
 ```
 
 ```js
 import { writeFile } from 'node:fs/promises'
-import { createCanvas } from 'bediz'
+import { createCanvas } from '@code-a-man/bediz'
 
 const canvas = createCanvas(480, 120)
 const ctx = canvas.getContext('2d')

@@ -1,4 +1,4 @@
-import { createCanvas, Path2D } from 'bediz'
+import { createCanvas, Path2D } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 test('SVG paths retain complete commands and the continuation point after a syntax error', () => {

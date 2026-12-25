@@ -1,4 +1,12 @@
-import { Canvas, createCanvas, GlobalFonts, loadImage, Path2D, SVGCanvas, SvgExportFlag } from 'bediz'
+import {
+  Canvas,
+  createCanvas,
+  GlobalFonts,
+  loadImage,
+  Path2D,
+  SVGCanvas,
+  SvgExportFlag,
+} from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 const compact = SvgExportFlag.NoPrettyXML
