@@ -1,6 +1,6 @@
 # Bediz benchmarks
 
-We ran 41 workloads on each host with the same [Bediz build](#measured-build). Each chart shows median throughput relative to `@napi-rs/canvas` (1×). The bars scale independently within each row. We calculate ratios before rounding.
+We ran 41 raster workloads and three SVG export cases on each host using the same [Bediz 0.0.1 archive](#measured-build). Each chart shows median throughput relative to `@napi-rs/canvas` (1×). The bars scale independently within each row. We calculate ratios before rounding.
 
 [Drawing and export](#operation-benchmarks) · [Real-world scenarios](#scenario-benchmarks) · [CPU and memory](#reading-resource-measurements) · [Reproduce the measurements](#reproduce-the-measurements)
 
@@ -18,13 +18,18 @@ Node.js 24.15.0, Blood 0.0.22, CPU rendering, one request in flight. We ran the 
 | Apple M4 | macOS 27.3 arm64 | 1.18.6 / 1.59.0 | 1.4.2 / 1.6.0 |
 | Hetzner, 2 vCPUs, Intel Xeon Skylake | Ubuntu 24.04 x64 | 1.16.0 / 1.48.0 | 1.0.4 / 1.3.2 |
 
-These measurements predate Bediz 0.0.1. The measured archive has SHA-256 `361c4dbbf5c378581e32d81681fd52eca46da16d0d5e670305b2356acb30f23e`. We installed [`@napi-rs/canvas` 1.2.1](https://github.com/Brooooooklyn/canvas/tree/040880ce4d72e7353319657d816536878fd478f8) and [`canvas` 3.2.5](https://github.com/Automattic/node-canvas/tree/bac0df616a4f55d7c6509406d2de7edefcb1eb82) from npm. The source links refer to their release commits. The [compatibility tests](COMPATIBILITY.md#upstream-results) use a separate upstream revision.
+We benchmarked Bediz 0.0.1 before adding the npm scope [`@code-a-man/bediz`](https://www.npmjs.com/package/@code-a-man/bediz/v/0.0.1). Only the name in `package.json` and the package README changed. The other 137 files, including both native modules and all JavaScript, match byte for byte.
+
+- Measured archive SHA-256 `214fa96e2cdadda1a4b7be91f953ddf4d11409e01c12fc411acb2f9bcc3ea774`
+- Published archive SHA-256 `31c79ea1ea3d84fed0f5b8e2d9280e747378b7fa2336b48b06fb7f20ad0cb01a`
+
+We installed [`@napi-rs/canvas` 1.2.1](https://github.com/Brooooooklyn/canvas/tree/040880ce4d72e7353319657d816536878fd478f8) and [`canvas` 3.2.5](https://github.com/Automattic/node-canvas/tree/bac0df616a4f55d7c6509406d2de7edefcb1eb82) from npm. The source links refer to their release commits. The [compatibility tests](COMPATIBILITY.md#upstream-results) use a separate upstream revision.
 
 ## What each package runs
 
 | npm package | Drawing | Text | PNG output |
 | --- | --- | --- | --- |
-| `bediz` | [Blood CPU rasterizer](src/raster/) | [Bediz OpenType reader and glyph cache](src/text/) | [Blood PNG filtering and encoding](src/codecs/png.blood) |
+| `@code-a-man/bediz` | [Blood CPU rasterizer](src/raster/) | [Bediz OpenType reader and glyph cache](src/text/) | [Blood PNG filtering and encoding](src/codecs/png.blood) |
 | `@napi-rs/canvas` | [Rust Node-API binding](https://github.com/Brooooooklyn/canvas/blob/040880ce4d72e7353319657d816536878fd478f8/Cargo.toml) and a [Skia raster surface](https://github.com/Brooooooklyn/canvas/blob/040880ce4d72e7353319657d816536878fd478f8/skia-c/skia_c.cpp#L155-L168) | [HarfBuzz shaping](https://github.com/Brooooooklyn/canvas/blob/040880ce4d72e7353319657d816536878fd478f8/skia-c/shaper.cpp#L731) and the default [portable FreeType renderer](https://github.com/Brooooooklyn/canvas/blob/040880ce4d72e7353319657d816536878fd478f8/README.md#text-rendering) | [SkPngEncoder](https://github.com/Brooooooklyn/canvas/blob/040880ce4d72e7353319657d816536878fd478f8/skia-c/skia_c.cpp#L3793-L3796) |
 | `canvas` (node-canvas) | [Cairo](https://github.com/Automattic/node-canvas/blob/bac0df616a4f55d7c6509406d2de7edefcb1eb82/src/backend/ImageBackend.cc) | [Pango](https://github.com/Automattic/node-canvas/blob/bac0df616a4f55d7c6509406d2de7edefcb1eb82/src/CanvasRenderingContext2d.cc#L2649-L2654) | [libpng](https://github.com/Automattic/node-canvas/blob/bac0df616a4f55d7c6509406d2de7edefcb1eb82/src/PNG.h#L161-L163) |
 
@@ -54,14 +59,12 @@ The [SVG harness](bench/documents/svg-export.mjs) measures document creation and
 
 | Host | Workload | Bediz SVG/s | @napi-rs/canvas SVG/s | Relative rate |
 | --- | --- | ---: | ---: | ---: |
-| [Apple M4](docs/benchmarks/m4/svg-export.json) | Geometry | 91,259 | 10,947 | 8.34× |
-| [Apple M4](docs/benchmarks/m4/svg-export.json) | Pattern | 25,139.5 | 7,683.5 | 3.27× |
-| [Apple M4](docs/benchmarks/m4/svg-export.json) | Image crops | 3,035.5 | 350 | 8.67× |
-| [Linux x64](docs/benchmarks/linux/svg-export.json) | Geometry | 15,705 | 1,453.5 | 10.80× |
-| [Linux x64](docs/benchmarks/linux/svg-export.json) | Pattern | 5,216.5 | 1,155.5 | 4.51× |
-| [Linux x64](docs/benchmarks/linux/svg-export.json) | Image crops | 633 | 80.5 | 7.86× |
-
-The video uses the Apple M4 measurements. Its red illustrations use the same task categories with different artwork. The SVG animation shows a wave and the preview stamp is enlarged for visibility. The output galleries show the actual benchmark images.
+| [Apple M4](docs/benchmarks/m4/svg-export.json) | Geometry | 89,645 | 10,587.5 | 8.47× |
+| [Apple M4](docs/benchmarks/m4/svg-export.json) | Pattern | 25,531 | 7,092 | 3.60× |
+| [Apple M4](docs/benchmarks/m4/svg-export.json) | Image crops | 3,045 | 353.5 | 8.61× |
+| [Linux x64](docs/benchmarks/linux/svg-export.json) | Geometry | 15,068 | 1,447 | 10.41× |
+| [Linux x64](docs/benchmarks/linux/svg-export.json) | Pattern | 4,657.5 | 1,247 | 3.73× |
+| [Linux x64](docs/benchmarks/linux/svg-export.json) | Image crops | 639.5 | 76 | 8.41× |
 
 ## Scenario benchmarks
 
@@ -103,12 +106,12 @@ For each workload we compare the median CPU time and peak resident memory (RSS) 
 
 | Host | Reference | Lower CPU time | Lower peak RSS | Equal peak RSS | Higher peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Apple M4 | @napi-rs/canvas | 41/41 | 41/41 | 0 | 0 |
-| Apple M4 | canvas | 24/25 | 22/25 | 0 | 3 |
-| Linux x64 | @napi-rs/canvas | 39/41 | 30/41 | 5 | 6 |
-| Linux x64 | canvas | 23/25 | 16/25 | 5 | 4 |
+| Apple M4 | @napi-rs/canvas | 40/41 | 41/41 | 0 | 0 |
+| Apple M4 | canvas | 23/25 | 22/25 | 0 | 3 |
+| Linux x64 | @napi-rs/canvas | 39/41 | 32/41 | 3 | 6 |
+| Linux x64 | canvas | 24/25 | 16/25 | 3 | 6 |
 
-For the Linux PNG thumbnail, Bediz used 9.69 ms of CPU time per image and peaked at 177.9 MiB. The same job with napi-rs used 27.91 ms per image and peaked at 149.9 MiB. These are process peaks, including Node.js and the loaded libraries. CPU time measures work across threads, not wall-clock latency or a CPU utilization percentage.
+For the Linux PNG thumbnail, Bediz used 10.31 ms of CPU time per image and peaked at 177.9 MiB. The same job with napi-rs used 25.77 ms per image and peaked at 150.7 MiB. These are process peaks, including Node.js and the loaded libraries. CPU time measures work across threads. Elapsed time and CPU utilization are separate metrics.
 
 [Apple M4 resource data](docs/benchmarks/m4/metrics.csv) · [Linux resource data](docs/benchmarks/linux/metrics.csv)
 
@@ -120,10 +123,10 @@ The CSV files report median values per metric. The minimum and maximum rates sho
 
 ## Reproduce the measurements
 
-Follow the [build guide](docs/build.md) and run `npm ci` in the repository root for a development run. To reproduce the published comparison, copy `assets/` and `bench/` to a fresh directory outside this checkout and run `npm init -y` there. Set `BEDIZ_ARCHIVE` to the path of the [measured archive](#measured-build).
+Follow the [build guide](docs/build.md) and run `npm ci` in the repository root for a development run. To reproduce the published comparison, copy `assets/` and `bench/` to a fresh directory outside this checkout and run `npm init -y` there. Install the [published build](#measured-build) under the local alias `bediz` used by the benchmark scripts.
 
 ```sh
-npm install "$BEDIZ_ARCHIVE" @napi-rs/canvas@1.2.1 canvas@3.2.5 pngjs@7.0.0 opentype.js@1.3.4 @resvg/resvg-js@2.6.2
+npm install bediz@npm:@code-a-man/bediz@0.0.1 @napi-rs/canvas@1.2.1 canvas@3.2.5 pngjs@7.0.0 opentype.js@1.3.4 @resvg/resvg-js@2.6.2
 ```
 
 Check that all three native modules load before timing. If npm skipped the canvas install script, run `npm rebuild canvas --ignore-scripts=false` in the benchmark directory. The profile harness also needs `/usr/bin/time`. Run these commands in order. JPEG, WebP and AVIF jobs use the source and reference PNGs from the first command. The asynchronous profile test reads PNGs from the synchronous run.

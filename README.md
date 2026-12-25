@@ -28,7 +28,7 @@ await writeFile('bediz.png', await canvas.encode('png'))
 
 ## Drawing and PNG output
 
-Median throughput on Apple M4 with Node.js 24.15.0 and the [benchmark build](BENCHMARK.md#measured-build). Each row uses `@napi-rs/canvas` as the 1× baseline.
+Median throughput on Apple M4 with Node.js 24.15.0 and [Bediz 0.0.1](BENCHMARK.md#measured-build). Each row uses `@napi-rs/canvas` as the 1× baseline.
 
 ![Drawing and PNG operations per second](docs/assets/throughput.svg)
 
