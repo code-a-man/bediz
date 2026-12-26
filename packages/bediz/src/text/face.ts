@@ -16,6 +16,15 @@ export const stretches = [
 ] as const
 export type CanvasFontStretch = (typeof stretches)[number]
 export const widths = [50, 62.5, 75, 87.5, 100, 112.5, 125, 150, 200]
+// The OpenType wdth axis stores percentages. At a midpoint the wider class wins.
+export function widthClass(percent: number | undefined, fallback: number) {
+  if (percent === undefined) return fallback
+  for (let i = 1; i < widths.length; i++) {
+    if (percent < (widths[i - 1] + widths[i]) / 2) return i
+  }
+  return widths.length
+}
+
 export const slants = ['normal', 'italic', 'oblique']
 export interface FontVariationAxis {
   tag: number
@@ -157,7 +166,7 @@ export function readFace(source: Buffer): Face | undefined {
       axes,
       glyphEx: u.readDoubleBE(32),
       weight: u.readUInt16BE(40),
-      width: u[42],
+      width: widthClass(axes.find((axis) => axis.tag === 0x77647468)?.def, u[42]),
       slant: u[43],
     }
   } catch {
@@ -165,7 +174,7 @@ export function readFace(source: Buffer): Face | undefined {
   }
 }
 
-export function fileStyle(face: Face): Selection {
+export function fileStyle(face: Pick<Face, 'width' | 'slant' | 'weight'>): Selection {
   return {
     width: single(widths[face.width - 1]),
     angle: single(face.slant ? 14 : 0),
@@ -212,7 +221,7 @@ export function choose<T extends { selection: Selection; actual: Selection }>(
 
 export type Variations = { css: string; axes: Map<number, number> }
 
-export function variationSettings(input: string): Variations | undefined {
+export function variationSettings(input: string, features = false): Variations | undefined {
   const axes = new Map<number, number>()
   const source = input.trim()
   if (/^normal$/i.test(source)) return { css: 'normal', axes }
@@ -262,12 +271,19 @@ export function variationSettings(input: string): Variations | undefined {
       .replace(/\/\*[\s\S]*?\*\//g, ' ')
       .trim()
       .toLowerCase()
-    const value = literal(token) ?? (token.includes('(') ? calculation(token, literal) : undefined)
-    if (value?.type !== 'number') return
-    axes.set(
-      tag,
-      Math.fround(Math.max(-3.4028234663852886e38, Math.min(3.4028234663852886e38, value.n || 0))),
-    )
+    if (features && (!token || token === 'on' || token === 'off')) axes.set(tag, token === 'off' ? 0 : 1)
+    else {
+      if (features && !token.includes('(') && !/^[+-]?\d+$/.test(token)) return
+      const value = literal(token) ?? (token.includes('(') ? calculation(token, literal) : undefined)
+      if (value?.type !== 'number') return
+      const n = value.n || 0
+      axes.set(
+        tag,
+        features
+          ? Math.max(-2147483648, Math.min(2147483647, Math.round(n)))
+          : Math.fround(Math.max(-3.4028234663852886e38, Math.min(3.4028234663852886e38, n))),
+      )
+    }
     if (i === source.length) break
     i++
   }
@@ -275,6 +291,11 @@ export function variationSettings(input: string): Variations | undefined {
     .sort(([a], [b]) => a - b)
     .map(([key, n]) => {
       const name = String.fromCharCode(key >>> 24, (key >>> 16) & 255, (key >>> 8) & 255, key & 255)
+      if (features && n === 1) return JSON.stringify(name)
+      if (features && Math.abs(n) >= 1e6) {
+        const [base, exponent] = n.toExponential(5).split('e+')
+        return `${JSON.stringify(name)} ${Number(base)}e+${exponent.padStart(2, '0')}`
+      }
       return `${JSON.stringify(name)} ${Number(n.toPrecision(6))}`
     })
     .join(', ')

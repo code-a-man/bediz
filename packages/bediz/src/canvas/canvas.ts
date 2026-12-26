@@ -1,4 +1,5 @@
 import { writeFileSync } from 'node:fs'
+import type { ReadableStream } from 'node:stream/web'
 import {
   blobOptions,
   type ConvertToBlobOptions,
@@ -6,6 +7,7 @@ import {
   convertPrefix,
   dimensionLimit,
   type ImageMime,
+  type NodeOptions,
   nodeOptions,
   outputStream,
   streamQuality,
@@ -16,6 +18,7 @@ import {
   type EncodeFormat,
   type EncodeOptions,
   encodeAsync,
+  type ImageMetadata,
   type JpegEncodeOptions,
   job,
   type PngEncodeOptions,
@@ -42,8 +45,8 @@ export class Canvas {
     frames.set(
       this,
       new Frame(
-        dimension(width, 'width', flag !== undefined),
-        dimension(height, 'height', flag !== undefined),
+        dimension(width, 'width', flag !== undefined, true),
+        dimension(height, 'height', flag !== undefined, true),
         undefined,
         flag,
       ),
@@ -66,8 +69,11 @@ export class Canvas {
     const height = dimension(h, 'height', frame(this).svg !== undefined)
     frames.set(this, frame(this).resize(this.width, height))
   }
+  getContext<T extends string>(
+    kind: T extends '2d' ? never : T,
+    settings?: ContextAttributes,
+  ): CanvasRenderingContext2D | null
   getContext(kind: '2d', settings?: ContextAttributes): CanvasRenderingContext2D
-  getContext(kind: string, settings?: ContextAttributes): CanvasRenderingContext2D | null
   getContext(kind: string, settings: ContextAttributes | undefined = undefined) {
     let f = frame(this)
     if (kind !== '2d') {
@@ -83,7 +89,7 @@ export class Canvas {
         : undefined
     if (options) f = frame(this)
     if (!f.colorSpace) {
-      f.colorType = options?.colorType === 'float16' ? 'float16' : 'unorm8'
+      if (options?.colorType === 'float16') f.enableFloat16()
       f.colorSpace = options?.colorSpace ?? 'srgb'
       f.desynchronized = options?.desynchronized ?? false
       f.willReadFrequently = options?.willReadFrequently ?? false
@@ -92,15 +98,10 @@ export class Canvas {
     }
     return this.#ctx
   }
-  data() {
+  data(): Buffer {
     const f = frame(this)
     if (f.empty) return Buffer.alloc(0)
-    const pixels = render(job(f.w, f.h, f.commands, f.resources, 'data'))
-    if (f.colorType === 'unorm8') return pixels
-    // Expose premultiplied half-float channels. Raster operations still use RGBA8.
-    const half = new Float16Array(pixels.length)
-    for (let i = 0; i < pixels.length; i++) half[i] = pixels[i] / 255
-    return Buffer.from(half.buffer)
+    return render(job(f.w, f.h, f.commands, f.resources, 'data'))
   }
   #encode(format: EncodeFormat, options?: EncodeOptions, limit = Infinity) {
     const f = frame(this)
@@ -114,16 +115,16 @@ export class Canvas {
       options,
     )
   }
-  #nodeEncode(value: string, mime: boolean, options?: unknown) {
+  #nodeEncode({ format, settings, metadata }: NodeOptions, mime = false) {
     const f = frame(this)
     if (f.empty) throw new DOMException('The canvas has no pixels.', 'IndexSizeError')
-    const format = checkFormat(value, mime)
-    const settings = nodeOptions(format, options, mime)
     if (Math.max(f.w, f.h) > dimensionLimit(format)) {
-      if (mime) throw Object.assign(new Error(`encode ${value} output failed`), { code: 'InvalidArg' })
+      if (mime) throw Object.assign(new Error(`encode image/${format} output failed`), { code: 'InvalidArg' })
       throw Object.assign(new Error(`Get ${format} data from surface failed`), { code: 'GenericFailure' })
     }
-    return job(f.w, f.h, f.commands, f.resources, format, settings)
+    const input = job(f.w, f.h, f.commands, f.resources, format, settings)
+    if (metadata) input.metadata = metadata
+    return input
   }
   /** GIF exports a single frame. */
   encodeSync(format: 'webp' | 'jpeg', quality?: number): Buffer
@@ -133,7 +134,7 @@ export class Canvas {
   encodeSync(format: 'gif', quality?: number): Buffer
   encodeSync(format: EncodeFormat, options?: EncodeOptions): Buffer
   encodeSync(format: EncodeFormat, options?: EncodeOptions) {
-    return render(this.#nodeEncode(format, false, options))
+    return render(this.#nodeEncode(nodeOptions(format, options)))
   }
   encode(format: 'webp' | 'jpeg', quality?: number): Promise<Buffer>
   encode(format: 'jpeg', options: JpegEncodeOptions): Promise<Buffer>
@@ -141,8 +142,14 @@ export class Canvas {
   encode(format: 'avif', cfg?: AvifConfig | number): Promise<Buffer>
   encode(format: 'gif', quality?: number): Promise<Buffer>
   encode(format: EncodeFormat, options?: EncodeOptions): Promise<Buffer>
-  async encode(format: EncodeFormat, options?: EncodeOptions) {
-    return encodeAsync(this.#nodeEncode(format, false, options))
+  encode(format: EncodeFormat, options?: EncodeOptions) {
+    // Argument conversion throws synchronously. Surface errors reject the promise.
+    const request = nodeOptions(format, options)
+    try {
+      return encodeAsync(this.#nodeEncode(request))
+    } catch (error) {
+      return Promise.reject(error)
+    }
   }
   encodeStream(format: 'webp' | 'jpeg', quality?: number): ReadableStream<Buffer>
   encodeStream(format?: 'png'): ReadableStream<Buffer>
@@ -154,18 +161,19 @@ export class Canvas {
       throw Object.assign(new Error('Invalid mime'), { code: 'InvalidArg' })
     if (Math.max(f.w, f.h) > dimensionLimit(format))
       throw Object.assign(new Error('Encode image stream failed'), { code: 'GenericFailure' })
-    return outputStream(this.#encode(format, options))
+    return outputStream((id) => job(f.w, f.h, f.commands, f.resources, format, options, undefined, id))
   }
   savePng(path: string) {
     writeFileSync(path, this.encodeSync('png'))
   }
   toBuffer(mime?: 'image/png', options?: PngEncodeOptions): Buffer
   toBuffer(mime: 'image/jpeg' | 'image/webp', quality?: number): Buffer
+  toBuffer(mime: 'image/jpeg', options: ImageMetadata): Buffer
   toBuffer(mime: 'image/avif', cfg?: AvifConfig | number): Buffer
   toBuffer(mime: 'image/gif', quality?: number): Buffer
   toBuffer(mime?: ImageMime, options?: PngEncodeOptions | AvifConfig | number): Buffer
   toBuffer(mime: ImageMime = 'image/png', options?: PngEncodeOptions | AvifConfig | number) {
-    return render(this.#nodeEncode(mime, true, options))
+    return render(this.#nodeEncode(nodeOptions(mime, options, true), true))
   }
   #urlJob(type: string, quality: unknown, method: string) {
     const { format, options } = webOutput(
@@ -248,7 +256,8 @@ export class SVGCanvas extends Canvas {
       if (cmd.op === 'pushPath') nested++
       if (
         !nested &&
-        (pathOps.has(cmd.op) || ['alpha', 'smooth', 'shadow', 'filter', 'blend'].includes(cmd.op))
+        (pathOps.has(cmd.op) ||
+          ['alpha', 'smooth', 'antialias', 'shadow', 'filter', 'blend'].includes(cmd.op))
       )
         next.commands.push(cmd)
       if (cmd.op === 'popPath' || cmd.op === 'appendPath' || cmd.op === 'combinePaths') nested--

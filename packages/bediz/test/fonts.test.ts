@@ -1,10 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { Worker } from 'node:worker_threads'
 import { createCanvas, FontKey, GlobalFonts, getTextRenderer, setTextRenderer } from '@code-a-man/bediz'
 import { afterEach, expect, test } from 'vitest'
 
-const face = readFileSync('../../assets/SpaceGrotesk-Bold.ttf')
+const fontPath = resolve('../../assets/SpaceGrotesk-Bold.ttf')
+const face = readFileSync(fontPath)
+const modulePath = createRequire(import.meta.url).resolve('@code-a-man/bediz')
 function narrow() {
   const bytes = Buffer.from(face)
   const head = bytes.readUInt32BE(bytes.indexOf('head') + 8)
@@ -17,7 +22,109 @@ afterEach(() => {
   setTextRenderer('portable')
 })
 
+const installed =
+  process.platform === 'darwin' || process.platform === 'win32'
+    ? 'Arial'
+    : ['/usr/share/fonts/dejavu/DejaVuSans.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'].some(
+          (path) => existsSync(path),
+        )
+      ? 'DejaVu Sans'
+      : undefined
+
+test.skipIf(!installed || process.env.DISABLE_SYSTEM_FONTS_LOAD)(
+  'system fonts are discoverable without loading every face into memory',
+  () => {
+    const name = installed ?? ''
+    expect(GlobalFonts.has(name)).toBe(true)
+    const record = GlobalFonts.families.find((item) => item.family === name)
+    expect(record?.styles).toContainEqual({ weight: 400, width: 'normal', style: 'normal' })
+    const count = GlobalFonts.families.reduce((n, f) => n + f.styles.length, 0)
+    expect(GlobalFonts.setAlias(name, 'InstalledAlias')).toBe(true)
+    expect(GlobalFonts.has('InstalledAlias')).toBe(true)
+    expect(GlobalFonts.families.find((item) => item.family === name)).toEqual(record)
+    expect(GlobalFonts.removeAll()).toBe(count)
+    expect(GlobalFonts.has('InstalledAlias')).toBe(false)
+    expect(GlobalFonts.has(name)).toBe(false)
+    expect(GlobalFonts.loadSystemFonts()).toBeGreaterThan(0)
+    expect(GlobalFonts.has(name)).toBe(true)
+  },
+)
+
+test.skipIf(
+  process.platform !== 'darwin' ||
+    !existsSync('/System/Library/Fonts/Supplemental/NISC18030.ttf') ||
+    !existsSync('/System/Library/Fonts/Supplemental/Skia.ttf'),
+)('system discovery reads legacy bitmap and variable font styles', () => {
+  GlobalFonts.loadSystemFonts()
+  const families = GlobalFonts.families
+  for (const [family, weight] of [
+    ['GB18030 Bitmap', 0],
+    ['Skia', 5],
+  ] as const) {
+    expect(families.find((f) => f.family === family)?.styles, family).toContainEqual({
+      weight,
+      width: 'ultra-condensed',
+      style: 'normal',
+    })
+  }
+})
+
+test('the default wdth axis maps to the nearest stretch, rounding ties upward', () => {
+  // Replace STAT with one variable width axis while preserving OS/2 and all outlines.
+  const fvar = Buffer.from('0001000000100002000100140000000877647468000000000000000000c8000000000100', 'hex')
+  const bytes = Buffer.concat([face, fvar])
+  const entry = bytes.indexOf('STAT')
+  bytes.write('fvar', entry)
+  bytes.writeUInt32BE(face.length, entry + 8)
+  bytes.writeUInt32BE(fvar.length, entry + 12)
+  for (const [value, width] of [
+    [1, 'ultra-condensed'],
+    [93.75, 'normal'],
+    [137.5, 'extra-expanded'],
+  ] as const) {
+    bytes.writeInt32BE(value * 65536, face.length + 24)
+    const alias = `Width ${value}`
+    expect(GlobalFonts.register(bytes, alias)).toBeTruthy()
+    expect(GlobalFonts.families.find((f) => f.family === alias)?.styles).toEqual([
+      { weight: 700, width, style: 'normal' },
+    ])
+  }
+})
+
+test('worker registrations survive exit without replacing the host system font settings', async () => {
+  if (!process.env.DISABLE_SYSTEM_FONTS_LOAD) GlobalFonts.loadSystemFonts()
+  const count = GlobalFonts.families.length
+  const ids = await Promise.all(
+    ['WorkerOne', 'WorkerTwo'].map(async (alias) => {
+      const worker = new Worker(
+        `
+      const { workerData, parentPort } = require('node:worker_threads')
+      const { GlobalFonts } = require(workerData.modulePath)
+      const key = GlobalFonts.registerFromPath(workerData.fontPath, workerData.alias)
+      parentPort.postMessage(key.typefaceId)
+      `,
+        {
+          eval: true,
+          workerData: { modulePath, fontPath, alias },
+          env: { ...process.env, DISABLE_SYSTEM_FONTS_LOAD: '1' },
+        },
+      )
+      const [[id], [exit]] = await Promise.all([once(worker, 'message'), once(worker, 'exit')])
+      expect(exit).toBe(0)
+      return id
+    }),
+  )
+  expect(ids[0]).toBe(ids[1])
+  expect(GlobalFonts.has('WorkerOne')).toBe(true)
+  expect(GlobalFonts.has('WorkerTwo')).toBe(true)
+  const key = GlobalFonts.registerFromPath(fontPath)
+  if (!key) throw Error('font rejected')
+  expect(GlobalFonts.remove(key)).toBe(true)
+  expect(GlobalFonts.families.length).toBe(count)
+})
+
 test('registration, aliasing and batch removal invalidate live lookups without changing recorded text', async () => {
+  GlobalFonts.removeAll()
   const canvas = createCanvas(120, 52)
   const c = canvas.getContext('2d')
   const a = GlobalFonts.register(face, 'Fallback')
@@ -39,6 +146,39 @@ test('registration, aliasing and batch removal invalidate live lookups without c
   expect(GlobalFonts.has('Late')).toBe(false)
   expect(GlobalFonts.removeAll()).toBe(1)
   expect(await before).toEqual(canvas.encodeSync('png'))
+})
+
+test('a failed registry write keeps previous keys and aliases valid', () => {
+  GlobalFonts.removeAll()
+  const key = GlobalFonts.register(face, 'Before')
+  if (!key) throw Error('font rejected')
+  const before = GlobalFonts.families
+  const invalid = { toLowerCase: () => 'invalid' }
+  expect(() => Reflect.apply(GlobalFonts.register, GlobalFonts, [narrow(), invalid])).toThrow()
+  expect(GlobalFonts.families).toEqual(before)
+  expect(GlobalFonts.remove(key)).toBe(true)
+  expect(GlobalFonts.families).toEqual([])
+})
+
+test('queued encodes keep the correct font across slot changes and jobs without text', async () => {
+  expect(GlobalFonts.register(face, 'Wide')).toBeTruthy()
+  expect(GlobalFonts.register(narrow(), 'Narrow')).toBeTruthy()
+  const sprite = createCanvas(2, 2)
+  const frames = ['Wide', '', 'Wide', 'Narrow', 'Narrow', 'Wide'].map((name, i) => {
+    const canvas = createCanvas(90, 44)
+    const ctx = canvas.getContext('2d')
+    if (i === 2 || i === 4) ctx.drawImage(sprite, 0, 0)
+    if (name) {
+      ctx.font = `32px ${name}`
+      ctx.fillText('Ag', 2, 35)
+    }
+    return canvas
+  })
+  const expected = frames.map((canvas) => canvas.encodeSync('png'))
+  expect(expected[0]).not.toEqual(expected[3])
+  const queued = frames.map((canvas) => canvas.encode('png'))
+  GlobalFonts.removeAll()
+  expect(await Promise.all(queued)).toEqual(expected)
 })
 
 test('width, angle and weight descriptors select actual outlines and restore with the context', () => {
@@ -83,6 +223,19 @@ test('font lists and metadata are snapshots, invalid descriptors register nothin
   expect(GlobalFonts.hasVariations('Grotesk', 700, 5, 0)).toBe(false)
   expect(GlobalFonts.removeAll()).toBe(1)
   expect(GlobalFonts.families).toEqual([])
+})
+
+test.each([true, false])('file and buffer registrations have independent keys (file first %s)', (first) => {
+  const file = () => GlobalFonts.registerFromPath(fontPath, 'FromPath')
+  const buffer = () => GlobalFonts.register(face, 'FromBuffer')
+  const a = first ? file() : buffer()
+  const b = first ? buffer() : file()
+  if (!a || !b) throw Error('font rejected')
+  expect(GlobalFonts.remove(a)).toBe(true)
+  expect(GlobalFonts.has(first ? 'FromBuffer' : 'FromPath')).toBe(true)
+  expect(GlobalFonts.remove(b)).toBe(true)
+  const keys = [file(), buffer()]
+  expect(GlobalFonts.removeBatch(keys.filter((k) => k !== null))).toBe(2)
 })
 
 test('a directory registration retains its original bytes until removal', () => {
@@ -204,4 +357,46 @@ test.skipIf(process.platform !== 'darwin')('system italic changes ink without ch
   expect(pixels.some((v, i) => i % 4 === 3 && v > 0 && v < 255)).toBe(true)
   ctx.font = '32px SystemInk'
   expect(ctx.measureText('H').actualBoundingBoxRight).toBe(plain.actualBoundingBoxRight)
+})
+
+test('workers share registered bytes, aliases and removals with an already configured context', async () => {
+  GlobalFonts.removeAll()
+  const key = GlobalFonts.registerFromPath(fontPath, 'SharedWorkerFont')
+  if (!key) throw Error('font rejected')
+  const worker = new Worker(
+    `
+    const {workerData,parentPort}=require('node:worker_threads')
+    const {GlobalFonts,createCanvas}=require(workerData)
+    const ctx=createCanvas(100,40).getContext('2d')
+    ctx.font='40px SharedWorkerFont'
+    parentPort.on('message',name=>{
+      if(name==='alias') GlobalFonts.setAlias('SharedWorkerFont','FromWorker')
+      parentPort.postMessage([GlobalFonts.has('SharedWorkerFont'),GlobalFonts.has('FromWorker'),GlobalFonts.has('Changed'),GlobalFonts.has('SharedWorkerFont')?ctx.measureText('Bediz 123').width:0])
+    })
+  `,
+    { eval: true, workerData: modulePath },
+  )
+  async function query(action: string) {
+    const result = once(worker, 'message')
+    worker.postMessage(action)
+    return (await result)[0]
+  }
+  try {
+    const ctx = createCanvas(100, 40).getContext('2d')
+    ctx.font = '40px SharedWorkerFont'
+    const size = ctx.measureText('Bediz 123').width
+    expect(await query('initial')).toEqual([true, false, false, size])
+    expect(await query('alias')).toEqual([true, true, false, size])
+    expect(GlobalFonts.has('FromWorker')).toBe(true)
+    expect(GlobalFonts.remove(key)).toBe(true)
+    expect(await query('removed')).toEqual([false, false, false, 0])
+    const data = narrow()
+    expect(GlobalFonts.register(data, 'Changed')).toBeTruthy()
+    data.fill(0)
+    expect(GlobalFonts.setAlias('Changed', 'SharedWorkerFont')).toBe(true)
+    expect(await query('again')).toEqual([true, false, true, size / 2])
+  } finally {
+    await worker.terminate()
+  }
+  expect(GlobalFonts.has('Changed')).toBe(true)
 })

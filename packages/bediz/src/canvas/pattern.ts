@@ -1,4 +1,5 @@
-import { type Image, ImageData, images, svgViewport } from '../image/assets.js'
+import { type Image, images, svgViewport } from '../image/assets.js'
+import { ImageData, type ImageDataArray, pixelBytes } from '../image/pixels.js'
 import type { Canvas } from './canvas.js'
 import { CanvasPattern, frame, isCanvas, modesForPattern, type Repetition } from './frame.js'
 import { domString, invalid, requireArgs } from './webidl.js'
@@ -6,7 +7,7 @@ import { domString, invalid, requireArgs } from './webidl.js'
 export function createPattern(
   target: Canvas,
   count: number,
-  source: Canvas | Image | ImageData,
+  source: Canvas | Image | ImageData<ImageDataArray>,
   repetition: Repetition,
 ): CanvasPattern | null {
   const prefix = "Failed to execute 'createPattern' on 'CanvasRenderingContext2D': "
@@ -44,7 +45,8 @@ export function createPattern(
     if (!state?.bitmap) return null
     return new CanvasPattern(state.bitmap, repeat, 'image')
   }
-  const { width, height, data, colorSpace } = source as ImageData
+  const { width, height, data, colorSpace } = source as ImageData<ImageDataArray>
+  if (!width || !height) throw new Error('Failed to copy image data')
   if (!data.byteLength) throw new Error('ImageData pixel buffer is detached')
-  return new CanvasPattern({ data: Buffer.from(data), width, height, colorSpace }, repeat, 'data')
+  return new CanvasPattern({ data: pixelBytes(data), width, height, colorSpace }, repeat, 'data')
 }

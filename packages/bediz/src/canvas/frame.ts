@@ -3,12 +3,12 @@ import { color } from '../css/color.js'
 import {
   type Bitmap,
   type ColorSpace,
-  type ImageDataSettings,
   imageLevel,
   inSpace,
   type SvgSource,
   svgTile,
 } from '../image/assets.js'
+import { maxRasterPixels } from '../image/pixels.js'
 import { type Command, job, render } from '../native/binding.js'
 import { defaultFont } from '../text/fonts.js'
 import type { Align, Baseline, Direction } from '../text/measure.js'
@@ -16,6 +16,7 @@ import { noSpacing } from '../text/spacing.js'
 import type { Canvas } from './canvas.js'
 import { domString, finite, invalid, matrixDictionary, numeric, requireArgs } from './webidl.js'
 
+export type Antialias = 'default' | 'none' | 'gray' | 'subpixel'
 export type Cap = 'butt' | 'round' | 'square'
 export type Join = 'miter' | 'round' | 'bevel'
 export const caps: Cap[] = ['butt', 'round', 'square']
@@ -184,6 +185,7 @@ function defaults() {
     shadowOffsetY: 0,
     globalAlpha: 1,
     globalCompositeOperation: 'source-over',
+    antialias: 'default' as Antialias,
     imageSmoothingEnabled: true,
     imageSmoothingQuality: 'low' as ImageSmoothingQuality,
     font: defaultFont,
@@ -198,7 +200,8 @@ function defaults() {
 
 export const SvgExportFlag = { ConvertTextToPaths: 1, NoPrettyXML: 2, RelativePathEncoding: 4 } as const
 export type SvgExportFlag = (typeof SvgExportFlag)[keyof typeof SvgExportFlag]
-export interface ContextAttributes extends ImageDataSettings {
+export interface ContextAttributes {
+  colorSpace?: ColorSpace
   alpha?: boolean
   colorType?: 'unorm8' | 'float16'
   desynchronized?: boolean
@@ -258,10 +261,13 @@ export function contextOptions(settings: ContextAttributes, svg: boolean) {
   } as const
 }
 
-export function dimension(value: number, name: 'width' | 'height', svg: boolean) {
+export function dimension(value: number, name: 'width' | 'height', svg: boolean, initial = false) {
   const type = svg ? 'SVGCanvas' : 'HTMLCanvasElement'
-  const n = numeric(value, `Failed to set the '${name}' property on '${type}': `) >>> 0
-  return n <= 0x7fffffff ? n : name === 'width' ? 300 : 150
+  const input = numeric(value, `Failed to set the '${name}' property on '${type}': `)
+  const n = input >>> 0
+  // Constructors distinguish explicit zero from a value that converts to zero.
+  if (n > 0x7fffffff || (initial && n === 0 && input !== 0)) return name === 'width' ? 300 : 150
+  return n
 }
 
 const paints = new Set([
@@ -272,6 +278,7 @@ const paints = new Set([
   'fillText',
   'strokeText',
   'drawImage',
+  'drawFloatImage',
   'solidImage',
   'drawSvg',
   'putImageData',
@@ -309,11 +316,15 @@ export class Frame {
       !Number.isInteger(h) ||
       w < 0 ||
       h < 0 ||
-      Math.max(1, w) * Math.max(1, h) > 32000000
+      Math.max(1, w) * Math.max(1, h) > maxRasterPixels
     )
       throw new RangeError('Invalid canvas size')
     if (colorSpace === 'display-p3') this.add('displayP3')
     if (!alpha) this.makeOpaque()
+  }
+  enableFloat16() {
+    this.colorType = 'float16'
+    this.commands.splice(this.alpha ? 0 : 1, 0, { op: 'float16', args: [], text: '' })
   }
   makeOpaque() {
     this.alpha = false
@@ -321,7 +332,7 @@ export class Frame {
   }
   resize(w: number, h: number) {
     const next = new Frame(w, h, this.colorSpace, this.svg, this.alpha)
-    next.colorType = this.colorType
+    if (this.colorType === 'float16') next.enableFloat16()
     next.desynchronized = this.desynchronized
     next.willReadFrequently = this.willReadFrequently
     if (this.annotations) next.annotations = []
@@ -339,14 +350,17 @@ export class Frame {
     // Collapse completed paints when source snapshots dwarf the target.
     // Replay the current path, clip and state stack over the saved pixels.
     if (this.bytes >= 32 * 1024 * 1024 && this.bytes > this.w * this.h * 8 && !this.empty && paints.has(op)) {
-      const read = this.alpha ? undefined : [0, 0, this.w, this.h]
-      const pixels = render(job(this.w, this.h, this.commands, this.resources, 'raw', undefined, read))
-      this.replacePixels(pixels)
+      const half = this.colorType === 'float16'
+      const read = this.alpha || half ? undefined : [0, 0, this.w, this.h]
+      const pixels = render(
+        job(this.w, this.h, this.commands, this.resources, half ? 'data' : 'raw', undefined, read),
+      )
+      this.replacePixels(pixels, half)
     }
   }
   // A complete putImageData ignores the current clip and transform. Keep
   // drawing state and paths, but no earlier paint can affect these pixels.
-  replacePixels(pixels: Buffer) {
+  replacePixels(pixels: Buffer, stored = false) {
     this.snapshot = undefined
     this.layer = undefined
     this.resources = [pixels]
@@ -354,10 +368,11 @@ export class Frame {
     this.font = undefined
     this.fontAxes = undefined
     this.commands = this.commands.filter((c) => !paints.has(c.op) && c.op !== 'font' && c.op !== 'systemFont')
-    this.commands.splice(this.alpha ? 0 : 1, 0, {
+    const header = Number(!this.alpha) + Number(this.colorType === 'float16')
+    this.commands.splice(header, 0, {
       op: 'putImageData',
       args: [0, this.w, this.h, 0, 0, 0, 0, this.w, this.h],
-      text: '',
+      text: stored ? 'stored' : '',
     })
   }
   fill() {
@@ -388,7 +403,7 @@ export class Frame {
   get empty() {
     return !this.w || !this.h
   }
-  pixels(method: string) {
+  pixels(method: string, half = false) {
     if (this.empty)
       throw new DOMException(
         `Failed to execute '${method}' on 'CanvasRenderingContext2D': The image argument is a canvas element with a width or height of 0.`,
@@ -396,8 +411,8 @@ export class Frame {
       )
     // Immutable and private. Repeated worker jobs can share the snapshot,
     // while further drawing invalidates it and allocates a new one.
-    if (!this.snapshot) {
-      const pixels = render(job(this.w, this.h, this.commands, this.resources, 'raw'))
+    if (this.snapshot?.length !== this.w * this.h * (half ? 8 : 4)) {
+      const pixels = render(job(this.w, this.h, this.commands, this.resources, half ? 'data' : 'raw'))
       this.snapshot = Buffer.from(new SharedArrayBuffer(pixels.length))
       this.snapshot.set(pixels)
     }

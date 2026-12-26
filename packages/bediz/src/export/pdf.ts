@@ -1,6 +1,7 @@
 import { Canvas } from '../canvas/canvas.js'
 import type { CanvasRenderingContext2D } from '../canvas/context.js'
 import { frame } from '../canvas/frame.js'
+import { maxRasterPixels } from '../image/pixels.js'
 import { type Command, job, render } from '../native/binding.js'
 
 export interface Rect {
@@ -52,7 +53,7 @@ export class PDFDocument {
   beginPage(width: number, height: number, rect?: Rect | null): CanvasRenderingContext2D {
     const w = Math.round(width)
     const h = Math.round(height)
-    if (this.#closed || !(w > 0 && h > 0 && w * h <= 32000000)) throw Error('Failed to begin page')
+    if (this.#closed || !(w > 0 && h > 0 && w * h <= maxRasterPixels)) throw Error('Failed to begin page')
     this.endPage()
     this.#page = new Canvas(w, h)
     frame(this.#page).annotations = []

@@ -82,3 +82,68 @@ priv fn system_fill(mut c: bediz.Canvas, data: [u8], axes: [u8], text: str, a: [
     c.fill_glyph_mask(move alpha,l.to_u64(),t.to_u64(),r.to_u64(),b.to_u64(),ink,color)
     true
 }
+
+// Only scripts requiring contextual shaping enter the platform bridge.
+// An unavailable provider leaves the built-in OpenType path in control.
+priv fn text_layout(data: [u8], text: str, size: f64, rtl: bool, letter: f64) -> bediz.TextLayout needs { Node } {
+    if text.len() == 0 || text.len() > 65536 || std.text.is_ascii(text) || !(size > 0.0 && size <= 16384.0) { return bediz.TextLayout {} }
+    let complex = false
+    let step = letter
+    for cp in text.chars() {
+        if (cp >= 0x590 && cp <= 0x97f) || (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff) {
+            // Cursive scripts ignore letter spacing. Indic vowels and
+            // conjuncts receive spacing once per grapheme cluster.
+            if (cp >= 0x600 && cp < 0x900) || cp >= 0xfb50 { step = 0.0 }
+            complex = true
+            break
+        }
+    }
+    if !complex { return bediz.TextLayout {} }
+    let bytes = std.bytes.of_str(text)
+    let cap = 2*bytes.len()
+    let out = Vec.filled<f64>(1+4*cap,0.0)
+    let flags = if rtl { 1i32 } else { 0i32 }
+    if step != 0.0 { flags += 2 }
+    let count = Node.platform_layout(data,data.len(),bytes,bytes.len(),size,flags,mut out,cap)
+    if count == 0 || count > cap || !out[0].is_finite() { return bediz.TextLayout {} }
+    let layout = bediz.TextLayout { width: out[0], glyphs: Vec.with_capacity<bediz.PositionedGlyph>(count) }
+    let offset = 0.0
+    for i in 0..count {
+        let k = 1+4*i
+        if i > 0 && out[k+3] != out[k-1] { offset += step }
+        if !(out[k] >= 0.0 && out[k] <= 65535.0 && out[k+1].is_finite() && out[k+2].is_finite()) { return bediz.TextLayout {} }
+        layout.glyphs.push(bediz.PositionedGlyph { id: out[k].to_u64(), x: out[k+1]+offset, y: out[k+2] })
+    }
+    layout.width += offset + step
+    move layout
+}
+
+// No argument reads the generation without allocating a buffer. Supplying
+// a generation reads that snapshot or atomically replaces it with argument 2.
+@c_fn("bediz_system_font_store")
+pub fn font_store(env: Handle, info: Handle) -> Option<Handle> {
+    provide { Node } {
+        let argc = 2u64
+        let args = [0u64; 2]
+        let ignored = 0u64
+        let result = 0u64
+        if Node.args(env,info,mut argc,mut args,.None,mut ignored) != 0 || argc > 2 { return failure(env) }
+        let version = Node.font_version()
+        if argc > 0 && Node.get_uint(env, Handle { raw:args[0] },mut version) != 0 { return failure(env) }
+        if argc == 2 {
+            let (ptr,n) = buffer_info(env,Handle { raw:args[1] },256*1024*1024) catch { Invalid {} => return failure(env) }
+            version = Node.font_write(version,ptr,n)
+            if version == std.u32.MAX { return failure(env) }
+        } else if argc == 1 {
+            let n = Node.font_read(version,0,0)
+            let ptr = 0u64
+            if n != 0 {
+                if Node.allocate(env,n,mut ptr,mut result) != 0 { return failure(env) }
+                if Node.font_read(version,ptr,n) == n { return .Some(Handle { raw:result }) }
+            }
+            version = 0
+        }
+        if Node.make_uint(env,version,mut result) != 0 { return failure(env) }
+        .Some(Handle { raw:result })
+    }
+}

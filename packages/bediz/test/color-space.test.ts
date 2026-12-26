@@ -1,4 +1,4 @@
-import { createCanvas, ImageData, loadImage } from '@code-a-man/bediz'
+import { createCanvas, ImageData, loadImage, Path2D } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
 const p3 = { colorSpace: 'display-p3' } as const
@@ -27,6 +27,30 @@ test('the first context selects the gamut for drawing, resize and reset', () => 
     expect([...canvas.data().subarray(0, 4)]).toEqual([63, 126, 216, 255])
     expect([...ctx.getImageData(0, 0, 1, 1, srgb).data]).toEqual([31, 128, 223, 255])
   }
+})
+
+test('Display P3 fills and strokes retain colors outside the sRGB gamut', () => {
+  const ctx = createCanvas(7, 1).getContext('2d', p3)
+  ctx.fillStyle = 'color(display-p3 1 0 0)'
+  ctx.fillRect(0, 0, 1, 1)
+  ctx.strokeStyle = 'color(display-p3 0 100% 0)'
+  ctx.moveTo(1, 0.5)
+  ctx.lineTo(2, 0.5)
+  ctx.stroke()
+  // Record enough polygons to exercise command packing.
+  ctx.fillStyle = 'color(display-p3 1 .6 .2)'
+  for (let x = 2; x < 7; x++) {
+    const path = new Path2D()
+    path.moveTo(x, 0)
+    path.lineTo(x + 1, 0)
+    path.lineTo(x + 1, 1)
+    path.lineTo(x, 1)
+    path.closePath()
+    ctx.fill(path)
+  }
+  const pixels = ctx.getImageData(0, 0, 7, 1, p3).data
+  expect([...pixels.slice(0, 8)]).toEqual([255, 0, 0, 255, 0, 255, 0, 255])
+  for (let i = 8; i < pixels.length; i += 4) expect([...pixels.slice(i, i + 4)]).toEqual([255, 153, 51, 255])
 })
 
 test('image data converts before premultiplication and stays independent of its source', () => {

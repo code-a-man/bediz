@@ -246,6 +246,14 @@ test('WebP preserves transparency, opaque contexts and converts P3 to sRGB', asy
   expect(pa).toBe(255)
 })
 
+test('AVIF reads lossless RGB and alpha from @napi-rs/canvas 1.2.1', async () => {
+  const bytes = readFileSync(new URL('./fixtures/napi-rs.avif', import.meta.url))
+  expect(await decodePixels(bytes, 3, 1)).toEqual([255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 0, 0])
+  await expect(loadImage(bytes.subarray(0, bytes.length - 1))).rejects.toMatchObject({
+    name: 'EncodingError',
+  })
+})
+
 test('AVIF honors quality, config options, lossless mode and clamping', async () => {
   expect(ChromaSubsampling).toEqual({ Yuv444: 0, Yuv422: 1, Yuv420: 2, Yuv400: 3 })
   const sample = sampleCanvas()

@@ -29,11 +29,58 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
     }
     let json = std.text.from_utf8(payload)?
     let req = std.json.decode<Request>(json)?
+    if req.format == "streamNext" || req.format == "streamCancel" {
+        if req.commands.len() != 1 || req.commands[0].args.len() != 1 { fail Invalid {} }
+        let id = req.commands[0].args[0].to_u64()
+        let enc = std.hot.box_take<Encoders>(input.encoder)
+        defer std.hot.box_put(input.encoder,move enc)
+        let saved = enc.streams.remove(id)
+        if req.format == "streamCancel" { return [] }
+        let .Some(stream) = move saved else { fail Invalid {} }
+        let chunk = stream.next()?
+        if chunk.len() > 0 { let _ = enc.streams.insert(id,move stream) }
+        return move chunk
+    }
+    if req.format == "emoji" && req.commands.len() == 1 {
+        if req.w == 0 || req.w > 512 || req.commands[0].text.len() > 512 { fail Invalid {} }
+        let text = std.bytes.of_str(req.commands[0].text)
+        if text.len() == 0 { fail Invalid {} }
+        // The font stays in the JS buffer for this synchronous call. Avoid
+        // copying an entire bitmap font to fetch a single glyph.
+        let font = 0u64
+        if Node.element(input.env,input.resources,input.base,mut font) != 0 { fail Invalid {} }
+        let (addr,len) = buffer_info(input.env,Handle { raw: font })?
+        // CoreText writes RGBA directly. HarfBuzz returns an embedded PNG.
+        let cap = if std.os.target() is .MacOs { 4*req.w.to_u64()*req.w.to_u64() } else { 262144u64 }
+        let out = Vec.filled<u8>(cap,0)
+        let size = Node.emoji(addr,len,text,text.len(),req.w,mut out,cap)
+        if size == cap { return move out }
+        if size == 0 || size > cap { return [] }
+        return out.slice(0,size)
+    }
+    if req.format == "gifFrame" {
+        if req.commands.len() != 1 || req.w > 65535 || req.h > 65535 { fail Invalid {} }
+        let a = req.commands[0].args.view_of()
+        if a.len() != 6 && a.len() != 9 { fail Invalid {} }
+        let rgba = if req.w == 0 || req.h == 0 { [] } else { asset(input,0)? }
+        if rgba.len() != req.w.to_u64()*req.h.to_u64()*4 { fail Invalid {} }
+        let frame = bediz.gif_frame(rgba.view_of(),req.w,req.h,a[0].to_u32(),a[1].to_u32(),a[2].to_u32(),
+            a[3].to_i64(),a[4].to_u32(),a[5].to_u32())?
+        if a.len() == 6 { return move frame }
+        let repeat: Option<u16> = if a[8] < 0.0 { .None } else { .Some(a[8].to_u16()) }
+        let out = bediz.gif_header(a[6].to_u16(),a[7].to_u16(),repeat)
+        out.push_bytes(frame)
+        return move out
+    }
     if req.format == "reduce" && req.commands.len() == 1 {
         let a = req.commands[0].args.view_of()
         if a.len() != 8 { fail Invalid {} }
-        let source = image_data(input, a)?
-        return source.canvas_reduced(a[3].to_u32(), a[4].to_u32(), a[5].to_u32(), a[6].to_u32(), a[7].to_u32(), req.w, req.h)?
+        let addr = rgba_address(input,a)?
+        return bediz.ImageData.canvas_reduced_rows(a[1].to_u32(),a[2].to_u32(),a[3].to_u32(),a[4].to_u32(),
+            a[5].to_u32(),a[6].to_u32(),a[7].to_u32(),req.w,req.h,{ at,mut dst =>
+                let size = dst.len()
+                let _ = Node.copy(mut dst,addr+at,size)
+            })?
     }
     if req.format == "convert" && req.commands.len() == 1 {
         let a = req.commands[0].args.view_of()
@@ -85,17 +132,29 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
         let .Ok(pixels) = try bediz.svg_tile(data,a[0].to_u32(),a[1].to_u32(),req.w,req.h,a[2] != 0.0,.Browser) else { fail Invalid {} }
         return move pixels
     }
-    if req.format == "decode" {
-        let encoded = asset(input, 0)?
+    if req.format == "decode" || req.format == "decodeInto" {
+        // An uncompressed RGBA8 PNG can exceed the raster size by its
+        // scanline tags, stored deflate blocks and chunk headers.
+        let encoded = asset(input,0,image.MAX_RASTER_PIXELS*4+1024*1024)?
         let profile = 0u32
-        // ISO BMFF files carry an ftyp box. libavif validates the brands.
         let decoded = if encoded.len() >= 12 && std.bytes.load_u32_be(encoded,4) == 0x66747970 {
+            if req.format == "decodeInto" { fail Invalid {} }
             let (w,h) = avif_pixels(input.env,encoded,mut profile,mut result)?
-            image.Image { w, h, pixels: [] }
+            image.Image { w,h,pixels:[] }
         } else {
-            let source = bediz.png_color_space(encoded)
+            let (frame,source) = bediz.decode_raster(encoded)?
             if source != .SRGB { profile = if source == .DisplayP3 { 1u32 } else { 2u32 } }
-            image.decode(encoded, image.Caps.default())?
+            move frame
+        }
+        // JavaScript can supply a private output buffer in the dimensions
+        // slot. Verify the actual decoded length before overwriting it.
+        if req.format == "decodeInto" {
+            let spare = 0u64
+            if Node.element(input.env,input.resources,1,mut spare) != 0 { fail Invalid {} }
+            let (addr,len) = buffer_info(input.env,Handle { raw: spare },image.MAX_RASTER_PIXELS*4)?
+            if len != decoded.pixels.len() { fail Invalid {} }
+            let _ = Node.write_bytes(addr,decoded.pixels,len)
+            result = spare
         }
         // Growing a full decoded buffer for an eight-byte trailer can
         // relocate the entire image. Return dimensions in a separate slot.
@@ -133,7 +192,19 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
     if req.format == "fontInstance" && req.commands.len() == 1 {
         let font = bediz.Font.for_drawing(asset(input,0)?)?
         let cmd = req.commands[0]
-        return font.variable_snapshot(cmd.args.view_of(),cmd.text)?
+        let features = if cmd.op == "fontInstanceFeatures" { asset(input,1)? } else { [] }
+        return font.variable_run(cmd.args.view_of(),cmd.text,features.view_of())?
+    }
+    if req.format == "bidiOrder" && req.commands.len() == 1 {
+        let cmd = req.commands[0]
+        if cmd.args.len() != 1 || cmd.text.len() > 65536 { fail Invalid {} }
+        let chars: Vec<u32> = []
+        for cp in cmd.text.chars() { let code: u32 = cp; chars.push(code) }
+        let order = Vec.filled<i32>(chars.len(),0)
+        if chars.len() == 0 || Node.bidi_order(chars,chars.len(),cmd.args[0].to_i32(),mut order) == 0 { return [] }
+        let out = Vec.with_capacity_u8(chars.len()*4)
+        for index in order { out.push_u32_be(index.to_u32()) }
+        return move out
     }
     if req.format == "fontCoverage" && req.commands.len() == 1 {
         let font = bediz.Font.for_drawing(asset(input,0)?)?

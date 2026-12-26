@@ -1,6 +1,7 @@
 import { type Dirent, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { job, render } from '../native/binding.js'
+import { catalogFace, clearCatalog, selectInstalled, systemCatalog } from './catalog.js'
 import {
   type CanvasFontStretch,
   choose,
@@ -10,187 +11,232 @@ import {
   type FontVariationAxis,
   fileStyle,
   literal,
-  readFace,
   type Selection,
   slants,
   stretches,
   type Variations,
   widths,
 } from './face.js'
-import { metricsOnly, tracking } from './sfnt.js'
-import { fallback, generic, isCollection, mac, member, members, read } from './system.js'
+import { defaults, fontFeatures, syntheticCaps, type TextSettings } from './features.js'
+import {
+  add,
+  addSystemAlias,
+  clearPreviousFaces,
+  type DeclaredFace,
+  type FontKey,
+  faces,
+  families,
+  nodeCanvasKeys,
+  paths,
+  register,
+  rememberPath,
+  remove,
+  renderer,
+  revision,
+  sameStyle,
+  setSystem,
+  showSystem,
+  syncFonts,
+  systemAliases,
+  update,
+} from './registry.js'
+import { table, tracking } from './sfnt.js'
+import { clearSystemCaches, fallback, generic, mac, members, read } from './system.js'
 
-let sequence = 0
-export class FontKey {
-  readonly #id = ++sequence
-  get typefaceId() {
-    return this.#id
+export { FontKey, getTextRenderer, setTextRenderer, type TextRenderer } from './registry.js'
+
+// A node-canvas declaration owns its aliases independently of GlobalFonts,
+// even when both APIs register the same font file.
+export function registerFont(
+  path: string,
+  face: { family: string; weight?: string | number; style?: string },
+) {
+  const family = face?.family
+  if (typeof family !== 'string')
+    throw new TypeError('registerFont requires a fontFace with a "family" property')
+  const { weight, style } = face
+  const selection: Partial<Selection> = {}
+  if (typeof weight === 'number' || typeof weight === 'string') {
+    const parsed = descriptors({ weight })
+    if (parsed && String(weight).trim().toLowerCase() !== 'auto') selection.weight = parsed.weight
+  }
+  if (typeof style === 'string') {
+    const parsed = descriptors({ style })
+    if (parsed && style.trim().toLowerCase() !== 'auto') selection.angle = parsed.angle
+  }
+  const bytes = read(path)
+  if (
+    !bytes ||
+    !update(() =>
+      register(bytes, family, selection, { declaration: JSON.stringify([path, family, selection]) }),
+    )
+  ) {
+    throw new Error(`Failed to register font from "${path}" with family "${family}"`)
   }
 }
-type Entry = { face: Face; selection: Selection; actual: Selection; key: FontKey; installed: boolean }
-type Family = { entries: (Entry & { name: string })[] }
-const families = new Map<string, Family>()
-const faces = new Map<FontKey, Face>()
-const installedKeys = new Set<FontKey>()
-const paths = new Map<string, FontKey>()
-let revision = 0
 
-function add(name: string, entry: Entry) {
-  if (!name) return
-  const id = name.toLowerCase()
-  const family: Family = families.get(id) ?? { entries: [] }
-  const index = family.entries.findIndex((e) => e.key === entry.key && e.name === name)
-  if (index >= 0) family.entries.splice(index, 1)
-  family.entries.push({ ...entry, name })
-  families.set(id, family)
-  revision++
+export function deregisterAllFonts() {
+  update(() => remove(new Set(nodeCanvasKeys.keys())))
 }
 
-// A recording can still own the font after remove(). Reuse its immutable
-// bytes on registration of the same unchanged buffer, without retaining it.
-const previous = new WeakMap<Uint8Array, WeakRef<Face>>()
-function register(data: Uint8Array, alias?: string, selection?: Selection) {
-  let face = previous.get(data)?.deref()
-  if (!face?.source.equals(data)) face = undefined
-  let key: FontKey | undefined
-  for (const [id, f] of faces) {
-    if (f === face || (f.source.length === data.length && f.source.equals(data))) {
-      if (installedKeys.has(id) !== !selection) {
-        face = f
-        continue
-      }
-      key = id
-      face = f
-      break
-    }
-  }
-  if (!face) {
-    const copy = Buffer.from(data)
-    const bytes = isCollection(copy) ? member(copy, 0) : copy
-    if (bytes) {
-      face = readFace(bytes)
-      if (!face && renderer === 'portable') {
-        const empty = metricsOnly(bytes)
-        if (empty) {
-          face = readFace(empty)
-          if (face) {
-            face.source = bytes
-            face.metricsOnly = true
-          }
-        }
-      }
-    }
-  }
-  if (!face || (!face.family && !alias)) return null
-  if (renderer === 'system' && face.metricsOnly) return null
-  previous.set(data, new WeakRef(face))
-  key ??= new FontKey()
-  faces.set(key, face)
-  if (!selection) installedKeys.add(key)
-  const actual = fileStyle(face)
-  const entry = { key, face, actual, selection: selection ?? actual, installed: !selection }
-  add(face.family, entry)
-  if (alias) add(alias, entry)
-  return key
+export function clearFontCaches() {
+  clearSystemCaches()
+  clearCatalog()
+  clearPreviousFaces()
+  instances = new WeakMap()
+  resolved = new WeakMap()
 }
 
-function remove(keys: Set<FontKey>) {
+function loadDirectory(dir: string): number {
+  let files: Dirent[]
+  try {
+    files = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return 0
+  }
   let count = 0
-  for (const key of keys) if (faces.delete(key)) count++
-  if (!count) return 0
-  for (const key of keys) installedKeys.delete(key)
-  for (const [path, key] of paths) if (keys.has(key)) paths.delete(path)
-  for (const [id, family] of families) {
-    family.entries = family.entries.filter((e) => !keys.has(e.key))
-    if (!family.entries.length) families.delete(id)
+  for (const file of files) {
+    const path = join(dir, file.name)
+    if (file.isDirectory()) count += loadDirectory(path)
+    else if (file.isFile() && /\.(ttf|otf|ttc|woff2?)$/i.test(file.name)) {
+      const data = read(path)
+      if (!data) continue
+      for (const bytes of members(data)) {
+        const key = register(bytes)
+        if (!key) continue
+        rememberPath(path, key)
+        count++
+      }
+    }
   }
-  revision++
+  return count
+}
+
+function systemCount() {
+  let count = 0
+  for (const family of systemCatalog().values()) count += family.entries.length
   return count
 }
 
 export const GlobalFonts = {
+  getFamilies(): Buffer {
+    return Buffer.from(JSON.stringify(GlobalFonts.families))
+  },
+  loadSystemFonts(): number {
+    return update(() => {
+      setSystem(true)
+      return systemCount()
+    })
+  },
+  enableSystemFonts(directories: string[] = []): void {
+    GlobalFonts.loadSystemFonts()
+    for (const directory of directories) GlobalFonts.loadFontsFromDir(directory)
+  },
   get families() {
+    syncFonts()
     const listed = new Map<string, { weight: number; width: string; style: string }[]>()
-    for (const { entries } of families.values())
-      for (const { name, face } of entries) {
-        const styles = listed.get(name) ?? []
-        styles.push({ weight: face.weight, width: stretches[face.width - 1], style: slants[face.slant] })
-        listed.set(name, styles)
+    function list(name: string, face: Pick<Face, 'weight' | 'width' | 'slant'>) {
+      const styles = listed.get(name) ?? []
+      styles.push({ weight: face.weight, width: stretches[face.width - 1], style: slants[face.slant] })
+      listed.set(name, styles)
+    }
+    if (showSystem) {
+      for (const { entries } of systemCatalog().values()) {
+        for (const entry of entries) list(entry.name, entry)
       }
+      for (const { name, source } of systemAliases.values()) {
+        const entry = selectInstalled(source, defaultFont)
+        if (entry) list(name, entry)
+      }
+    }
+    for (const { entries } of families.values()) {
+      for (const { name, face } of entries) list(name, face)
+    }
     return Array.from(listed, ([family, styles]) => ({ family, styles }))
   },
   register(data: Uint8Array, alias?: string, options?: FontFaceDescriptors): FontKey | null {
     const selection = descriptors(options)
-    return selection ? register(data, alias, selection) : null
+    return selection ? update(() => register(data, alias, selection)) : null
   },
   registerFromPath(path: string, alias?: string, options?: FontFaceDescriptors): FontKey | null {
     const selection = descriptors(options)
     if (!selection) return null
-    const known = paths.get(path)
-    if (known) {
-      const face = faces.get(known)
-      if (!face) return null
-      if (alias || options)
-        add(alias || face.family, {
-          face,
-          selection,
-          actual: fileStyle(face),
-          key: known,
-          installed: !!face.metricsOnly,
-        })
-      return known
-    }
-    const data = read(path)
-    const key = data ? register(data, alias, selection) : null
-    if (key) paths.set(path, key)
-    return key
+    return update(() => {
+      const known = paths.get(path)
+      if (known) {
+        const face = faces.get(known)
+        if (!face) return null
+        if (alias || options)
+          add(alias || face.family, {
+            face,
+            selection,
+            actual: fileStyle(face),
+            key: known,
+            installed: !!face.metricsOnly,
+          })
+        return known
+      }
+      const data = read(path)
+      return data ? register(data, alias, selection, { path }) : null
+    })
   },
   has(name: string) {
-    return families.get(name.toLowerCase())?.entries.some((entry) => entry.name === name) ?? false
+    syncFonts()
+    const id = name.toLowerCase()
+    return !!(
+      families.get(id)?.entries.some((entry) => entry.name === name) ||
+      (showSystem &&
+        (systemAliases.get(id)?.name === name ||
+          systemCatalog()
+            .get(id)
+            ?.entries.some((entry) => entry.name === name)))
+    )
   },
   setAlias(name: string, alias: string) {
-    const family = families.get(name.toLowerCase())
-    if (!family || !alias) return false
-    add(alias, { ...choose(family, 100, 0, 400, false), installed: false })
-    return true
+    if (!alias) return false
+    return update(() => {
+      const family = families.get(name.toLowerCase())
+      if (!family) {
+        const id = name.toLowerCase()
+        const source = systemAliases.get(id)?.source ?? id
+        if (!showSystem || !systemCatalog().has(source)) return false
+        addSystemAlias(alias, source)
+        return true
+      }
+      add(alias, { ...choose(family, 100, 0, 400, false), installed: false })
+      return true
+    })
   },
   remove(key: FontKey) {
-    return remove(new Set([key])) > 0
+    return update(() => remove(new Set([key])) > 0)
   },
   removeBatch(keys: FontKey[]) {
-    return remove(new Set(keys))
+    return update(() => remove(new Set(keys)))
   },
   removeAll() {
-    return remove(new Set(faces.keys()))
+    return update(() => {
+      const n = showSystem ? systemCount() : 0
+      if (showSystem) setSystem(false)
+      return remove(new Set(faces.keys())) + n
+    })
   },
   loadFontsFromDir(dir: string): number {
-    let files: Dirent[]
-    try {
-      files = readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return 0
-    }
-    let count = 0
-    for (const file of files) {
-      const path = join(dir, file.name)
-      if (file.isDirectory()) count += GlobalFonts.loadFontsFromDir(path)
-      else if (file.isFile() && /\.(ttf|otf|ttc|woff2?)$/i.test(file.name)) {
-        const data = read(path)
-        if (!data) continue
-        for (const bytes of members(data)) {
-          const key = register(bytes)
-          if (!key) continue
-          if (!paths.has(path)) paths.set(path, key)
-          count++
-        }
-      }
-    }
-    return count
+    return update(() => loadDirectory(dir))
   },
   getVariationAxes(name: string, weight: number, width: number, slant: number): FontVariationAxis[] {
-    const family = families.get(name.toLowerCase())
-    if (!family) return []
-    return choose(family, widths[width - 1] ?? 100, slant ? 14 : 0, weight, true).face.axes.map((axis) => ({
+    syncFonts()
+    const id = name.toLowerCase()
+    const family = families.get(id)
+    const face = family
+      ? choose(family, widths[width - 1] ?? 100, slant ? 14 : 0, weight, true).face
+      : installedFace(id, {
+          ...defaultFont,
+          weight,
+          angle: slant ? 14 : 0,
+          stretch: stretches[width - 1] ?? 'normal',
+        })
+    if (!face) return []
+    return face.axes.map((axis) => ({
       ...axis,
     }))
   },
@@ -199,47 +245,24 @@ export const GlobalFonts = {
   },
 }
 
-export type TextRenderer = 'portable' | 'system'
-let renderer: TextRenderer = 'portable'
-export function getTextRenderer(): TextRenderer {
-  return renderer
-}
-export function setTextRenderer(value: TextRenderer) {
-  if (value !== 'system' && value !== 'portable') {
-    const type = typeof value
-    const label =
-      type === 'string'
-        ? `'${value}'`
-        : type === 'symbol'
-          ? 'a symbol'
-          : type === 'function'
-            ? 'a function'
-            : value !== null && type === 'object'
-              ? 'an object'
-              : String(value)
-    throw new TypeError(`Invalid text renderer: ${label}, expected 'portable' or 'system'`)
-  }
-  if (renderer !== value) {
-    renderer = value
-    revision++
-  }
-}
+// Each recorded command owns an immutable instance of its selected glyphs.
+type Instance = { chars?: Set<string>; data: Buffer; units?: Face['units'] & { glyphEx: number } }
+let instances = new WeakMap<Face, Map<string, Instance>>()
 
-// Instances are immutable once recorded. Grow a working character set for
-// changing labels, with a fixed byte budget and a small number of axis sets.
-type Instance = { chars: Set<string>; data: Buffer; units?: Face['units'] & { glyphEx: number } }
-const instances = new WeakMap<Face, Map<string, Instance>>()
-
-function axisValues(face: Face, style: FontStyle) {
+function axisValues(face: DeclaredFace, style: FontStyle) {
+  const limit = (value: number, range?: [number, number]) =>
+    range ? Math.max(range[0], Math.min(value, range[1])) : value
+  const weight = limit(style.weight, face.descriptors?.weight)
+  const angle = limit(style.angle, face.descriptors?.angle)
   return face.axes.map(({ tag, min, max, def }) => {
     const automatic =
       tag === 0x77676874
-        ? Math.trunc(style.weight * 4) / 4
+        ? Math.trunc(weight * 4) / 4
         : tag === 0x77647468
           ? widths[stretches.indexOf(style.stretch)]
           : tag === 0x736c6e74
-            ? -Math.trunc(style.angle * 4) / 4
-            : tag === 0x6f70737a
+            ? -Math.trunc(angle * 4) / 4
+            : tag === 0x6f70737a && style.settings.fontOpticalSizing === 'auto'
               ? style.size
               : def
     return Math.max(min, Math.min(max, style.variations?.axes.get(tag) ?? automatic))
@@ -247,30 +270,37 @@ function axisValues(face: Face, style: FontStyle) {
 }
 
 function instance(face: Face, style: FontStyle, text: string) {
-  // Include the reference glyphs used to fit the cap, x-height and descender zones.
-  if (process.platform === 'linux' && renderer === 'system') text += 'Hop'
   const args = axisValues(face, style)
-  if (args.every((v, i) => v === face.axes[i].def)) return
+  const gsub = table(face.data, 'GSUB')
+  const variations = gsub && gsub.length >= 14 && gsub.readUInt32BE(0) === 0x10001 && gsub.readUInt32BE(10)
+  if (!variations && args.every((v, i) => v === face.axes[i].def)) return
   let cache = instances.get(face)
   if (!cache) {
     cache = new Map()
     instances.set(face, cache)
   }
-  const key = args.join(',')
+  // Substitutions depend on the ordered run. "fi" and "if" have identical
+  // character sets but can select different glyphs and advances.
+  const features = gsub ? fontFeatures(style.settings) : undefined
+  const key = args.join(',') + (gsub ? `/${features?.toString('hex') ?? ''}/${text}` : '')
   const previous = cache.get(key)
+  if (previous && gsub) return previous
   let chars = previous?.chars
-  for (const char of text) {
-    if (chars?.has(char)) continue
-    if (!chars || chars === previous?.chars) chars = new Set(chars)
-    chars.add(char)
+  if (!gsub) {
+    for (const char of text) {
+      if (chars?.has(char)) continue
+      if (!chars || chars === previous?.chars) chars = new Set(chars)
+      chars.add(char)
+    }
+    if (previous && chars === previous.chars) return previous
+    if (!chars || chars.size > 1024) chars = new Set(text)
+    text = [...chars].join('')
   }
-  if (previous && chars === previous.chars) return previous
-  if (!chars || chars.size > 1024) chars = new Set(text)
-  const data = render(
-    job(1, 1, [{ op: 'fontInstance', args, text: [...chars].join('') }], [face.data], 'fontInstance'),
-  )
+  const op = features ? 'fontInstanceFeatures' : 'fontInstance'
+  const resources = features ? [face.data, features] : [face.data]
+  const data = render(job(1, 1, [{ op, args, text }], resources, 'fontInstance'))
   const entry: Instance = { chars, data }
-  if (data.length <= 1048576 && chars.size <= 1024) {
+  if (data.length <= 1048576 && (chars?.size ?? text.length) <= 1024) {
     cache.delete(key)
     if (cache.size >= 4) cache.delete(cache.keys().next().value as string)
     cache.set(key, entry)
@@ -279,6 +309,8 @@ function instance(face: Face, style: FontStyle, text: string) {
 }
 
 export type FontStyle = {
+  localFace?: Face
+  settings: TextSettings
   adjust?: number
   variations?: Variations
   css: string
@@ -289,6 +321,7 @@ export type FontStyle = {
   stretch: CanvasFontStretch
 }
 export const defaultFont: FontStyle = {
+  settings: defaults,
   css: '10px sans-serif',
   names: ['sans-serif'],
   size: 10,
@@ -297,6 +330,8 @@ export const defaultFont: FontStyle = {
   stretch: 'normal',
 }
 export type Match = {
+  features?: Buffer
+  syntheticCaps?: ReturnType<typeof syntheticCaps>
   face: Face
   installed: boolean
   size: number
@@ -304,18 +339,21 @@ export type Match = {
   flags: number
   axes?: Buffer
 }
-const resolved = new WeakMap<FontStyle, { revision: number; face: Face; candidates: Match[] }>()
+let resolved = new WeakMap<FontStyle, { revision: number; face: Face; candidates: Match[] }>()
 
-function sameStyle(a: Selection, b: Selection) {
-  return (['width', 'angle', 'weight'] as const).every(
-    (key) => a[key][0] === b[key][0] && a[key][1] === b[key][1],
-  )
+function installedFace(name: string, style: FontStyle) {
+  if (!showSystem) return
+  const alias = systemAliases.get(name)
+  if (alias) return catalogFace(alias.source, defaultFont)
+  if (!generic.has(name)) return catalogFace(name, style)
 }
 
 function matchFace(style: FontStyle) {
+  syncFonts()
   const cached = resolved.get(style)
   if (cached?.revision === revision) return cached.face
   const candidates: Match[] = []
+  const features = fontFeatures(style.settings)
   function include(face: Face, installed: boolean, directory = false) {
     if (candidates.some((m) => m.face === face)) return
     const aspect = installed && candidates.length ? candidates[0].face.units.ex : face.units.ex
@@ -323,7 +361,10 @@ function matchFace(style: FontStyle) {
       style.adjust !== undefined && aspect > 0
         ? Math.floor(Math.min(3.40282328e36, (style.size * style.adjust) / aspect) * 100) / 100
         : style.size
-    const grid = process.platform === 'linux' && renderer === 'system'
+    const grid =
+      process.platform === 'linux' &&
+      renderer === 'system' &&
+      style.settings.textRendering !== 'geometricPrecision'
     const flags =
       synthesis(style, face, installed) |
       (installed ? 8 : 0) |
@@ -337,6 +378,8 @@ function matchFace(style: FontStyle) {
       })
     }
     candidates.push({
+      syntheticCaps: syntheticCaps(face.data, style.settings.fontVariantCaps),
+      features,
       face,
       installed,
       size,
@@ -345,6 +388,7 @@ function matchFace(style: FontStyle) {
       tracking: directory ? tracking(face.data, size) : 0,
     })
   }
+  if (style.localFace) include(style.localFace, false)
   for (const item of style.names) {
     const quoted = item.startsWith('"')
     const name = quoted ? item.slice(1, -1) : item
@@ -367,7 +411,7 @@ function matchFace(style: FontStyle) {
           include(other.face, other.installed, other.installed)
       }
     } else if (!quoted || !generic.has(name)) {
-      const system = fallback(name, style, renderer)
+      const system = fallback(name, style, renderer) ?? installedFace(name, style)
       if (system) include(system, true)
     }
   }
@@ -427,18 +471,24 @@ export function fontUnits(style: FontStyle) {
   }
   return units
 }
+export const complexScript = /[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Devanagari}]/u
+
 export function resolveFont(style: FontStyle, measuring = false, text?: string, face = matchFace(style)) {
   if (!face) throw new Error('No usable OpenType font. Register a font with GlobalFonts.')
+  // Contextual shaping can select outlines missing from a compact instance.
+  if (text && complexScript.test(text)) return face.data
   if (face.axes.length) {
     const current = instance(face, style, text ?? '')
     if (current) return current.data
   }
   // Shaping needs GSUB and the contextual glyphs omitted from compact snapshots.
-  if (text && /\p{Script=Arabic}/u.test(text)) return face.data
+  if (resolved.get(style)?.candidates[0]?.features) return face.data
   if (measuring && process.platform === 'linux' && renderer === 'system' && style.angle >= 14)
     return face.data
   const full = measuring ? face.metrics : face.data
   if (!text || face.data.length <= 1048576) return full
+  // A Unicode page cannot identify the output glyphs of contextual lookups.
+  if (table(face.data, 'GSUB')) return full
 
   // Keep one immutable snapshot per large face. Recorded commands retain
   // their original bytes when a new Unicode page is needed later.
@@ -458,7 +508,7 @@ export function resolveFont(style: FontStyle, measuring = false, text?: string, 
   return bytes.length ? bytes : face.data
 }
 
-export function parseFont(input: string): FontStyle | undefined {
+export function parseFont(input: string, current = defaults): FontStyle | undefined {
   const text = input.trim()
   const match = /(?:^|\s)(\d*\.\d+|\d+)(px|em|rem|pt|r?ch|r?cap|r?ic)\s+(.+)$/i.exec(text)
   if (!match) return
@@ -488,9 +538,14 @@ export function parseFont(input: string): FontStyle | undefined {
   let weight = 400,
     angle = 0,
     stretch: CanvasFontStretch = 'normal'
+  let fontVariantCaps: TextSettings['fontVariantCaps'] = 'normal'
   const prefix = []
   for (const part of text.slice(0, match.index).trim().toLowerCase().split(/\s+/)) {
     if (!part || part === 'normal') continue
+    if (part === 'small-caps') {
+      fontVariantCaps = part
+      continue
+    }
     if (stretches.includes(part as CanvasFontStretch)) {
       stretch = part as CanvasFontStretch
       continue
@@ -513,5 +568,6 @@ export function parseFont(input: string): FontStyle | undefined {
     prefix.push(part === '700' ? 'bold' : part)
   }
   const css = [...prefix, `${Number(size.toPrecision(6))}px`, names.join(', ')].join(' ')
-  return { css, names: names.map((s) => s.toLowerCase()), size, weight, angle, stretch }
+  const settings = current.fontVariantCaps === fontVariantCaps ? current : { ...current, fontVariantCaps }
+  return { settings, css, names: names.map((s) => s.toLowerCase()), size, weight, angle, stretch }
 }

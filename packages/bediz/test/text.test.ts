@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createCanvas, GlobalFonts } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
+import { nativeTarget } from '../src/native/target.js'
 
 const font = '../../assets/SpaceGrotesk-Bold.ttf'
 GlobalFonts.registerFromPath(font, 'Metrics')
@@ -148,7 +149,7 @@ test('replacing an alias invalidates the parsed CSS font and its measurements', 
 })
 
 test('native rendering reuses private mask storage and keeps returned PNGs immutable', () => {
-  const binding = createRequire(import.meta.url)(`../dist/bediz.${process.platform}-${process.arch}.node`)
+  const binding = createRequire(import.meta.url)(`../dist/bediz.${nativeTarget()}.node`)
   const resources = [readFileSync(font), Buffer.alloc(8192)]
   const storage = resources[1]
   const draw = (text: string) =>

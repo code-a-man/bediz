@@ -5,22 +5,22 @@ priv fn pixel_result(env: Handle, move pixels: Vec<u32>, mut result: u64) needs 
 }
 
 priv fn image_data(input: Inputs, a: [f64]) -> bediz.ImageData needs { Node } fails { Invalid, bediz.ImageDataError } {
-    let data = asset(input, a[0].to_u32())?
+    let data = asset(input, a[0].to_u32(), image.MAX_RASTER_PIXELS*4)?
     bediz.ImageData.from_rgba(a[1].to_u32(), a[2].to_u32(), move data)?
 }
 
 priv fn rgba_address(input: Inputs, a: [f64]) -> u64 needs { Node } fails { Invalid } {
     let v = 0u64
     if Node.element(input.env,input.resources,input.base+a[0].to_u32(),mut v) != 0 { fail Invalid {} }
-    let (addr,n) = buffer_info(input.env,Handle { raw: v })?
+    let (addr,n) = buffer_info(input.env,Handle { raw: v },image.MAX_RASTER_PIXELS*4)?
     let w = a[1].to_u32()
     let h = a[2].to_u32()
     if n%4 != 0 || w.to_u64()*h.to_u64() != n/4 { fail Invalid {} }
     addr
 }
 
-// Node owns this buffer until return. Both callers read synchronously with
-// no JS calls, and request only the remaining bytes for the partial block.
+// Node owns this buffer until return. Callers read synchronously without
+// JS calls and request only the remaining bytes for the final block.
 @inline(always)
 priv fn rgba_block(addr: u64, count: u64) -> [u8;32] needs { Node, std.Unsafe } {
     if count == 32 { return std.ffi.Ptr.from_raw<[u8;32]>(addr).read() }
@@ -86,7 +86,7 @@ priv fn direct_read(req: Request, input: Inputs, mut result: u64) -> bool needs 
        a[3] != 0.0 || a[4] != 0.0 || a[5] != 0.0 || a[6] != 0.0 || a[7] != a[1] || a[8] != a[2] ||
        b[0] != 0.0 || b[1] != 0.0 || b[2] != a[1] || b[3] != a[2] { return false }
     let n = req.w.to_u64()*req.h.to_u64()
-    if n == 0 || n > 32000000 { return false }
+    if n == 0 || n > image.MAX_RASTER_PIXELS { return false }
     let addr = rgba_address(input,a)?
     if !opaque_rgba(addr,n) { return false }
     if Node.codec_buffer(input.env,n*4,addr,.None,mut result) != 0 { fail Invalid {} }

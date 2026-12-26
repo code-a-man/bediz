@@ -1,7 +1,5 @@
-// Keep versioned libavif/libwebp structs behind a flat ABI. No Node handles.
+// Keep libavif structs on the C side of the Blood interface.
 #include <avif/avif.h>
-#include <webp/encode.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define MAX_PIXELS 32000000u
@@ -15,28 +13,23 @@ typedef struct {
 
 extern uint32_t bediz_yuv(uint8_t *, size_t, const uint8_t *, size_t,
     const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const YuvInfo *);
+extern uint32_t bediz_rgba_to_yuv(const uint8_t *, size_t, uint8_t *, size_t,
+    uint8_t *, size_t, uint8_t *, size_t, uint8_t *, size_t, uint32_t, uint32_t);
 
-// Scope fast search settings to color. Alpha can have its own quality,
-// including a lossy mask over lossless RGB.
-static avifResult fast_aom(avifEncoder *encoder) {
-    if (encoder->quality == 100) {
-        const char *keys[] = { "color:enable-angle-delta", "color:enable-smooth-intra",
-                               "color:enable-paeth-intra", "color:enable-filter-intra" };
-        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-            avifResult r = avifEncoderSetCodecSpecificOption(encoder, keys[i], "0");
-            if (r != AVIF_RESULT_OK) return r;
-        }
+static avifResult avif_planes(avifImage *image, const uint8_t *rgba, uint32_t chroma) {
+    avifResult r = avifImageAllocatePlanes(image, AVIF_PLANES_ALL);
+    if (r != AVIF_RESULT_OK) return r;
+    const uint32_t w = image->width, h = image->height;
+    const uint32_t cw = chroma == 0 ? w : (w+1)/2;
+    const size_t n = (size_t)w*h;
+    const size_t uv = chroma == 3 ? 0 : (size_t)cw*(chroma == 2 ? (h+1)/2 : h);
+    if (image->yuvRowBytes[0] != w || image->alphaRowBytes != w ||
+        (uv && (image->yuvRowBytes[1] != cw || image->yuvRowBytes[2] != cw))) {
+        return AVIF_RESULT_INVALID_ARGUMENT;
     }
-#if AVIF_VERSION_MAJOR == 1 && AVIF_VERSION_MINOR >= 4
-    // libavif 1.4's perceptual tuning uses quantization matrices. Uniform
-    // quantization retains fine edges with fewer coefficient searches.
-    else {
-        avifResult r = avifEncoderSetCodecSpecificOption(encoder, "color:enable-qm", "0");
-        if (r != AVIF_RESULT_OK) return r;
-        return avifEncoderSetCodecSpecificOption(encoder, "color:disable-trellis-quant", "1");
-    }
-#endif
-    return AVIF_RESULT_OK;
+    const uint32_t layout = image->matrixCoefficients == AVIF_MATRIX_COEFFICIENTS_IDENTITY ? 4 : chroma;
+    return bediz_rgba_to_yuv(rgba,n*4,image->yuvPlanes[0],n,image->yuvPlanes[1],uv,
+        image->yuvPlanes[2],uv,image->alphaPlane,n,w,layout) ? AVIF_RESULT_OK : AVIF_RESULT_INVALID_ARGUMENT;
 }
 
 void *bediz_avif_encode(const uint8_t *rgba, uint32_t w, uint32_t h,
@@ -56,30 +49,12 @@ void *bediz_avif_encode(const uint8_t *rgba, uint32_t w, uint32_t h,
     image->matrixCoefficients = quality == 100 && !chroma
         ? AVIF_MATRIX_COEFFICIENTS_IDENTITY : AVIF_MATRIX_COEFFICIENTS_BT601;
     image->yuvRange = AVIF_RANGE_FULL;
-    avifRGBImage rgb;
-    avifRGBImageSetDefaults(&rgb, image);
-    rgb.pixels = (uint8_t *)rgba;
-    rgb.rowBytes = 4*w;
-    rgb.chromaDownsampling = AVIF_CHROMA_DOWNSAMPLING_BEST_QUALITY;
-    if (avifImageRGBToYUV(image, &rgb) != AVIF_RESULT_OK) goto done;
-    const char *codec = avifCodecName(encoder->codecChoice, AVIF_CODEC_FLAG_CAN_ENCODE);
-    int tune = speed >= 8 && codec && !strcmp(codec, "aom");
-    for (;;) {
-        encoder->quality = (int)quality;
-        encoder->qualityAlpha = (int)alpha_quality;
-        encoder->speed = (int)speed;
-        encoder->maxThreads = (int)threads;
-        avifResult r = tune ? fast_aom(encoder) : AVIF_RESULT_OK;
-        if (r == AVIF_RESULT_OK) r = avifEncoderWrite(encoder, image, &output);
-        if (r == AVIF_RESULT_OK) break;
-        if (!tune || r != AVIF_RESULT_INVALID_CODEC_SPECIFIC_OPTION) goto done;
-        // Older AOM builds can reject an option during the write itself.
-        avifRWDataFree(&output);
-        avifEncoderDestroy(encoder);
-        encoder = avifEncoderCreate();
-        if (!encoder) goto done;
-        tune = 0;
-    }
+    if (avif_planes(image, rgba, chroma) != AVIF_RESULT_OK) goto done;
+    encoder->quality = (int)quality;
+    encoder->qualityAlpha = (int)alpha_quality;
+    encoder->speed = (int)speed;
+    encoder->maxThreads = (int)threads;
+    if (avifEncoderWrite(encoder, image, &output) != AVIF_RESULT_OK) goto done;
     if (!output.size || output.size > MAX_BYTES) goto done;
     result = output.data;
     *size = output.size;
@@ -138,18 +113,13 @@ void *bediz_avif_decode(const uint8_t *data, size_t len, uint32_t *w, uint32_t *
     }
     avifCropRect r = {0, 0, im->width, im->height};
     if (im->transformFlags & AVIF_TRANSFORM_CLAP) {
-#if AVIF_VERSION_MAJOR == 1 && AVIF_VERSION_MINOR < 2
-        if (!avifCropRectConvertCleanApertureBox(&r, &im->clap, im->width, im->height,
-            AVIF_PIXEL_FORMAT_YUV444, &decoder->diag)) goto done;
-#else
         if (!avifCropRectFromCleanApertureBox(&r, &im->clap, im->width, im->height, &decoder->diag)) goto done;
-#endif
     }
     if (!r.width || !r.height || r.x > im->width || r.width > im->width-r.x ||
         r.y > im->height || r.height > im->height-r.y) goto done;
-    pixels = malloc(n*4);
+    pixels = avifAlloc(n*4);
     if (!pixels || !decode_rgba(im, pixels)) {
-        free(pixels);
+        avifFree(pixels);
         pixels = NULL;
         goto done;
     }
@@ -159,7 +129,7 @@ void *bediz_avif_decode(const uint8_t *data, size_t len, uint32_t *w, uint32_t *
     }
     if (!im->icc.size && !profile && im->matrixCoefficients != 12 &&
         !bediz_cicp(pixels, (size_t)r.width*r.height*4, im->colorPrimaries, im->transferCharacteristics)) {
-        free(pixels);
+        avifFree(pixels);
         pixels = NULL;
         goto done;
     }
@@ -172,36 +142,4 @@ void *bediz_avif_decode(const uint8_t *data, size_t len, uint32_t *w, uint32_t *
 done:
     avifDecoderDestroy(decoder);
     return pixels;
-}
-
-void *bediz_webp_encode(const uint8_t *rgba, uint32_t w, uint32_t h, float quality, size_t *size) {
-    WebPConfig config;
-    WebPPicture pic;
-    WebPMemoryWriter writer;
-    if (!w || !h || w > WEBP_MAX_DIMENSION || h > WEBP_MAX_DIMENSION ||
-        (uint64_t)w*h > MAX_PIXELS || !WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, quality) ||
-        !WebPPictureInit(&pic)) return NULL;
-    // Fast mode trades file size for throughput. Keep spatial noise shaping
-    // active so fractional qualities still influence block quantization.
-    config.method = 0;
-    config.sns_strength = 20;
-    WebPMemoryWriterInit(&writer);
-    pic.writer = WebPMemoryWrite;
-    pic.custom_ptr = &writer;
-    pic.width = (int)w;
-    pic.height = (int)h;
-    int ok = WebPPictureImportRGBA(&pic, rgba, (int)w*4) && WebPEncode(&config, &pic);
-    WebPPictureFree(&pic);
-    if (!ok || !writer.size || writer.size > MAX_BYTES) {
-        WebPMemoryWriterClear(&writer);
-        return NULL;
-    }
-    *size = writer.size;
-    return writer.mem;
-}
-
-void bediz_codec_free(void *data, uint32_t codec) {
-    if (codec == 1) avifFree(data);
-    else if (codec == 2) WebPFree(data);
-    else free(data);
 }

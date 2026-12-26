@@ -1,41 +1,25 @@
-import { readFile } from 'node:fs/promises'
-import { domString, invalid } from '../canvas/webidl.js'
 import { job, render } from '../native/binding.js'
 import { getTextRenderer, type TextRenderer } from '../text/fonts.js'
+import { type ImageSource, imageBytes, type LoadImageOptions, resolveSource } from './load.js'
 import { svgMetadata } from './svg-document.js'
-import { convertSVGTextToPath } from './svg-text.js'
+import { prepareSvg } from './svg-text.js'
 
+export type { LoadImageOptions } from './load.js'
 export type ColorSpace = 'srgb' | 'display-p3'
-export interface ImageDataSettings {
-  colorSpace?: ColorSpace
-}
-export function readSpace(
-  settings: ImageDataSettings | undefined,
-  fallback: ColorSpace,
-  method: string,
-): ColorSpace {
-  const value = settings?.colorSpace
-  if (value === undefined) return fallback
-  const prefix =
-    (method === 'ImageData'
-      ? "Failed to construct 'ImageData': "
-      : `Failed to execute '${method}' on 'CanvasRenderingContext2D': `) +
-    `Failed to read the 'colorSpace' property from 'ImageDataSettings': `
-  const space = domString(value, prefix)
-  if (space === 'srgb' || space === 'display-p3') return space
-  return invalid(
-    prefix,
-    `The provided value '${space}' is not a valid enum value of type PredefinedColorSpace.`,
-  )
-}
-
+export {
+  ImageData,
+  type ImageDataArray,
+  type ImageDataPixelFormat,
+  type ImageDataSettings,
+} from './pixels.js'
 export type Bitmap = { width: number; height: number; data: Buffer; colorSpace?: ColorSpace | 'icc-p3' }
 // Each immutable buffer has at most one opposite gamut. Convert before
 // building smaller levels so the original and converted caches stay separate.
-const converted = new WeakMap<Buffer, Bitmap>()
+let converted = new WeakMap<Buffer, Bitmap>()
 export function inSpace(bitmap: Bitmap, target: ColorSpace): Bitmap {
-  const { data, width, height, colorSpace = 'srgb' } = bitmap
+  const { width, height, colorSpace = 'srgb' } = bitmap
   if ((colorSpace === 'srgb') === (target === 'srgb')) return bitmap
+  const { data } = bitmap
   const cached = converted.get(data)
   if (cached) return cached
   const args = [
@@ -51,9 +35,24 @@ export function inSpace(bitmap: Bitmap, target: ColorSpace): Bitmap {
   return result
 }
 
-// Each immutable decoded buffer can retain one smaller raster, never a canvas
-// or its commands. A new src gets a different buffer and its own cache key.
-const levels = new WeakMap<Buffer, { key: string; bitmap: Bitmap }>()
+// A level belongs to one immutable bitmap, even when the full-size pixels
+// are discarded after a thumbnail draw and later decoded again.
+const privatePixels = new WeakMap<Bitmap, Buffer>()
+let levels = new WeakMap<Bitmap, { key: string; bitmap: Bitmap }>()
+// Keep one unaliased allocation per isolate, bounded even for very large
+// sources. The next owner overwrites every byte before using the buffer.
+let spare: Buffer | undefined
+function takeBuffer(length: number) {
+  if (spare?.length !== length) return
+  const result = spare
+  spare = undefined
+  return result
+}
+
+function recycle(buffer: Buffer) {
+  if (buffer.length <= 8 * 1024 * 1024) spare = buffer
+}
+
 export function imageLevel(
   source: Bitmap,
   x: number,
@@ -88,25 +87,50 @@ export function imageLevel(
     height = targetH
   }
   const key = [x, y, w, h, depth, width, height].join(',')
-  const cached = levels.get(source.data)
+  const cached = levels.get(source)
   if (cached?.key === key) return cached.bitmap
   const args = [0, source.width, source.height, x, y, w, h, depth]
-  const data = render(job(width, height, [{ op: 'reduce', args, text: '' }], [source.data], 'reduce'))
+  const pixels = privatePixels.get(source)
+  const data = render(
+    job(width, height, [{ op: 'reduce', args, text: '' }], [pixels ?? source.data], 'reduce'),
+  )
+  if (pixels) {
+    privatePixels.delete(source)
+    recycle(pixels)
+  }
   const bitmap = { width, height, data }
-  if (data.length <= 4 * 1024 * 1024) levels.set(source.data, { key, bitmap })
+  if (data.length <= 4 * 1024 * 1024) levels.set(source, { key, bitmap })
   return bitmap
 }
 
 export type SvgSource = {
+  colorSpace: ColorSpace
   renderer: TextRenderer
   data: Buffer
   width: number
   height: number
   viewport?: { w: number; h: number; width: number; height: number }
-  tiles: Map<string, Bitmap>
-  bytes: number
 }
-type ImageState = { svg?: SvgSource; bitmap?: Bitmap; complete: boolean; broken: boolean }
+let tiles = new WeakMap<SvgSource, { data: Map<string, Bitmap>; bytes: number }>()
+
+export function clearImageCaches() {
+  spare = undefined
+  levels = new WeakMap()
+  converted = new WeakMap()
+  tiles = new WeakMap()
+}
+
+type ImageState = {
+  svg?: SvgSource
+  bitmap?: Bitmap
+  complete: boolean
+  broken: boolean
+  src: Uint8Array | string | null
+  pending?: Promise<void>
+  colorSpace: ColorSpace
+  width?: number
+  height?: number
+}
 export const images = new WeakMap<Image, ImageState>()
 
 function svgSize(data: Buffer, w: number, h: number, renderer: TextRenderer) {
@@ -133,19 +157,20 @@ export function svgTile(
   if (width * height > 32000000 || width > 32768 || height > 32768)
     throw new RangeError('SVG tile exceeds the surface limit')
   const key = `${vw}/${vh}/${width}/${height}/${+scale}`
-  const cached = source.tiles.get(key)
+  let cache = tiles.get(source)
+  const cached = cache?.data.get(key)
   if (cached) return cached
   const command = { op: 'svgTile', args: [vw, vh, +scale], text: '' }
   const data = render(job(width, height, [command], [source.data], 'svgTile'))
-  const tile = { width, height, data }
+  const tile = inSpace({ width, height, data }, source.colorSpace)
   const limit = 4 * 1024 * 1024
   if (data.length <= limit) {
-    if (source.bytes + data.length > limit || source.tiles.size >= 32) {
-      source.tiles.clear()
-      source.bytes = 0
+    if (!cache || cache.bytes + data.length > limit || cache.data.size >= 32) {
+      cache = { data: new Map(), bytes: 0 }
+      tiles.set(source, cache)
     }
-    source.tiles.set(key, tile)
-    source.bytes += data.length
+    cache.data.set(key, tile)
+    cache.bytes += data.length
   }
   return tile
 }
@@ -156,40 +181,104 @@ function svgBytes(bytes: Uint8Array) {
   return bytes[i] === 60
 }
 
+// Only a private, unpooled decode result can be released after reduction.
+// A pattern, a full-size draw or a second scale permanently pins its pixels.
+function shrinkableBitmap(width: number, height: number, pixels: Buffer, encoded: Buffer): Bitmap {
+  let storage = takeBuffer(encoded.length) ?? Buffer.allocUnsafeSlow(encoded.length)
+  storage.set(encoded)
+  let pinned = false
+  const bitmap: Bitmap = {
+    width,
+    height,
+    get data() {
+      if (!pinned) {
+        const original = privatePixels.get(bitmap)
+        if (original) {
+          privatePixels.delete(bitmap)
+          recycle(storage)
+          storage = original
+        } else storage = render(job(1, 1, [], [storage], 'decode'))
+        pinned = true
+      }
+      return storage
+    },
+  }
+  privatePixels.set(bitmap, pixels)
+  return bitmap
+}
+
 function decodeBitmap(bytes: Uint8Array): Bitmap {
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const request = job(1, 1, [], [data], 'decode')
+  // A private PNG output may be shared read-only with the encoder worker.
+  // Treat header dimensions only as an allocation hint. Blood checks the
+  // decoded byte count before writing, including on reuse.
+  const png =
+    data.buffer instanceof ArrayBuffer &&
+    data.length >= 24 &&
+    data.readUInt32BE(0) === 0x89504e47 &&
+    data.readUInt32BE(4) === 0x0d0a1a0a
+  const length = png ? data.readUInt32BE(16) * data.readUInt32BE(20) * 4 : 0
+  let target = takeBuffer(length)
+  if (!target && length >= 16384 && length < 1024 * 1024) {
+    target = Buffer.from(new SharedArrayBuffer(length))
+  }
+  const request = target ? job(1, 1, [], [data, target], 'decodeInto') : job(1, 1, [], [data], 'decode')
   const pixels = render(request)
   const size = request.resources[1]
+  const width = size.readUInt32BE(0)
+  const height = size.readUInt32BE(4)
+  // Keep a snapshot only for large, compact PNGs. Shared input may change
+  // between decoding and copying, so it must keep the original pixels.
+  if (pixels.length >= 1024 * 1024 && data.length <= pixels.length / 4 && png && !size[8])
+    return shrinkableBitmap(width, height, pixels, data)
   return {
-    width: size.readUInt32BE(0),
-    height: size.readUInt32BE(4),
+    width,
+    height,
     data: pixels,
     colorSpace: size[8] === 2 ? 'icc-p3' : size[8] === 1 ? 'display-p3' : 'srgb',
   }
 }
 
-async function imageBytes(source: string) {
-  if (!source.startsWith('data:')) return readFile(source)
-  const comma = source.indexOf(',')
-  if (comma < 0) throw new Error('Invalid data URL')
-  const body = source.slice(comma + 1)
-  return /;base64$/i.test(source.slice(0, comma))
-    ? Buffer.from(body, 'base64')
-    : Buffer.from(decodeURIComponent(body), 'utf8')
+async function decodeSource(image: Image, state: ImageState, source: string | Uint8Array) {
+  try {
+    const data = typeof source === 'string' ? await imageBytes(source) : source
+    if (images.get(image) !== state) return
+    if (svgBytes(data)) {
+      const svg = Buffer.from(data)
+      const copy = prepareSvg(svg)
+      const renderer = getTextRenderer()
+      state.svg = { data: copy, renderer, colorSpace: state.colorSpace, ...svgSize(copy, 300, 150, renderer) }
+      image.width = state.width ?? state.svg.width
+      image.height = state.height ?? state.svg.height
+    } else {
+      state.bitmap = decodeBitmap(data)
+      image.width = state.bitmap.width
+      image.height = state.bitmap.height
+    }
+  } catch {
+    // A failed Buffer is still pending until the error event.
+  }
+  await Promise.resolve()
+  if (images.get(image) !== state) return
+  state.complete = true
+  state.broken = !state.bitmap && !state.svg
+  if (!state.broken) image.onload?.()
+  else image.onerror?.(new Event('error'))
 }
 
 export class Image {
   alt = ''
   onload?: () => void
   onerror?: (event: Event) => void
-  #src: Uint8Array | string | null = null
-  #pending?: Promise<void>
-  constructor(
-    public width = 0,
-    public height = 0,
-  ) {
-    images.set(this, { complete: true, broken: false })
+  width: number
+  height: number
+
+  constructor(width?: number, height?: number, attrs?: { colorSpace?: ColorSpace }) {
+    this.width = width ?? 0
+    this.height = height ?? 0
+    const requested = typeof attrs === 'string' ? attrs : attrs?.colorSpace
+    const colorSpace = requested === 'display-p3' ? 'display-p3' : 'srgb'
+    images.set(this, { src: null, complete: true, broken: false, colorSpace, width, height })
   }
   get naturalWidth() {
     const state = images.get(this)
@@ -204,97 +293,48 @@ export class Image {
   }
   get currentSrc() {
     const state = images.get(this)
-    return this.complete && (state?.bitmap || state?.svg)
-      ? typeof this.#src === 'string'
-        ? this.#src
+    return state?.complete && (state.bitmap || state.svg)
+      ? typeof state.src === 'string'
+        ? state.src
         : '[Buffer]'
       : null
   }
-  get src(): Uint8Array | string | null {
-    return this.#src
+  get src(): Uint8Array | string {
+    // The reference declares a non-null source but returns null until first assignment.
+    return images.get(this)?.src as Uint8Array | string
   }
   set src(source: Uint8Array | string) {
-    this.#src = source
-    const state: ImageState = { complete: typeof source !== 'string', broken: false }
-    images.set(this, state)
-    this.#pending = this.#load(source, state)
-  }
-  async #load(source: Uint8Array | string, state: ImageState) {
-    try {
-      const data = typeof source === 'string' ? await imageBytes(source) : source
-      if (images.get(this) !== state) return
-      if (svgBytes(data)) {
-        const source = Buffer.from(data)
-        const copy =
-          source.includes('<text') || source.includes(':text') ? convertSVGTextToPath(source) : source
-        const renderer = getTextRenderer()
-        state.svg = { data: copy, renderer, ...svgSize(copy, 300, 150, renderer), tiles: new Map(), bytes: 0 }
-      } else state.bitmap = decodeBitmap(data)
-      this.width = this.naturalWidth
-      this.height = this.naturalHeight
-    } catch {
-      // A failed Buffer is still pending until the error event.
+    if (typeof source !== 'string' && !(source instanceof Uint8Array))
+      throw new TypeError('Invalid image source')
+    const previous = images.get(this)
+    if (!previous) throw new TypeError('Illegal invocation')
+    const { width, height, colorSpace } = previous
+    const state: ImageState = {
+      width,
+      height,
+      colorSpace,
+      src: source,
+      complete: typeof source !== 'string',
+      broken: false,
     }
-    await Promise.resolve()
-    if (images.get(this) !== state) return
-    state.complete = true
-    state.broken = !state.bitmap && !state.svg
-    if (!state.broken) this.onload?.()
-    else this.onerror?.(new Event('error'))
+    images.set(this, state)
+    state.pending = decodeSource(this, state, source)
   }
   async decode() {
     const state = images.get(this)
-    await this.#pending
+    await state?.pending
     if ((!state?.bitmap && !state?.svg) || state !== images.get(this))
       throw new DOMException('The source image cannot be decoded.', 'EncodingError')
   }
 }
 
-export async function loadImage(source: string | Uint8Array | ArrayBuffer): Promise<Image> {
+export async function loadImage(source: ImageSource | Image, options: LoadImageOptions = {}): Promise<Image> {
+  const input = source instanceof Image ? source.src : resolveSource(source, options)
+  const bytes = input instanceof Promise ? await input : input
+  if (bytes instanceof Uint8Array && !bytes.length) throw new Error('loadImage: empty image data')
   const image = new Image()
-  image.src = source instanceof ArrayBuffer ? new Uint8Array(source) : source
+  if (typeof options.alt === 'string') image.alt = options.alt
+  image.src = bytes
   await image.decode()
   return image
-}
-
-export class ImageData {
-  readonly width: number
-  readonly height: number
-  readonly #data: Uint8ClampedArray
-  get data() {
-    return this.#data
-  }
-  readonly #space: ColorSpace
-  get colorSpace() {
-    return this.#space
-  }
-  constructor(width: number, height: number, settings?: ImageDataSettings)
-  constructor(data: Uint8ClampedArray, width: number, height?: number, settings?: ImageDataSettings)
-  constructor(
-    first: number | Uint8ClampedArray,
-    second: number,
-    third?: number | ImageDataSettings,
-    settings: ImageDataSettings | undefined = undefined,
-  ) {
-    this.#space = readSpace(
-      typeof first === 'number' ? (third as ImageDataSettings) : settings,
-      'srgb',
-      'ImageData',
-    )
-    this.width = typeof first === 'number' ? first : second
-    this.height =
-      typeof first === 'number' ? second : ((third as number | undefined) ?? first.length / (4 * second))
-    const n = this.width * this.height
-    if (
-      !Number.isInteger(this.width) ||
-      !Number.isInteger(this.height) ||
-      this.width < 0 ||
-      this.height < 0 ||
-      n > 32000000 ||
-      (typeof first !== 'number' && first.length !== n * 4)
-    )
-      throw new RangeError('Invalid ImageData dimensions')
-    this.#data = typeof first === 'number' ? new Uint8ClampedArray(n * 4) : first
-    Object.defineProperty(this, 'data', { value: this.#data, enumerable: true, configurable: true })
-  }
 }

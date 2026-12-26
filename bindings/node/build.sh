@@ -3,52 +3,77 @@ set -eu
 cd "$(dirname "$0")"
 host="$(uname -s)-$(uname -m)"
 case "$host" in
-  Darwin-arm64) target=darwin-arm64 ;;
+  Darwin-arm64) target=darwin-${BEDIZ_ARCH:-arm64} ;;
+  Darwin-x86_64) target=darwin-x64 ;;
   Linux-x86_64) target=linux-x64 ;;
   Linux-aarch64) target=linux-arm64 ;;
   *) echo "Unsupported Bediz host: $(uname -sm)" >&2; exit 1 ;;
 esac
+case "$target" in
+  darwin-x64)
+    export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-14.0}
+    export CMAKE_TOOLCHAIN_FILE="$PWD/macos/x64.cmake"
+    ;;
+  darwin-arm64) ;;
+  darwin-*) echo "Unsupported Bediz target: $target" >&2; exit 1 ;;
+  linux-*)
+    if ldd --version 2>&1 | grep -qi musl; then target=$target-musl; fi
+    ;;
+esac
 
-if ! command -v pkg-config >/dev/null 2>&1; then
-  echo "pkg-config is required to locate libavif >= 1.0 and libwebp" >&2
-  exit 1
+avif=../../.build/avif-$target
+if ! cmp -s build-avif.sh "$avif/recipe" || [ ! -f "$avif/lib/libavif.a" ] || [ ! -f "$avif/lib/libaom.a" ]; then
+  sh build-avif.sh "$avif"
+  cp build-avif.sh "$avif/recipe"
 fi
-if ! pkg-config --atleast-version=1.0 libavif; then
-  echo "libavif >= 1.0 is required (not found via pkg-config)" >&2
-  exit 1
-fi
-if ! pkg-config --exists libwebp; then
-  echo "libwebp is required (not found via pkg-config)" >&2
-  exit 1
-fi
-
-codec_cflags=$(pkg-config --cflags libavif libwebp)
-codec_libs=$(pkg-config --libs libavif libwebp)
 
 out=../../packages/bediz/dist
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-blood build addon --emit staticlib --opt 3 -o "$tmp/bediz.a"
-# shellcheck disable=SC2086
-cc -std=c11 -O2 -fPIC -c codecs.c $codec_cflags -o "$tmp/codecs.o"
+set --
+if [ "$target" = darwin-x64 ]; then
+  set -- -arch x86_64
+elif [ -n "${BEDIZ_BLOOD_ARCHIVE:-}" ]; then
+  # A musl build can link a Blood archive cross-compiled on a glibc host.
+  cp "$BEDIZ_BLOOD_ARCHIVE" "$tmp/bediz.a"
+elif [ "${target%-musl}" = linux-x64 ]; then
+  BLOOD_CPU=x86-64-v3 blood build addon --emit staticlib --opt 3 -o "$tmp/bediz.a"
+else
+  blood build addon --emit staticlib --opt 3 -o "$tmp/bediz.a"
+fi
 
-cc -std=c11 -O2 -fPIC -c system_font.c -o "$tmp/system_font.o"
+for src in avif text_layout system_font; do
+  cc "$@" -std=c11 -O2 -fPIC -I"$avif/include" -c "$src.c" -o "$tmp/$src.o"
+done
 
 # Node supplies the napi_* symbols when it loads the addon.
-case "$host" in
-  Darwin-arm64)
-    # shellcheck disable=SC2086
-    cc -bundle -Wl,-undefined,dynamic_lookup -Wl,-exported_symbol,_napi_register_module_v1 \
-      -Wl,-force_load,"$tmp/bediz.a" "$tmp/codecs.o" "$tmp/system_font.o" $codec_libs -framework CoreText -framework CoreGraphics -framework CoreFoundation -o "$tmp/bediz.node"
+case "$target" in
+  darwin-x64)
+    # Blood 0.0.22 only emits Apple static archives for arm64. Full LTO
+    # resolves cross-object references in Blood's Mach-O location tables.
+    libtool -static -o "$tmp/libbediz.a" "$tmp/"*.o "$avif/lib/libavif.a" "$avif/lib/libaom.a"
+    printf '%s\n' '#!/bin/sh' 'exec /usr/bin/clang -flto=full "$@"' > "$tmp/cc"
+    chmod +x "$tmp/cc"
+    # Blood invokes Apple's driver directly for the final cdylib link.
+    LIBRARY_PATH="$(cd "$tmp" && pwd)" BLOOD_DIRECT_LD=0 BLOOD_CC="$PWD/$tmp/cc" BLOOD_CPU=generic \
+      CCC_OVERRIDE_OPTIONS="#+-Qunused-arguments +-lbediz +-Wl,-undefined,dynamic_lookup,-framework,CoreText,-framework,CoreGraphics,-framework,CoreFoundation" \
+      blood build addon --target x86_64-apple-darwin --emit cdylib --opt 3 -o "$tmp/bediz.node"
     ;;
-  Linux-x86_64|Linux-aarch64)
+  darwin-arm64)
+    cc -bundle -Wl,-dead_strip -Wl,-undefined,dynamic_lookup -Wl,-exported_symbol,_napi_register_module_v1 \
+      -Wl,-force_load,"$tmp/bediz.a" "$tmp/system_font.o" "$tmp/text_layout.o" "$tmp/avif.o" "$avif/lib/libavif.a" "$avif/lib/libaom.a" \
+      -framework CoreText -framework CoreGraphics -framework CoreFoundation -o "$tmp/bediz.node"
+    ;;
+  linux-*)
     # A worker can release the last Node handle before Blood's thread-local
     # destructors run. Keep their code mapped until process exit.
-    # shellcheck disable=SC2086
     cc -shared -Wl,-z,nodelete -Wl,--whole-archive "$tmp/bediz.a" -Wl,--no-whole-archive \
-      "$tmp/codecs.o" "$tmp/system_font.o" $codec_libs -lm -lpthread -ldl -o "$tmp/bediz.node"
+      "$tmp/system_font.o" "$tmp/text_layout.o" "$tmp/avif.o" -Wl,--exclude-libs,libavif.a:libaom.a \
+      "$avif/lib/libavif.a" "$avif/lib/libaom.a" -lm -lpthread -o "$tmp/bediz.node"
+    # Drop absolute NASM source paths while retaining function symbols.
+    strip --strip-debug "$tmp/bediz.node"
     ;;
 esac
 mv "$tmp/bediz.node" "$out/bediz.$target.node"

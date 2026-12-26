@@ -1,11 +1,13 @@
 import { parentPort } from 'node:worker_threads'
-import { render } from './native/binding.js'
+import { clearRenderCaches, render } from './native/binding.js'
 
-parentPort?.on('message', ({ id, commands, resources, face, record }) => {
+parentPort?.on('message', ({ clear, id, commands, resources, face, record, metadata }) => {
+  if (clear) return clearRenderCaches()
   try {
     const assets = resources.map((b: Uint8Array) => Buffer.from(b.buffer, b.byteOffset, b.byteLength))
     const bytes = render({
       face,
+      metadata,
       commands: Buffer.from(commands.buffer, commands.byteOffset, commands.byteLength),
       resources: assets,
     })

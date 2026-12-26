@@ -1,0 +1,44 @@
+namespace addon
+
+test "AVIF 4:4:4 preserves alpha and rounds full-range BT.601 across a partial vector" {
+    // The last three colors exercise half-step rounding in Y, U and V.
+    let rgba = [255u8,0,0,255, 0,255,0,127, 0,0,255,0, 255,255,255,1,
+                23,219,255,64, 246,246,215,128, 126,255,255,254]
+    let y = [0u8;7]
+    let u = [0u8;7]
+    let v = [0u8;7]
+    let a = [0u8;7]
+    assert avif_planes(rgba,mut y,mut u,mut v,mut a,7,0) == 1
+    let fused = std.os.macos()
+    assert std.bytes.eq(y,[76u8,150,29,255,if fused { 164 } else { 165 },242,216])
+    assert std.bytes.eq(u,[85u8,44,255,128,179,if fused { 112 } else { 113 },150])
+    assert std.bytes.eq(v,[255u8,21,107,128,27,131,if fused { 63 } else { 64 }])
+    assert std.bytes.eq(a,[255u8,127,0,1,64,128,254])
+    assert avif_planes(rgba,mut y,mut u,mut v,mut a,7,4) == 1
+    for i in 0..7u64 {
+        assert y[i] == rgba[i*4+1] && u[i] == rgba[i*4+2] && v[i] == rgba[i*4]
+        assert a[i] == rgba[i*4+3]
+    }
+}
+
+test "AVIF chroma samples average before rounding and crop odd edges" {
+    let rgba = [255u8,0,0,1, 0,255,0,2, 0,0,255,3,
+                0,255,0,4, 255,0,0,5, 0,0,255,6,
+                0,0,255,7, 0,0,255,8, 255,255,255,9]
+    let y = [0u8;9]
+    let a = [0u8;9]
+    let u = [0u8;6]
+    let v = [0u8;6]
+    assert avif_planes(rgba,mut y,mut u,mut v,mut a,3,1) == 1
+    assert std.bytes.eq(u,[64u8,255,64,255,255,128])
+    assert std.bytes.eq(v,[138u8,107,138,107,107,128])
+    let cb = [0u8;4]
+    let cr = [0u8;4]
+    assert avif_planes(rgba,mut y,mut cb,mut cr,mut a,3,2) == 1
+    assert std.bytes.eq(cb,[64u8,255,255,128])
+    assert std.bytes.eq(cr,[138u8,107,107,128])
+    assert std.bytes.eq(a,[1u8,2,3,4,5,6,7,8,9])
+    assert avif_planes(rgba,mut y,mut cb,mut cr,mut a,3,1) == 0
+    assert avif_planes(rgba,mut y,mut cb,mut cr,mut a,3,3) == 1
+    assert std.bytes.eq(y,[76u8,150,29,150,76,29,29,29,255])
+}

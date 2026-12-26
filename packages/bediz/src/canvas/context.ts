@@ -1,9 +1,24 @@
 import { DOMMatrix, type DOMMatrixInit } from '../../vendor/geometry.cjs'
 import { color } from '../css/color.js'
 import { parseFilter } from '../css/filter.js'
-import { type Image, ImageData, type ImageDataSettings, readSpace } from '../image/assets.js'
+import type { Image } from '../image/assets.js'
+import {
+  checkPixelFormat,
+  createPrefix,
+  type Float16Pixels,
+  getPrefix,
+  ImageData,
+  type ImageDataArray,
+  type ImageDataSettings,
+  makePixels,
+  pixelBytes,
+  pixelLong,
+  pixelSettings,
+  putPrefix,
+} from '../image/pixels.js'
 import { job, render } from '../native/binding.js'
 import { type CanvasFontStretch, stretches, variationSettings } from '../text/face.js'
+import { type TextSettings, updateSettings } from '../text/features.js'
 import { parseFont } from '../text/fonts.js'
 import { type Align, type Baseline, baselines, type Direction, type TextMetrics } from '../text/measure.js'
 import { refit, spacing } from '../text/spacing.js'
@@ -12,6 +27,7 @@ import { drawCanvas, drawImage, type ImageArgs } from './draw-image.js'
 import { appendSegment, applyPath, queryPath } from './draw-path.js'
 import { drawText, measureText } from './draw-text.js'
 import {
+  type Antialias,
   CanvasGradient,
   CanvasPattern,
   type Cap,
@@ -28,7 +44,7 @@ import {
 } from './frame.js'
 import { Path2D, PathCommands, type Rule } from './path.js'
 import { createPattern } from './pattern.js'
-import { domString, matrixArgs, numeric } from './webidl.js'
+import { domString, invalid, matrixArgs, numeric, requireArgs } from './webidl.js'
 
 const modes = [
   'source-over',
@@ -58,7 +74,10 @@ const modes = [
   'saturation',
   'color',
   'luminosity',
-]
+] as const
+
+// The native blend table includes clear, which the typed Canvas API omits.
+export type GlobalCompositeOperation = Exclude<(typeof modes)[number], 'clear'>
 
 export type SKRSContext2D = CanvasRenderingContext2D
 
@@ -100,13 +119,16 @@ export class CanvasRenderingContext2D extends PathCommands {
   annotateLinkToDestination(left: number, top: number, right: number, bottom: number, name: string) {
     this.#annotate('link', left, top, right, bottom, name)
   }
+  isContextLost() {
+    return false
+  }
   getContextAttributes() {
     return {
       alpha: this.#f.alpha,
       colorSpace: this.#f.space,
       colorType: this.#f.colorType,
       desynchronized: this.#f.desynchronized,
-      toneMapping: { mode: 'standard' },
+      toneMapping: { mode: 'standard' as const },
       willReadFrequently: this.#f.willReadFrequently,
     }
   }
@@ -116,7 +138,7 @@ export class CanvasRenderingContext2D extends PathCommands {
   set fillStyle(value: Style) {
     if (value instanceof CanvasGradient || value instanceof CanvasPattern) this.#f.state.fillStyle = value
     else if (typeof value === 'string') {
-      const rgba = color(value)
+      const rgba = color(value, this.#f.space === 'display-p3')
       if (rgba !== undefined) Object.assign(this.#f.state, { fillStyle: value, rgba })
     }
   }
@@ -126,7 +148,7 @@ export class CanvasRenderingContext2D extends PathCommands {
   set strokeStyle(value: Style) {
     if (value instanceof CanvasGradient || value instanceof CanvasPattern) this.#f.state.strokeStyle = value
     else if (typeof value === 'string') {
-      const strokeRgba = color(value)
+      const strokeRgba = color(value, this.#f.space === 'display-p3')
       if (strokeRgba !== undefined) Object.assign(this.#f.state, { strokeStyle: value, strokeRgba })
     }
   }
@@ -168,7 +190,10 @@ export class CanvasRenderingContext2D extends PathCommands {
     if (dash.some((v) => !Number.isFinite(v) || v < 0)) return
     this.#f.state.dash = dash.length % 2 ? dash.concat(dash) : dash
   }
-  createPattern(source: Canvas | Image | ImageData, repetition: Repetition): CanvasPattern | null {
+  createPattern(
+    source: Canvas | Image | ImageData<ImageDataArray>,
+    repetition: Repetition,
+  ): CanvasPattern | null {
     // biome-ignore lint/complexity/noArguments: WebIDL requires both arguments
     return createPattern(this.canvas, arguments.length, source, repetition)
   }
@@ -206,6 +231,8 @@ export class CanvasRenderingContext2D extends PathCommands {
     this.#matrix(identity)
   }
   transform(a: number, b: number, c: number, d: number, e: number, f: number) {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'transform' on 'CanvasRenderingContext2D': ", arguments.length, 6)
     const [u, v, w, h, x, y] = this.#f.state.matrix
     this.#matrix([
       u * a + w * b,
@@ -217,29 +244,91 @@ export class CanvasRenderingContext2D extends PathCommands {
     ])
   }
   translate(x: number, y: number) {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'translate' on 'CanvasRenderingContext2D': ", arguments.length, 2)
     const [a, b, c, d] = this.#f.state.matrix
     if (a * d !== b * c) this.transform(1, 0, 0, 1, x, y)
   }
   scale(x: number, y: number) {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'scale' on 'CanvasRenderingContext2D': ", arguments.length, 2)
     this.transform(x, 0, 0, y, 0, 0)
   }
   rotate(angle: number) {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'rotate' on 'CanvasRenderingContext2D': ", arguments.length, 1)
     const s = Math.sin(angle),
       c = Math.cos(angle)
     this.transform(c, s, -s, c, 0, 0)
   }
   get font() {
-    return this.#f.state.font.css
+    const { css, settings } = this.#f.state.font
+    return settings.fontVariantCaps === 'small-caps' ? css.replace(/\S+px /, 'small-caps $&') : css
   }
   set font(value: string) {
     const font = parseFont(
       domString(value, "Failed to set the 'font' property on 'CanvasRenderingContext2D': "),
+      this.#f.state.font.settings,
     )
     if (!font) return
     font.variations = this.#f.state.font.variations
     font.adjust = this.#f.state.font.adjust
     this.#f.state.font = font
     this.#refitSpacing()
+  }
+  #setText(key: keyof TextSettings, value: string) {
+    const css = domString(value, `Failed to set the '${key}' property on 'CanvasRenderingContext2D': `)
+    const font = this.#f.state.font
+    const settings = updateSettings(font.settings, key, css)
+    if (settings) this.#f.state.font = { ...font, settings }
+  }
+  get fontKerning() {
+    return this.#f.state.font.settings.fontKerning
+  }
+  set fontKerning(value: TextSettings['fontKerning']) {
+    this.#setText('fontKerning', value)
+  }
+  get fontVariantCaps() {
+    return this.#f.state.font.settings.fontVariantCaps
+  }
+  set fontVariantCaps(value: TextSettings['fontVariantCaps']) {
+    this.#setText('fontVariantCaps', value)
+  }
+  get fontVariantLigatures() {
+    return this.#f.state.font.settings.fontVariantLigatures
+  }
+  set fontVariantLigatures(value: TextSettings['fontVariantLigatures']) {
+    this.#setText('fontVariantLigatures', value)
+  }
+  get fontVariantNumeric() {
+    return this.#f.state.font.settings.fontVariantNumeric
+  }
+  set fontVariantNumeric(value: TextSettings['fontVariantNumeric']) {
+    this.#setText('fontVariantNumeric', value)
+  }
+  get fontVariantPosition() {
+    return this.#f.state.font.settings.fontVariantPosition
+  }
+  set fontVariantPosition(value: TextSettings['fontVariantPosition']) {
+    this.#setText('fontVariantPosition', value)
+  }
+  get fontOpticalSizing() {
+    return this.#f.state.font.settings.fontOpticalSizing
+  }
+  set fontOpticalSizing(value: TextSettings['fontOpticalSizing']) {
+    this.#setText('fontOpticalSizing', value)
+  }
+  get fontFeatureSettings() {
+    return this.#f.state.font.settings.fontFeatureSettings.css
+  }
+  set fontFeatureSettings(value: string) {
+    this.#setText('fontFeatureSettings', value)
+  }
+  get textRendering() {
+    return this.#f.state.font.settings.textRendering
+  }
+  set textRendering(value: TextSettings['textRendering']) {
+    this.#setText('textRendering', value)
   }
   get fontSizeAdjust() {
     return String(this.#f.state.font.adjust ?? 'none')
@@ -282,6 +371,7 @@ export class CanvasRenderingContext2D extends PathCommands {
     const lang = domString(value, "Failed to set the 'lang' property on 'CanvasRenderingContext2D': ")
     if (lang === this.lang) return
     this.#f.state.lang = lang
+    this.#setText('language', lang)
     this.#refitSpacing()
   }
   get letterSpacing() {
@@ -392,14 +482,24 @@ export class CanvasRenderingContext2D extends PathCommands {
     }
   }
   get globalCompositeOperation() {
-    return this.#f.state.globalCompositeOperation
+    return this.#f.state.globalCompositeOperation as GlobalCompositeOperation
   }
-  set globalCompositeOperation(value: string) {
+  set globalCompositeOperation(value: GlobalCompositeOperation) {
     const i = modes.indexOf(value)
     if (i >= 0) {
       this.#f.add('blend', [i])
       this.#f.state.globalCompositeOperation = value
     }
+  }
+  get antialias() {
+    return this.#f.state.antialias
+  }
+  set antialias(value: Antialias) {
+    const mode = domString(value, "Failed to set the 'antialias' property on 'CanvasRenderingContext2D': ")
+    if (mode !== 'default' && mode !== 'gray' && mode !== 'subpixel' && mode !== 'none') return
+    const f = this.#f
+    if ((mode === 'none') !== (f.state.antialias === 'none')) f.add('antialias', [Number(mode !== 'none')])
+    f.state.antialias = mode
   }
   get imageSmoothingQuality() {
     return this.#f.state.imageSmoothingQuality
@@ -439,12 +539,18 @@ export class CanvasRenderingContext2D extends PathCommands {
     }
   }
   fillRect(x: number, y: number, w: number, h: number) {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'fillRect' on 'CanvasRenderingContext2D': ", arguments.length, 4)
     this.#f.add('fillRect', [x, y, w, h, ...this.#f.fill()])
   }
   strokeRect(x: number, y: number, w: number, h: number) {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'strokeRect' on 'CanvasRenderingContext2D': ", arguments.length, 4)
     this.#f.add('strokeRect', [x, y, w, h, ...this.#f.stroke()])
   }
   clearRect(x: number, y: number, w: number, h: number) {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'clearRect' on 'CanvasRenderingContext2D': ", arguments.length, 4)
     this.#f.add('clearRect', [x, y, w, h])
   }
   beginPath() {
@@ -468,6 +574,8 @@ export class CanvasRenderingContext2D extends PathCommands {
   isPointInPath(x: number, y: number, rule?: Rule): boolean
   isPointInPath(path: Path2D, x: number, y: number, rule?: Rule): boolean
   isPointInPath(first: number | Path2D, second: number, third?: number | Rule, rule: Rule = 'nonzero') {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'isPointInPath' on 'CanvasRenderingContext2D': ", arguments.length, 2)
     if (first instanceof Path2D) return queryPath(this.#f, first, 'inPath', [second, Number(third)], rule)
     return queryPath(
       this.#f,
@@ -480,6 +588,8 @@ export class CanvasRenderingContext2D extends PathCommands {
   isPointInStroke(x: number, y: number): boolean
   isPointInStroke(path: Path2D, x: number, y: number): boolean
   isPointInStroke(first: number | Path2D, second: number, third?: number) {
+    // biome-ignore lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
+    requireArgs("Failed to execute 'isPointInStroke' on 'CanvasRenderingContext2D': ", arguments.length, 2)
     const pen = this.#f.pen()
     if (first instanceof Path2D) return queryPath(this.#f, first, 'inStroke', [second, Number(third), ...pen])
     return queryPath(this.#f, undefined, 'inStroke', [first, second, ...pen])
@@ -502,13 +612,67 @@ export class CanvasRenderingContext2D extends PathCommands {
   drawImage(source: Image | Canvas, ...args: ImageArgs) {
     return drawImage(this.#f, source, args)
   }
-  createImageData(source: ImageData): ImageData
-  createImageData(w: number, h: number, settings?: ImageDataSettings): ImageData
-  createImageData(w: number | ImageData, h?: number, settings: ImageDataSettings | undefined = undefined) {
-    if (w instanceof ImageData) return new ImageData(w.width, w.height, { colorSpace: w.colorSpace })
-    const colorSpace = readSpace(settings, this.#f.space, 'createImageData')
-    return new ImageData(Math.abs(Math.trunc(w)), Math.abs(Math.trunc(h as number)), { colorSpace })
+  createImageData(
+    w: number,
+    h: number,
+    settings?: ImageDataSettings & { pixelFormat?: 'rgba-unorm8' },
+  ): ImageData
+  createImageData(
+    w: number,
+    h: number,
+    settings: ImageDataSettings & { pixelFormat: 'rgba-float16' },
+  ): ImageData<Float16Pixels>
+  createImageData(
+    w: number,
+    h: number,
+    settings: ImageDataSettings & { pixelFormat: 'rgba-float32' },
+  ): ImageData<Float32Array>
+  createImageData(w: number, h: number, settings?: ImageDataSettings): ImageData<ImageDataArray>
+  createImageData<T extends ImageDataArray>(source: ImageData<T>): ImageData<T>
+  createImageData(
+    w: number | ImageData<ImageDataArray>,
+    h: number | undefined = undefined,
+    settings?: ImageDataSettings,
+  ) {
+    // biome-ignore lint/complexity/noArguments: Explicit undefined selects the dimensions overload.
+    const count = arguments.length
+    if (!count) invalid(createPrefix, '1 argument required, but only 0 present.')
+    if (count === 1) {
+      if (!(w instanceof ImageData)) return invalid(createPrefix, "parameter 1 is not of type 'ImageData'.")
+      return makePixels(w.width, w.height, { pixelFormat: w.pixelFormat, colorSpace: w.colorSpace })
+    }
+    const width = Math.abs(pixelLong(w, createPrefix))
+    const height = Math.abs(pixelLong(h, createPrefix))
+    return makePixels(width, height, pixelSettings(settings, this.#f.space, createPrefix))
   }
+  getImageData(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    settings?: ImageDataSettings & { pixelFormat?: 'rgba-unorm8' },
+  ): ImageData
+  getImageData(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    settings: ImageDataSettings & { pixelFormat: 'rgba-float16' },
+  ): ImageData<Float16Pixels>
+  getImageData(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    settings: ImageDataSettings & { pixelFormat: 'rgba-float32' },
+  ): ImageData<Float32Array>
+  getImageData(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    settings?: ImageDataSettings,
+  ): ImageData<ImageDataArray>
   getImageData(
     x: number,
     y: number,
@@ -516,31 +680,48 @@ export class CanvasRenderingContext2D extends PathCommands {
     h: number,
     settings: ImageDataSettings | undefined = undefined,
   ) {
-    const args = [x, y, w, h].map(Math.trunc)
-    if (!args.every(Number.isFinite) || !args[2] || !args[3]) throw new RangeError('Invalid read rectangle')
+    // biome-ignore lint/complexity/noArguments: Web IDL checks the original argument count
+    requireArgs(getPrefix, arguments.length, 4)
+    const args = [x, y, w, h].map((n) => pixelLong(n, getPrefix))
+    const options = pixelSettings(settings, this.#f.space, getPrefix)
+    const width = Math.abs(args[2])
+    const height = Math.abs(args[3])
+    if (!width || !height)
+      throw new DOMException(`${getPrefix}The source ${!width ? 'width' : 'height'} is 0.`, 'IndexSizeError')
+    checkPixelFormat(options.pixelFormat, getPrefix)
     const f = this.#f
-    const colorSpace = readSpace(settings, f.space, 'getImageData')
-    if (f.empty) return this.createImageData(w, h, { colorSpace })
-    if (colorSpace !== f.space) args.push(1)
+    if (f.empty) return makePixels(width, height, options)
+    if (f.colorType === 'float16') {
+      const size = options.pixelFormat === 'rgba-float32' ? 4 : options.pixelFormat === 'rgba-float16' ? 2 : 1
+      args.push(Number(options.colorSpace !== f.space), size)
+    } else if (options.colorSpace !== f.space) args.push(1)
     const data = render(job(f.w, f.h, f.commands, f.resources, 'raw', undefined, args))
-    return new ImageData(
-      new Uint8ClampedArray(data.buffer, data.byteOffset, data.length),
-      Math.abs(args[2]),
-      Math.abs(args[3]),
-      { colorSpace },
-    )
+    return makePixels(width, height, options, data)
   }
-  putImageData(img: ImageData, x: number, y: number, sx = 0, sy = 0, sw = img.width, sh = img.height) {
-    const args = [x, y, sx, sy, sw, sh].map(Math.trunc)
-    if (!args.every(Number.isFinite) || !img.width || !img.height) return
+  putImageData(img: ImageData<ImageDataArray>, x: number, y: number): void
+  putImageData(
+    img: ImageData<ImageDataArray>,
+    x: number,
+    y: number,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+  ): void
+  putImageData(img: ImageData<ImageDataArray>, x: number, y: number, ...dirty: number[]) {
+    // biome-ignore lint/complexity/noArguments: The overload requires either three or at least seven arguments.
+    requireArgs(putPrefix, arguments.length, 3)
+    if (dirty.length && dirty.length < 4) invalid(putPrefix, 'Overload resolution failed.')
+    if (!(img instanceof ImageData)) invalid(putPrefix, "parameter 1 is not of type 'ImageData'.")
+    const args = [pixelLong(x, putPrefix), pixelLong(y, putPrefix)]
+    if (!dirty.length) args.push(0, 0, img.width, img.height)
+    else for (let i = 0; i < 4; i++) args.push(pixelLong(dirty[i], putPrefix))
+    if (!img.width || !img.height) return
     if (!img.data.byteLength)
-      throw new DOMException(
-        "Failed to execute 'putImageData' on 'CanvasRenderingContext2D': The source data has been detached.",
-        'InvalidStateError',
-      )
-    if ((img.colorSpace ?? 'srgb') !== this.#f.space) args.push(1)
+      throw new DOMException(`${putPrefix}The source data has been detached.`, 'InvalidStateError')
+    if (img.colorSpace !== this.#f.space) args.push(1)
     const f = this.#f
-    const pixels = Buffer.from(img.data)
+    const pixels = pixelBytes(img.data, f.colorType === 'float16')
     if (
       !f.vector &&
       args.length === 6 &&

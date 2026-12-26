@@ -1,8 +1,9 @@
+// biome-ignore-all lint/complexity/noArguments: WebIDL distinguishes omitted arguments from undefined
 import type { DOMMatrix2DInit, DOMMatrixInit } from '../../vendor/geometry.cjs'
 import { type Command, job, render, svgBounds } from '../native/binding.js'
-import { domString, invalid, matrixDictionary } from './webidl.js'
+import { domString, invalid, matrixDictionary, numeric, requireArgs } from './webidl.js'
 
-type Radius = number | { x?: number; y?: number }
+type Radius = number | { x?: number; y?: number; z?: number; w?: number }
 export type Rule = 'nonzero' | 'evenodd'
 export const pathOps = new Set([
   'beginPath',
@@ -32,38 +33,64 @@ export const pathOps = new Set([
   'roundPath',
   'strokePath',
 ])
+function pathPrefix(receiver: PathCommands, method: string) {
+  return `Failed to execute '${method}' on '${receiver instanceof Path2D ? 'Path2D' : 'CanvasRenderingContext2D'}': `
+}
+
+function negativeRadius(receiver: PathCommands, method: string, radius: number, axis = ''): never {
+  throw new DOMException(
+    `${pathPrefix(receiver, method)}The ${axis}radius provided (${radius}) is negative.`,
+    'IndexSizeError',
+  )
+}
+
 export abstract class PathCommands {
   protected abstract segment(op: string, args?: number[]): void
   closePath() {
     this.segment('closePath')
   }
   moveTo(x: number, y: number) {
+    if (arguments.length < 2) requireArgs(pathPrefix(this, 'moveTo'), arguments.length, 2)
     this.segment('moveTo', [x, y])
   }
   lineTo(x: number, y: number) {
+    if (arguments.length < 2) requireArgs(pathPrefix(this, 'lineTo'), arguments.length, 2)
     this.segment('lineTo', [x, y])
   }
   rect(x: number, y: number, w: number, h: number) {
+    if (arguments.length < 4) requireArgs(pathPrefix(this, 'rect'), arguments.length, 4)
     this.segment('rect', [x, y, w, h])
   }
-  roundRect(x: number, y: number, w: number, h: number, radii: Radius | Radius[] = 0) {
-    const corners = Array.isArray(radii) ? radii : [radii]
-    if (corners.length < 1 || corners.length > 4) throw new RangeError('Expected one to four radii')
+  roundRect(x: number, y: number, w: number, h: number, radii: Radius | Iterable<Radius> = 0) {
+    const prefix = pathPrefix(this, 'roundRect')
+    requireArgs(prefix, arguments.length, 4)
+    const corners = radii != null && typeof radii === 'object' && Symbol.iterator in radii ? radii : [radii]
     const args = [x, y, w, h]
     for (const r of corners) {
-      const rx = typeof r === 'number' ? r : (r.x ?? 0)
-      const ry = typeof r === 'number' ? r : (r.y ?? 0)
-      if (rx < 0 || ry < 0) throw new RangeError('Negative radius')
+      const point = r != null && typeof r === 'object'
+      const rx = numeric(point ? (r.x ?? 0) : r, prefix)
+      const ry = point ? numeric(r.y ?? 0, prefix) : rx
+      if (rx < 0 || ry < 0) {
+        const axis = point ? (rx < 0 ? 'X-radius' : 'Y-radius') : 'Radius'
+        throw new RangeError(`${prefix}${axis} value ${rx < 0 ? rx : ry} is negative.`)
+      }
       args.push(rx, ry)
+      if (args.length > 12) break
     }
+    if (args.length === 4 || args.length > 12)
+      throw new RangeError(
+        `${prefix}${(args.length - 4) / 2} radii provided. Between one and four radii are necessary.`,
+      )
     this.segment('roundRect', args)
   }
   arc(x: number, y: number, r: number, start: number, end: number, ccw = false) {
-    if (r < 0) throw new RangeError('Negative radius')
+    if (arguments.length < 5) requireArgs(pathPrefix(this, 'arc'), arguments.length, 5)
+    if (r < 0) negativeRadius(this, 'arc', r)
     this.segment('arc', [x, y, r, start, end, Number(ccw)])
   }
   arcTo(x1: number, y1: number, x2: number, y2: number, r: number) {
-    if (r < 0) throw new RangeError('Negative radius')
+    if (arguments.length < 5) requireArgs(pathPrefix(this, 'arcTo'), arguments.length, 5)
+    if (r < 0) negativeRadius(this, 'arcTo', r)
     this.segment('arcTo', [x1, y1, x2, y2, r])
   }
   ellipse(
@@ -76,13 +103,17 @@ export abstract class PathCommands {
     end: number,
     ccw = false,
   ) {
-    if (rx < 0 || ry < 0) throw new RangeError('Negative radius')
+    if (arguments.length < 7) requireArgs(pathPrefix(this, 'ellipse'), arguments.length, 7)
+    if (rx < 0) negativeRadius(this, 'ellipse', rx, 'major-axis ')
+    if (ry < 0) negativeRadius(this, 'ellipse', ry, 'minor-axis ')
     this.segment('ellipse', [x, y, rx, ry, rotation, start, end, Number(ccw)])
   }
   quadraticCurveTo(cx: number, cy: number, x: number, y: number) {
+    if (arguments.length < 4) requireArgs(pathPrefix(this, 'quadraticCurveTo'), arguments.length, 4)
     this.segment('quadraticCurveTo', [cx, cy, x, y])
   }
   bezierCurveTo(cx: number, cy: number, u: number, v: number, x: number, y: number) {
+    if (arguments.length < 6) requireArgs(pathPrefix(this, 'bezierCurveTo'), arguments.length, 6)
     this.segment('bezierCurveTo', [cx, cy, u, v, x, y])
   }
 }
@@ -315,7 +346,6 @@ export class Path2D extends PathCommands {
   addPath(other: Path2D, transform: DOMMatrixInit = {}) {
     const prefix = "Failed to execute 'addPath' on 'Path2D': "
     if (pathCommands(this) === undefined) throw new TypeError('Illegal invocation')
-    // biome-ignore lint/complexity/noArguments: distinguish an omitted path from explicit undefined
     if (arguments.length === 0) invalid(prefix, '1 argument required, but only 0 present.')
     if (pathCommands(other) === undefined) invalid(prefix, "parameter 1 is not of type 'Path2D'.")
     const matrix = matrixDictionary(transform, prefix, true)

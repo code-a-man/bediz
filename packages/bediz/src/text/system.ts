@@ -50,6 +50,20 @@ export const generic = new Set([
   'math',
 ])
 export const mac = process.platform === 'darwin'
+const windows = process.platform === 'win32'
+export const systemFontDir = mac
+  ? '/System/Library/Fonts'
+  : windows
+    ? `${process.env.SystemRoot ?? 'C:/Windows'}/Fonts`
+    : '/usr/share/fonts'
+const windowsFonts = new Map([
+  ['Arial', 'arial'],
+  ['Times New Roman', 'times'],
+  ['Courier New', 'cour'],
+  ['Comic Sans MS', 'comic'],
+  ['Verdana', 'verdana'],
+  ['Georgia', 'georgia'],
+])
 const systemNames = new Map([
   ['sans-serif', 'Arial'],
   ['system-ui', 'Arial'],
@@ -67,6 +81,8 @@ const systemNames = new Map([
   ['comic sans ms', 'Comic Sans MS'],
 ])
 const collections = new Map([
+  ['geeza pro', 'GeezaPro'],
+  ['kohinoor devanagari', 'Kohinoor'],
   ['times', 'Times'],
   ['helvetica', 'Helvetica'],
   ['helvetica neue', 'HelveticaNeue'],
@@ -97,7 +113,26 @@ function platformFace(name: string, style: FontStyle) {
     : undefined
 }
 const system = new Map<string, Face | null>()
+export function clearSystemCaches() {
+  platformFonts.clear()
+  system.clear()
+}
+
+const scriptFaces = new Map([
+  ['dejavu sans', 'dejavu/DejaVuSans'],
+  ['noto sans arabic', 'noto/NotoSansArabic-Regular'],
+  ['noto sans devanagari', 'noto/NotoSansDevanagari-Regular'],
+])
+
 function installed(name: string, bold: boolean, italic: boolean) {
+  const file = process.platform === 'linux' && scriptFaces.get(name)
+  if (file && !process.env.DISABLE_SYSTEM_FONTS_LOAD) {
+    if (!system.has(file)) {
+      const bytes = read(`${systemFontDir}/truetype/${file}.ttf`) ?? read(`${systemFontDir}/${file}.ttf`)
+      system.set(file, (bytes && readFace(bytes)) ?? null)
+    }
+    return system.get(file) ?? undefined
+  }
   const family = systemNames.get(name)
   if (!family || process.env.DISABLE_SYSTEM_FONTS_LOAD) return
   const variant = bold ? (italic ? 'Bold Italic' : 'Bold') : italic ? 'Italic' : 'Regular'
@@ -107,23 +142,27 @@ function installed(name: string, bold: boolean, italic: boolean) {
   const fallback = family === 'Courier New' ? 'Mono' : family === 'Times New Roman' ? 'Serif' : 'Sans'
   const dejavu = fallback === 'Mono' ? 'SansMono' : fallback
   const suffix = variant === 'Regular' ? '' : `-${variant.replace(' ', '')}`
+  const dejavuFile = `dejavu/DejaVu${dejavu}${dejavu === 'Serif' ? suffix : suffix.replace('Italic', 'Oblique')}.ttf`
+  const winName = windowsFonts.get(family) ?? 'arial'
+  const winBold = ['arial', 'times', 'cour'].includes(winName) ? 'bd' : 'b'
+  const winSuffix = italic ? (bold ? 'bi' : 'i') : bold ? winBold : ''
   const files = mac
     ? [
         family === 'STIXTwoMath'
           ? '/System/Library/Fonts/Supplemental/STIXTwoMath.otf'
           : `/System/Library/Fonts/Supplemental/${family}${variant === 'Regular' ? '' : ` ${variant}`}.ttf`,
       ]
-    : [
-        '/usr/share/fonts/truetype/liberation2/Liberation' +
-          fallback +
-          '-' +
-          variant.replace(' ', '') +
-          '.ttf',
-        '/usr/share/fonts/truetype/dejavu/DejaVu' +
-          dejavu +
-          (dejavu === 'Serif' ? suffix : suffix.replace('Italic', 'Oblique')) +
-          '.ttf',
-      ]
+    : windows
+      ? [`${systemFontDir}/${winName}${winSuffix}.ttf`]
+      : [
+          '/usr/share/fonts/truetype/liberation2/Liberation' +
+            fallback +
+            '-' +
+            variant.replace(' ', '') +
+            '.ttf',
+          `${systemFontDir}/truetype/${dejavuFile}`,
+          `${systemFontDir}/${dejavuFile}`,
+        ]
   for (const path of files) {
     const data = read(path)
     const face = data && readFace(data)

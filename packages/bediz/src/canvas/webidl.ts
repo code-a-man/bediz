@@ -14,7 +14,8 @@ export function invalid(prefix: string, message: string): never {
 }
 
 export function requireArgs(prefix: string, count: number, expected: number) {
-  if (count < expected) invalid(prefix, `${expected} arguments required, but only ${count} present.`)
+  if (count < expected)
+    invalid(prefix, `${expected} argument${expected === 1 ? '' : 's'} required, but only ${count} present.`)
 }
 
 // Conversion can run arbitrary user code. Leave exceptions from user methods intact.

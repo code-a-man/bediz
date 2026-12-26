@@ -7,6 +7,14 @@ extern service Node {
     @c_symbol("bediz_drop_encoder") fn drop_encoder() -> std.ffi.CFn<fn(u64)>
     fn cleanup(env: Handle, callback: std.ffi.CFn<fn(u64)>, data: u64) -> i32 = "napi_add_env_cleanup_hook"
     @c_symbol("bediz_render") fn render() -> std.ffi.CFn<fn(Handle, Handle) -> Option<Handle>>
+    @c_symbol("bediz_system_font_store") fn font_store() -> std.ffi.CFn<fn(Handle, Handle) -> Option<Handle>>
+    fn font_env(attach: i32) = "bediz_system_font_env"
+    fn font_version() -> u32 = "bediz_system_font_version"
+    fn font_read(version: u32, ptr: u64, cap: u64) -> u64 = "bediz_system_font_read"
+    fn font_write(version: u32, ptr: u64, len: u64) -> u32 = "bediz_system_font_write"
+    fn get_uint(env: Handle, value: Handle, mut result: u32) -> i32 = "napi_get_value_uint32"
+    fn make_uint(env: Handle, value: u32, mut result: u64) -> i32 = "napi_create_uint32"
+    fn allocate(env: Handle, len: u64, mut addr: u64, mut result: u64) -> i32 = "napi_create_buffer"
     fn create_function(env: Handle, name: std.ffi.CStr, len: u64, callback: std.ffi.CFn<fn(Handle, Handle) -> Option<Handle>>, data: u64, mut result: u64) -> i32 = "napi_create_function"
     fn set(env: Handle, obj: Handle, key: std.ffi.CStr, value: Handle) -> i32 = "napi_set_named_property"
     fn args(env: Handle, info: Handle, mut argc: u64, @ptr mut argv: [u64], receiver: Option<Handle>, mut data: u64) -> i32 = "napi_get_cb_info"
@@ -19,14 +27,15 @@ extern service Node {
     fn buffer(env: Handle, len: u64, @ptr bytes: [u8], copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
     fn pixel_buffer(env: Handle, len: u64, @ptr bytes: [u32], copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
     fn codec_buffer(env: Handle, len: u64, addr: u64, copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
+    fn platform_layout(@ptr data: [u8], len: u64, @ptr text: [u8], bytes: u64, size: f64, flags: i32, @ptr mut glyphs: [f64], cap: u64) -> u64 = "bediz_platform_layout"
+    fn bidi_order(@ptr chars: [u32], n: u64, rtl: i32, @ptr mut order: [i32]) -> i32 = "bediz_bidi_order"
     fn system_shape(@ptr data: [u8], len: u64, @ptr axes: [u8], count: u64, @ptr text: [u8], bytes: u64, size: f64, flags: u32, @ptr mut glyphs: [f64], cap: u64) -> u64 = "bediz_system_shape"
     fn system_mask(run: u64, @ptr origins: [f64], flags: u32, @ptr mut pixels: [u32], w: u32, h: u32) -> i32 = "bediz_system_mask"
     fn system_free(run: u64) = "bediz_system_free"
+    fn emoji(data: u64, len: u64, @ptr text: [u8], bytes: u64, side: u32, @ptr mut dst: [u8], cap: u64) -> u64 = "bediz_emoji"
     fn avif_encode(@ptr data: [u32], w: u32, h: u32, quality: u32, alpha: u32, speed: u32, threads: u32, chroma: u32, p3: u32, mut size: u64) -> u64 = "bediz_avif_encode"
     fn avif_decode(data: [u8], mut w: u32, mut h: u32, mut p3: u32) -> u64 = "bediz_avif_decode"
-    fn webp_encode(@ptr data: [u32], w: u32, h: u32, quality: f32, mut size: u64) -> u64 = "bediz_webp_encode"
-    fn webp_encode_bytes(@ptr data: [u8], w: u32, h: u32, quality: f32, mut size: u64) -> u64 = "bediz_webp_encode"
-    fn codec_free(addr: u64, owner: u32) = "bediz_codec_free"
+    fn avif_free(addr: u64) = "avifFree"
     fn type_error(env: Handle, code: Option<Handle>, message: std.ffi.CStr) -> i32 = "napi_throw_type_error"
     fn error(env: Handle, code: Option<Handle>, message: std.ffi.CStr) -> i32 = "napi_throw_error"
 }
@@ -38,28 +47,28 @@ priv struct Inputs { env: Handle, resources: Handle, encoder: u64 = 0, base: u32
 
 // Copy immediately, with no JS entry between checking the pointer and
 // reading it. No JS reference or raw memory survives a native call.
-priv fn buffer_info(env: Handle, value: Handle) -> (u64,u64) needs { Node } fails { Invalid } {
+priv fn buffer_info(env: Handle, value: Handle, limit: u64 = 134217728) -> (u64,u64) needs { Node } fails { Invalid } {
     let yes = 0u8
     let addr = 0u64
     let n = 0u64
     if Node.is_buffer(env, value, mut yes) != 0 || yes == 0 ||
-        Node.info(env, value, mut addr, mut n) != 0 || addr == 0 || n == 0 || n > 128*1024*1024 {
+        Node.info(env, value, mut addr, mut n) != 0 || addr == 0 || n == 0 || n > limit {
         fail Invalid {}
     }
     (addr,n)
 }
 
-priv fn bytes(env: Handle, value: Handle) -> Vec<u8> needs { Node } fails { Invalid } {
-    let (addr,n) = buffer_info(env,value)?
+priv fn bytes(env: Handle, value: Handle, limit: u64 = 134217728) -> Vec<u8> needs { Node } fails { Invalid } {
+    let (addr,n) = buffer_info(env,value,limit)?
     let data = Vec.filled<u8>(n, 0)
     let _ = Node.copy(mut data, addr, n)
     data
 }
 
-priv fn asset(input: Inputs, index: u32) -> Vec<u8> needs { Node } fails { Invalid } {
+priv fn asset(input: Inputs, index: u32, limit: u64 = 134217728) -> Vec<u8> needs { Node } fails { Invalid } {
     let v = 0u64
     if Node.element(input.env, input.resources, input.base+index, mut v) != 0 { fail Invalid {} }
-    bytes(input.env, Handle { raw: v })?
+    bytes(input.env, Handle { raw: v },limit)?
 }
 
 // The last resource is worker-local cache storage. Only grow it when
@@ -89,9 +98,15 @@ priv fn failure(env: Handle) -> Option<Handle> needs { Node } {
     .None
 }
 
+priv struct Encoders {
+    png: bediz.PngEncoder
+    streams: Map<u64,bediz.ImageStream>
+}
+
 @c_fn("bediz_drop_encoder")
 pub fn drop_encoder(handle: u64) {
-    std.hot.box_drop<bediz.PngEncoder>(handle)
+    provide { Node } { Node.font_env(0) }
+    std.hot.box_drop<Encoders>(handle)
 }
 
 @c_fn("bediz_render")
@@ -107,8 +122,12 @@ pub fn render(env: Handle, info: Handle) -> Option<Handle> {
         }
         let input = Inputs { env, encoder, resources: Handle { raw: args[1] } }
         let result = 0u64
-        let response: Option<Vec<u8>> = provide { std.Unsafe } { try execute(input, Handle { raw: args[0] }, mut result) }
-        let .Some(output) = response else {
+        let response: Result<Vec<u8>,Invalid> = provide { std.Unsafe } {
+            try { .Ok(execute(input, Handle { raw: args[0] }, mut result)?) } catch {
+                _ => .Err(Invalid {})
+            }
+        }
+        let .Ok(output) = response else {
             let _ = Node.error(env, .None, c"Invalid Bediz command, image, font or dimensions")
             return .None
         }
@@ -122,14 +141,17 @@ pub fn register(env: Handle, exports: Handle) -> Option<Handle> {
     provide { Node } {
         // One encoder per Node environment. Workers never share scratch
         // memory, and teardown releases it on the owning thread.
-        let encoder = std.hot.box_new(bediz.PngEncoder.new())
+        let encoder = std.hot.box_new(Encoders { png:bediz.PngEncoder.new(), streams:Map.new() })
         if Node.cleanup(env,Node.drop_encoder(),encoder) != 0 {
-            std.hot.box_drop<bediz.PngEncoder>(encoder)
+            std.hot.box_drop<Encoders>(encoder)
             return failure(env)
         }
+        Node.font_env(1)
         let callback = 0u64
         if Node.create_function(env, c"render", 6, Node.render(), encoder, mut callback) != 0 { return failure(env) }
         if Node.set(env, exports, c"render", Handle { raw: callback }) != 0 { return failure(env) }
+        if Node.create_function(env, c"fontStore", 9, Node.font_store(), 0, mut callback) != 0 { return failure(env) }
+        if Node.set(env, exports, c"fontStore", Handle { raw: callback }) != 0 { return failure(env) }
         .Some(exports)
     }
 }

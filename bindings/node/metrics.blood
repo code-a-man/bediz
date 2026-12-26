@@ -23,10 +23,13 @@ priv fn measure(input: Inputs, payload: [u8]) -> Vec<u8> needs { Node } fails { 
     let word = std.f64.from_bits(std.bytes.load_u64_be(payload, 19))
     let text = std.text.from_utf8_slice(payload[28..payload.len()])?
     let ink = if (payload[27]&4) != 0 { asset(input,1)? } else { [] }
-    let m = bediz.measure_with_cache(asset(input, 0)?, text, size, alignment(payload[1].to_f64())?, baseline(payload[2].to_f64())?, bediz.TextSpacing { letter, word, rtl: (payload[27]&1) != 0,
+    let features = if (payload[1]&128) != 0 { asset(input,if ink.len() > 0 { 2u32 } else { 1u32 })? } else { [] }
+    let bytes = asset(input,0)?
+    let layout = text_layout(bytes.view_of(),text,size,(payload[27]&1) != 0,letter)
+    let m = bediz.measure_with_features(move bytes, text, size, alignment((payload[1]&127).to_f64())?, baseline(payload[2].to_f64())?, bediz.TextSpacing { letter, word, rtl: (payload[27]&1) != 0,
         heavy: (payload[27]&128) != 0, grid_fit: std.os.target() is .Linux && (payload[27]&16) != 0, italic: (payload[27]&32) != 0,
-        bold: (payload[27]&64) != 0, installed: (payload[27]&8) != 0, horizontal_metrics: (payload[27]&2) != 0 }, (payload[27]&2) != 0,mut ink)?
-    if std.os.target() is .MacOs && (payload[27]&16) != 0 && word == 0.0 {
+        bold: (payload[27]&64) != 0, installed: (payload[27]&8) != 0, horizontal_metrics: (payload[27]&2) != 0 }, (payload[27]&2) != 0,mut ink,move features,layout)?
+    if layout.glyphs.len() == 0 && std.os.target() is .MacOs && payload[1] < 128 && (payload[27]&16) != 0 && word == 0.0 {
         let i = if ink.len() > 0 { 2u32 } else { 1u32 }
         let data = asset(input,i)?
         let axes = if (payload[27]&128) != 0 { asset(input,i+1)? } else { [] }

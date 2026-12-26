@@ -1,6 +1,50 @@
 import { createCanvas, DOMMatrix, GlobalFonts } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 
+test('CSS Color 4 fills and gradient stops resolve to the same sRGB bytes', () => {
+  const ctx = createCanvas(2, 1).getContext('2d')
+  for (const [css, rgb] of [
+    ['lab(50% 50 0)', [193, 78, 121]],
+    ['lab(80 -24 -12)', [132, 212, 220]],
+    ['lch(50% 50 .25turn)', [136, 118, 22]],
+    ['oklab(75% 25% 37.5%)', [255, 138, 13]],
+    ['color(display-p3 .5 .4 .3)', [132, 101, 73]],
+    ['color(rec2020 .5 .2 .2)', [169, 48, 64]],
+    ['color(srgb-linear .4 .1 .2)', [170, 89, 124]],
+    ['color(a98-rgb .5 .3 .1)', [143, 75, 12]],
+    ['color(prophoto-rgb .6 .3 .2)', [219, 63, 59]],
+    ['color(xyz-d50 .3 .2 .1)', [198, 86, 96]],
+    ['color(xyz .3 .2 .1)', [206, 84, 81]],
+    // Near byte boundaries, profile and white-point rounding both matter.
+    ['color(display-p3 .19 .70 .91)', [0, 182, 238]],
+    ['color(rec2020 .36 .63 .14)', [0, 177, 0]],
+    ['color(a98-rgb .69 .11 .42)', [206, 22, 109]],
+    ['color(prophoto-rgb .2 .01 .01)', [94, 0, 0]],
+    ['color(xyz-d50 .77 .24 0)', [255, 0, 2]],
+    ['color(xyz-d65 .51 .66 .44)', [173, 226, 162]],
+    ['color(srgb-linear .859 .866 .605)', [239, 239, 204]],
+    ['lab(41.63 40.76 91.79)', [168, 65, 0]],
+    ['lch(48.46 122.44 254.05)', [0, 140, 255]],
+    ['oklab(.08 -.05 -.37)', [54, 0, 150]],
+    ['oklch(.74 .15 303.97)', [191, 145, 247]],
+  ] as const) {
+    ctx.fillStyle = css
+    ctx.fillRect(0, 0, 1, 1)
+    const gradient = ctx.createLinearGradient(0, 0, 2, 0)
+    gradient.addColorStop(0, css)
+    gradient.addColorStop(1, css)
+    ctx.fillStyle = gradient
+    ctx.fillRect(1, 0, 1, 1)
+    expect([...ctx.getImageData(0, 0, 2, 1).data], css).toEqual([...rgb, 255, ...rgb, 255])
+  }
+  ctx.clearRect(0, 0, 2, 1)
+  ctx.fillStyle = 'lab(50 none none / 50%)'
+  ctx.fillStyle = 'lab(50 bad 0)'
+  ctx.fillRect(0, 0, 1, 1)
+  expect(ctx.getImageData(0, 0, 1, 1).data[3]).toBe(128)
+  expect(() => ctx.createLinearGradient(0, 0, 1, 1).addColorStop(0, 'color(unknown 1 0 0)')).toThrow()
+})
+
 test('transform changes leave the current path fixed, including across restore', () => {
   const c = createCanvas(20, 4).getContext('2d')
   c.rect(0, 0, 2, 2)

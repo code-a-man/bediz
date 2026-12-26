@@ -1,7 +1,10 @@
 namespace addon
 
 priv fn paint_color(v: f64, p3: bool) -> u32 {
-    if p3 { bediz.srgb_to_p3(v.to_u32()) } else { v.to_u32() }
+    if !p3 { return v.to_u32() }
+    // Bit 32 marks a CSS color supplied directly in the destination gamut.
+    if v >= 4294967296.0 { return (v-4294967296.0).to_u32() }
+    bediz.srgb_to_p3(v.to_u32())
 }
 
 // A packed RGBA word, or the coordinate count followed by coordinates

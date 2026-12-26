@@ -14,7 +14,7 @@ typedef struct {
     CGGlyph glyphs[];
 } SystemRun;
 
-static CTFontRef open_face(const uint8_t *data, size_t len, double size,
+CTFontRef bediz_open_face(const uint8_t *data, size_t len, double size,
                            const double *axes, size_t count) {
     CFDataRef bytes = CFDataCreate(NULL, data, len);
     if (!bytes) return NULL;
@@ -56,7 +56,7 @@ void bediz_system_free(SystemRun *run) {
 SystemRun *bediz_system_shape(const uint8_t *data, size_t len, const double *axes,
                               size_t count, const uint8_t *utf8, size_t bytes,
                               double size, uint32_t flags, double *out, size_t cap) {
-    CTFontRef font = open_face(data, len, size, axes, count);
+    CTFontRef font = bediz_open_face(data, len, size, axes, count);
     if (!font) return NULL;
     CFStringRef s = CFStringCreateWithBytes(NULL, utf8, bytes, kCFStringEncodingUTF8, false);
     if (!s) { CFRelease(font); return NULL; }
@@ -135,3 +135,68 @@ void bediz_system_free(void *run) {}
 int bediz_system_mask(void *run, const double *origins, uint32_t flags,
                       uint32_t *pixels, uint32_t w, uint32_t h) { return 0; }
 #endif
+
+// A shared module can serve several Node environments. Publish immutable
+// registration snapshots without retaining JS references between isolates.
+#include <stdatomic.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+static SRWLOCK font_lock = SRWLOCK_INIT;
+#define FONT_LOCK() AcquireSRWLockExclusive(&font_lock)
+#define FONT_UNLOCK() ReleaseSRWLockExclusive(&font_lock)
+#else
+#include <pthread.h>
+static pthread_mutex_t font_lock = PTHREAD_MUTEX_INITIALIZER;
+#define FONT_LOCK() pthread_mutex_lock(&font_lock)
+#define FONT_UNLOCK() pthread_mutex_unlock(&font_lock)
+#endif
+
+static _Atomic uint32_t font_version;
+static uint32_t environments;
+static size_t font_length;
+static void *font_snapshot;
+
+void bediz_system_font_env(int attach) {
+    FONT_LOCK();
+    if (attach) environments++;
+    else if (--environments == 0) {
+        free(font_snapshot);
+        font_snapshot = NULL;
+        font_length = 0;
+        font_version = 0;
+    }
+    FONT_UNLOCK();
+}
+
+uint32_t bediz_system_font_version(void) {
+    return atomic_load_explicit(&font_version, memory_order_relaxed);
+}
+
+size_t bediz_system_font_read(uint32_t version, void *data, size_t cap) {
+    FONT_LOCK();
+    size_t n = version == font_version ? font_length : 0;
+    if (n && n == cap) memcpy(data, font_snapshot, n);
+    FONT_UNLOCK();
+    return n;
+}
+
+// A stale writer must reload and merge. No JS runs under the mutex.
+uint32_t bediz_system_font_write(uint32_t version, const void *data, size_t length) {
+    void *copy = malloc(length);
+    if (!copy) return UINT32_MAX;
+    memcpy(copy, data, length);
+    FONT_LOCK();
+    uint32_t result = 0;
+    if (font_version == version) {
+        void *old = font_snapshot;
+        font_snapshot = copy;
+        copy = old;
+        font_length = length;
+        result = version >= UINT32_MAX - 1 ? 1 : version + 1;
+        font_version = result;
+    }
+    FONT_UNLOCK();
+    free(copy);
+    return result;
+}

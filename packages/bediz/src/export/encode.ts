@@ -1,3 +1,4 @@
+import { ReadableStream } from 'node:stream/web'
 import { domString, invalid, numeric } from '../canvas/webidl.js'
 import {
   type AvifConfig,
@@ -6,7 +7,9 @@ import {
   type EncodeOptions,
   encodeAsync,
   type Job,
+  job,
 } from '../native/binding.js'
+import { type Metadata, prepareMetadata } from './metadata.js'
 
 export type ImageMime = `image/${EncodeFormat}`
 export interface ConvertToBlobOptions {
@@ -31,7 +34,7 @@ export function dimensionLimit(format: EncodeFormat) {
   return Infinity
 }
 
-function numberExpected(raw: unknown, type: 'u32' | 'i32', detail = '') {
+export function numberExpected(raw: unknown, type: 'u32' | 'i32' | 'f64', detail = '') {
   const name = raw === null ? 'Null' : typeof raw
   const kind = name[0].toUpperCase() + name.slice(1)
   return Object.assign(
@@ -80,38 +83,41 @@ function readAvifConfig(value: Record<string, unknown>, strict: boolean): AvifCo
   return config
 }
 
-export function nodeOptions(
-  format: EncodeFormat,
-  raw: unknown,
-  toBuffer: boolean,
-): EncodeOptions | undefined {
+export interface NodeOptions {
+  format: EncodeFormat
+  settings?: EncodeOptions
+  metadata?: Metadata
+}
+
+export function nodeOptions(value: string, raw: unknown, toBuffer = false): NodeOptions {
+  const format = checkFormat(value, toBuffer)
   if (typeof raw === 'number') {
     const q = Math.min(100, raw >>> 0)
-    if (format === 'png' || format === 'gif') return undefined
-    return format === 'avif' ? { quality: q } : q
+    if (format === 'png') return { format }
+    return { format, settings: format === 'avif' ? { quality: q } : q }
   }
-  if (typeof raw === 'object' && raw !== null) {
-    const obj = raw as Record<string, unknown>
-    const config = readAvifConfig(obj, false)
-    if (format === 'png') {
-      const compressionLevel = obj.compressionLevel
-      const filters = obj.filters
-      return {
+  if (format === 'gif' && toBuffer && raw == null) return { format, settings: 30 }
+  if (typeof raw !== 'object' || raw === null) return { format }
+  const obj = raw as Record<string, unknown>
+  const config = readAvifConfig(obj, false)
+  const metadata = prepareMetadata(format, obj)
+  const compressionLevel = obj.compressionLevel
+  const filters = obj.filters
+  if (format === 'png') {
+    return {
+      format,
+      metadata,
+      settings: {
         compressionLevel: typeof compressionLevel === 'number' ? compressionLevel : undefined,
         filters: typeof filters === 'number' ? filters : undefined,
-      }
-    }
-    if (!config) return undefined
-    if (format === 'avif') return config
-    if (format === 'webp') {
-      if (toBuffer) return 80
-      return config.quality === undefined ? undefined : Math.min(100, config.quality)
-    }
-    if (format === 'jpeg' && !toBuffer) {
-      return config.quality === undefined ? undefined : Math.min(100, config.quality)
+      },
     }
   }
-  return undefined
+  if (format === 'avif') return { format, settings: config }
+  const quality = config?.quality === undefined ? undefined : Math.min(100, config.quality)
+  if (format === 'jpeg') return { format, metadata, settings: toBuffer ? undefined : quality }
+  if (format === 'webp' && config) return { format, settings: toBuffer ? 80 : quality }
+  return { format }
 }
 
 export function streamQuality(format: string, quality: unknown): number | undefined {
@@ -136,6 +142,7 @@ export function webOutput(
       : 'png'
   if (format === 'png') return { format }
   const inRange = typeof quality === 'number' && quality >= 0 && quality <= 1
+  if (format === 'gif') return { format, options: inRange ? Math.round(quality * 100) : 30 }
   if (format === 'webp') {
     return { format, options: inRange ? (quality === 1 ? 100 : quality * 100 + 0) : 80 }
   }
@@ -159,27 +166,55 @@ export function blobOptions(options: ConvertToBlobOptions | null) {
   return webOutput(options?.type, quality, prefix('type'), false)
 }
 
-// The worker completes a whole frame. Pull controls delivery to the consumer.
-export function outputStream(input: Job) {
-  let remaining: Buffer | undefined
-  let cancelled = false
-  return new ReadableStream<Buffer>({
-    async start() {
-      const bytes = await encodeAsync(input)
-      if (!cancelled) remaining = bytes
+let nextStream = 1
+function request(id: number, format: 'streamNext' | 'streamCancel') {
+  return encodeAsync(job(1, 1, [{ op: format, args: [id], text: '' }], [], format))
+}
+
+// An abandoned reader must release its native surface just like cancel().
+const abandoned = new FinalizationRegistry<number>((id) => {
+  request(id, 'streamCancel').catch(() => {})
+})
+
+export function outputStream(snapshot: (id: number) => Job) {
+  const id = nextStream++
+  let first: Job | undefined = snapshot(id)
+  first.resources = first.resources.slice()
+  let chunk: Buffer | undefined
+  let closed = false
+  const token = {}
+  const stream = new ReadableStream<Buffer>(
+    {
+      async pull(controller) {
+        try {
+          if (!chunk?.length) {
+            const input = first
+            first = undefined
+            if (input) abandoned.register(token, id, token)
+            const bytes = await (input ? encodeAsync(input) : request(id, 'streamNext'))
+            if (closed) return
+            if (!bytes.length) {
+              abandoned.unregister(token)
+              controller.close()
+              return
+            }
+            chunk = bytes
+          }
+          controller.enqueue(chunk.subarray(0, 65536))
+          chunk = chunk.subarray(65536)
+        } catch (error) {
+          abandoned.unregister(token)
+          if (!closed) controller.error(error)
+        }
+      },
+      async cancel() {
+        closed = true
+        chunk = undefined
+        first = undefined
+        if (abandoned.unregister(token)) await request(id, 'streamCancel')
+      },
     },
-    pull(controller) {
-      if (!remaining) return
-      controller.enqueue(remaining.subarray(0, 65536))
-      remaining = remaining.subarray(65536)
-      if (!remaining.length) {
-        remaining = undefined
-        controller.close()
-      }
-    },
-    cancel() {
-      cancelled = true
-      remaining = undefined
-    },
-  })
+    { highWaterMark: 0 },
+  )
+  return stream
 }

@@ -1,0 +1,127 @@
+namespace addon
+
+@inline(always)
+priv fn avif_splat(v: f32) -> simd<f32,4> { std.simd.f32x4.splat(v) }
+
+@inline(always)
+priv fn avif_put(mut plane: [u8], at: u64, values: simd<u32,4>) {
+    let lanes = std.simd.u32x4.to_array(values)
+    if plane.len() < 4 { plane[at] = lanes[0].to_u8(); return }
+    std.bytes.store_u32_le_slice(mut plane,at,lanes[0] | (lanes[1]<<8) | (lanes[2]<<16) | (lanes[3]<<24))
+}
+
+@inline(always)
+priv fn avif_chroma(c: simd<f32,4>) -> simd<u32,4> {
+    let value = if std.os.target() is .MacOs {
+        std.simd.f32x4.fma(c,avif_splat(255.0f32),avif_splat(128.0f32))
+    } else { c*avif_splat(255.0f32)+avif_splat(128.0f32) }
+    std.simd.u32x4.min(std.simd.f32x4.to_u32(value+avif_splat(0.5f32)),std.simd.u32x4.splat(255))
+}
+
+// Match the BT.601 operation order, including fused multiply-add on Apple
+// Silicon. Round chroma only after averaging the complete sample group.
+@inline(always)
+priv fn avif_601(pixels: simd<u32,4>) -> (simd<u32,4>,simd<f32,4>,simd<f32,4>) {
+    let mask = std.simd.u32x4.splat(255)
+    let kr = 0.299f32
+    let kb = 0.114f32
+    let kg = 1.0f32-kr-kb
+    let r = std.simd.u32x4.to_f32(pixels & mask)/avif_splat(255.0f32)
+    let g = std.simd.u32x4.to_f32((pixels >> std.simd.u32x4.splat(8)) & mask)/avif_splat(255.0f32)
+    let b = std.simd.u32x4.to_f32((pixels >> std.simd.u32x4.splat(16)) & mask)/avif_splat(255.0f32)
+    let luma = if std.os.target() is .MacOs {
+        let rg = std.simd.f32x4.fma(r,avif_splat(kr),g*avif_splat(kg))
+        std.simd.f32x4.fma(b,avif_splat(kb),rg)
+    } else { r*avif_splat(kr)+g*avif_splat(kg)+b*avif_splat(kb) }
+    let y = std.simd.f32x4.to_u32(luma*avif_splat(255.0f32)+avif_splat(0.5f32))
+    (y,(b-luma)/avif_splat(2.0f32*(1.0f32-kb)),(r-luma)/avif_splat(2.0f32*(1.0f32-kr)))
+}
+
+// Layout 0 is 4:4:4, 1 is 4:2:2, 2 is 4:2:0, 3 is monochrome and 4 is GBR.
+@export("bediz_rgba_to_yuv")
+pub fn avif_planes(rgba: [u8], mut y: [u8], mut u: [u8], mut v: [u8], mut alpha: [u8],
+    width: u32, layout: u32) -> u32 {
+    let n = y.len()
+    let w = width.to_u64()
+    if n == 0 || w == 0 || n > image.DEFAULT_MAX_PIXELS || n%w != 0 || layout > 4 ||
+        rgba.len() != n*4 || alpha.len() != n { return 0 }
+    if layout == 1 || layout == 2 {
+        return avif_subsample(rgba,mut y,mut u,mut v,mut alpha,w,layout == 2)
+    }
+    if layout != 3 && (u.len() != n || v.len() != n) { return 0 }
+    let i = 0u64
+    while i < n {
+        // Overlap the final vector. A one-to-three-pixel image uses a
+        // broadcast and a single lane so it needs no temporary padding.
+        let at = if n < 4 { i } else { std.num.min(i,n-4) }
+        let pixels = if n < 4 { std.simd.u32x4.splat(std.bytes.load_u32_le(rgba,at*4)) }
+                     else { std.simd.u32x4.load(rgba,at*4) }
+        if layout == 4 {
+            let mask = std.simd.u32x4.splat(255)
+            avif_put(mut y,at,(pixels >> std.simd.u32x4.splat(8)) & mask)
+            avif_put(mut u,at,(pixels >> std.simd.u32x4.splat(16)) & mask)
+            avif_put(mut v,at,pixels & mask)
+        } else {
+            let (luma,cb,cr) = avif_601(pixels)
+            avif_put(mut y,at,luma)
+            if layout != 3 {
+                avif_put(mut u,at,avif_chroma(cb))
+                avif_put(mut v,at,avif_chroma(cr))
+            }
+        }
+        avif_put(mut alpha,at,pixels >> std.simd.u32x4.splat(24))
+        i += if n < 4 { 1u64 } else { 4u64 }
+    }
+    1
+}
+
+@inline(always)
+priv fn avif_pair(c: simd<f32,4>, right: bool, bottom: bool, halve: bool) -> (u8,u8) {
+    let s = c.to_array()
+    let top = if right { s[0]+s[1] } else { s[0] }
+    let low = if right { s[2]+s[3] } else { s[2] }
+    let sum = if !halve || !bottom { top } else if right { top+s[2]+s[3] } else { top+s[2] }
+    let weight = if right { 0.5f32 } else { 1.0f32 }
+    let a = sum*weight*(if halve && bottom { 0.5f32 } else { 1.0f32 })
+    let values = avif_chroma(std.simd.f32x4.from_array([a,low*weight,0.0f32,0.0f32])).to_array()
+    (values[0].to_u8(),values[1].to_u8())
+}
+
+@overflow(wrap)
+priv fn avif_subsample(rgba: [u8], mut y: [u8], mut u: [u8], mut v: [u8], mut alpha: [u8],
+    w: u64, halve: bool) -> u32 {
+    let h = y.len()/w
+    let cw = (w+1)/2
+    let ch = if halve { (h+1)/2 } else { h }
+    if u.len() != cw*ch || v.len() != cw*ch { return 0 }
+    for row in 0..(h+1)/2 {
+        let bottom = 2*row+1 < h
+        for col in 0..cw {
+            let right = 2*col+1 < w
+            let a = 2*(row*w+col)
+            let b = if right { a+1 } else { a }
+            let c = if bottom { a+w } else { a }
+            let d = if bottom { b+w } else { b }
+            let pixels = std.simd.u32x4.from_array([std.bytes.load_u32_le(rgba,a*4),std.bytes.load_u32_le(rgba,b*4),
+                std.bytes.load_u32_le(rgba,c*4),std.bytes.load_u32_le(rgba,d*4)])
+            let (luma,cb,cr) = avif_601(pixels)
+            let lanes = luma.to_array()
+            let alphas = (pixels >> std.simd.u32x4.splat(24)).to_array()
+            y[a] = lanes[0].to_u8()
+            y[b] = lanes[1].to_u8()
+            y[c] = lanes[2].to_u8()
+            y[d] = lanes[3].to_u8()
+            alpha[a] = alphas[0].to_u8()
+            alpha[b] = alphas[1].to_u8()
+            alpha[c] = alphas[2].to_u8()
+            alpha[d] = alphas[3].to_u8()
+            let dst = (if halve { row } else { 2*row })*cw+col
+            let (u0,u1) = avif_pair(cb,right,bottom,halve)
+            let (v0,v1) = avif_pair(cr,right,bottom,halve)
+            u[dst] = u0
+            v[dst] = v0
+            if !halve && bottom { u[dst+cw] = u1; v[dst+cw] = v1 }
+        }
+    }
+    1
+}

@@ -49,9 +49,10 @@ export function applyPath(f: Frame, path: Path2D | undefined, op: string, args: 
   f.add(op, args, text)
   if (path) f.add('popPath')
   if (op === 'clip') f.state.clipped = true
-  if (start >= 0 && f.commands.at(-2)?.op === 'fill') {
+  if (start >= 0 && f.colorType === 'unorm8' && f.commands.at(-2)?.op === 'fill') {
     const s = f.state
     if (
+      s.antialias !== 'none' &&
       !s.clipped &&
       !s.shadowColor &&
       s.filter === 'none' &&

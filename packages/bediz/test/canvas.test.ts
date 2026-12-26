@@ -1,10 +1,47 @@
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { Worker } from 'node:worker_threads'
+import { inflateSync } from 'node:zlib'
 import { Canvas, createCanvas, GlobalFonts, ImageData, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
+import { nativeTarget } from '../src/native/target.js'
 
 const require = createRequire(import.meta.url)
+
+test('initial dimensions preserve exact zero and default nonzero inputs converted to zero', () => {
+  for (const value of [NaN, Infinity, -Infinity, -0.25, 0.5, 2 ** 32]) {
+    for (const canvas of [new Canvas(value, value), createCanvas(value, value, 2)]) {
+      expect([canvas.width, canvas.height]).toEqual([300, 150])
+      canvas.width = value
+      canvas.height = value
+      expect([canvas.width, canvas.height]).toEqual([0, 0])
+    }
+  }
+  const zero = createCanvas(0, -0)
+  expect([zero.width, zero.height]).toEqual([0, 0])
+})
+
+test.each([
+  [4096, 0],
+  [8192, 1],
+] as const)(
+  '8192 × %i RGBA canvases round-trip through PNG at level %i',
+  async (height, compressionLevel) => {
+    const canvas = createCanvas(8192, height)
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = 'red'
+    ctx.fillRect(8191, height - 1, 1, 1)
+    expect([...ctx.getImageData(8191, height - 1, 1, 1).data]).toEqual([255, 0, 0, 255])
+    const image = await loadImage(canvas.encodeSync('png', { compressionLevel, filters: 8 }))
+    expect([image.width, image.height]).toEqual([8192, height])
+    const crop = createCanvas(1, 1).getContext('2d')
+    crop.drawImage(image, 8191, height - 1, 1, 1, 0, 0, 1, 1)
+    expect([...crop.getImageData(0, 0, 1, 1).data]).toEqual([255, 0, 0, 255])
+    expect(() => createCanvas(8192, 8193)).toThrow(RangeError)
+  },
+  30000,
+)
+
 test('ESM, CommonJS, independent readbacks and resize', () => {
   for (const api of [{ createCanvas, Canvas }, require('@code-a-man/bediz')]) {
     const canvas = api.createCanvas(2, 1)
@@ -20,6 +57,37 @@ test('ESM, CommonJS, independent readbacks and resize', () => {
   }
 })
 
+test('older runtimes support Float16 canvases and PNG metadata without newer built-ins', () => {
+  const script = `
+    const assert = require('node:assert/strict')
+    const zlib = require('node:zlib')
+    const checksum = zlib.crc32
+    const Half = Float16Array
+    delete zlib.crc32
+    delete globalThis.Float16Array
+    const { createCanvas, ImageData } = require(${JSON.stringify(require.resolve('@code-a-man/bediz'))})
+    const ctx = createCanvas(1, 1).getContext('2d', { colorType: 'float16' })
+    const half = { pixelFormat: 'rgba-float16' }
+    const unsupported = { name: 'NotSupportedError' }
+    assert.throws(() => new ImageData(1, 1, half), unsupported)
+    assert.throws(() => ctx.createImageData(1, 1, half), unsupported)
+    assert.throws(() => ctx.getImageData(0, 0, 1, 1, half), unsupported)
+    const float = { pixelFormat: 'rgba-float32' }
+    const image = new ImageData(new Float32Array([0.1, 0.5, 0, 1]), 1, 1, float)
+    ctx.putImageData(image, 0, 0)
+    image.data.fill(0)
+    assert.deepEqual([...ctx.getImageData(0, 0, 1, 1, float).data], [0.0999755859375, 0.5, 0, 1])
+    image.data.set([2 ** -24, 0.5 + 2 ** -12, 0.5 + 3 * 2 ** -12, 1])
+    ctx.putImageData(image, 0, 0)
+    assert.deepEqual([...ctx.getImageData(0, 0, 1, 1, float).data], [...new Half(image.data)])
+    const png = ctx.canvas.encodeSync('png', { title: 'Bediz' })
+    const start = png.indexOf('tEXt')
+    const end = start + 4 + png.readUInt32BE(start - 4)
+    assert.equal(png.readUInt32BE(end), checksum(png.subarray(start, end)))
+  `
+  execFileSync(process.execPath, ['-e', script])
+})
+
 test('a translucent first fill matches two adjacent fills before compositing', () => {
   const draw = (w: number) => {
     const canvas = createCanvas(6, 3)
@@ -31,6 +99,22 @@ test('a translucent first fill matches two adjacent fills before compositing', (
     return canvas.data()
   }
   expect(draw(6)).toEqual(draw(3))
+})
+
+test('PNG output uses canvas rounding for both SIMD blocks and a partial tail', () => {
+  const ctx = createCanvas(9, 1).getContext('2d')
+  const image = ctx.createImageData(9, 1)
+  // Premultiplication stores red as 7 at alpha 42. Recovering it gives 42.5.
+  for (let i = 0; i < 9; i++) image.data.set([43, 0, 0, 42], 4 * i)
+  for (const replay of [false, true]) {
+    if (replay) ctx.fillRect(0, 0, 9, 1)
+    ctx.putImageData(image, 0, 0)
+    const png = ctx.canvas.encodeSync('png', { filters: 8 })
+    const at = png.indexOf('IDAT')
+    const row = inflateSync(png.subarray(at + 4, at + 4 + png.readUInt32BE(at - 4)))
+    expect(row[0]).toBe(0)
+    expect([...row.subarray(1)]).toEqual(Array(9).fill([42, 0, 0, 42]).flat())
+  }
 })
 
 test('PNG scratch reuse preserves translucent rows, filter changes and earlier buffers', () => {
@@ -144,7 +228,7 @@ test('blend state ignores unknown modes and honors destination-out', () => {
 })
 
 test('native errors do not poison later operations', async () => {
-  const { render } = require(`../dist/bediz.${process.platform}-${process.arch}.node`)
+  const { render } = require(`../dist/bediz.${nativeTarget()}.node`)
   expect(() => render()).toThrow(TypeError)
   expect(() => render(Buffer.from('bad'), [])).toThrow()
   expect(() => render('bad', [])).toThrow()
@@ -175,7 +259,7 @@ test('shared canvas snapshots stay immutable across queued PNG jobs', async () =
 })
 
 test('native RGBA import validates dimensions and handles unaligned inputs and partial blocks', () => {
-  const { render } = require(`../dist/bediz.${process.platform}-${process.arch}.node`)
+  const { render } = require(`../dist/bediz.${nativeTarget()}.node`)
   for (let w = 1; w <= 25; w++) {
     const data = Buffer.alloc(w * 4 + 1, 255).subarray(1)
     for (let i = 0; i < w; i++) data[i * 4] = i

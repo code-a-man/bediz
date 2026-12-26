@@ -1,4 +1,5 @@
 import { type Image, imageLevel, images, inSpace, svgTile, svgViewport } from '../image/assets.js'
+import { maxRasterPixels } from '../image/pixels.js'
 import { type Command, job, render } from '../native/binding.js'
 import type { Canvas } from './canvas.js'
 import type { CanvasRenderingContext2D } from './context.js'
@@ -25,13 +26,40 @@ export function drawCanvas(context: CanvasRenderingContext2D, source: Canvas, ar
   if (!args.every(Number.isFinite)) return
   const src = frame(source)
   const dest = frame(context.canvas)
-  if (!src.alpha || src.space !== 'srgb' || dest.space !== 'srgb') return context.drawImage(source, ...args)
+  if (src.empty || !src.alpha || src.colorType === 'float16' || src.space !== 'srgb' || dest.space !== 'srgb')
+    return context.drawImage(source, ...args)
   const state = dest.state
   const [a, b, c, d, e, f] = state.matrix
-  const [x, y, sw, sh, dx, dy, dw, dh] =
+  let [x, y, sw, sh, dx, dy, dw, dh] =
     args.length === 8 ? args : [0, 0, src.w, src.h, ...args, ...(args.length === 2 ? [src.w, src.h] : [])]
-  if (x < 0 || y < 0 || sw <= 0 || sh <= 0 || x + sw > src.w || y + sh > src.h || dw <= 0 || dh <= 0)
-    return context.drawImage(source, ...args)
+  if (!sw || !sh || !dw || !dh) return
+  // Negative sizes extend left or up without mirroring the picture.
+  if (sw < 0 || sh < 0 || dw < 0 || dh < 0) {
+    x += Math.min(0, sw)
+    y += Math.min(0, sh)
+    dx += Math.min(0, dw)
+    dy += Math.min(0, dh)
+    sw = Math.abs(sw)
+    sh = Math.abs(sh)
+    dw = Math.abs(dw)
+    dh = Math.abs(dh)
+  }
+  // Clip both rectangles proportionally before replaying at destination resolution.
+  if (x < 0 || y < 0 || x + sw > src.w || y + sh > src.h) {
+    const left = Math.max(0, x)
+    const top = Math.max(0, y)
+    const sx = dw / sw
+    const sy = dh / sh
+    sw = Math.min(src.w, x + sw) - left
+    sh = Math.min(src.h, y + sh) - top
+    if (sw <= 0 || sh <= 0) return
+    dx += (left - x) * sx
+    dy += (top - y) * sy
+    dw = sw * sx
+    dh = sh * sy
+    x = left
+    y = top
+  }
 
   // Plain vector commands can execute inside the destination's clip. Keep
   // the current path separate and balance any unmatched source saves.
@@ -77,7 +105,7 @@ export function drawCanvas(context: CanvasRenderingContext2D, source: Canvas, ar
     ![left, top, w, h].every(Number.isSafeInteger) ||
     w <= 0 ||
     h <= 0 ||
-    (w + ox) * (h + oy) > 32000000 ||
+    (w + ox) * (h + oy) > maxRasterPixels ||
     (sw === w && sh === h && x === ox && y === oy) ||
     src.commands.some((cmd) => cmd.op === 'putImageData')
   )
@@ -134,6 +162,16 @@ export function drawImage(dest: Frame, source: Image | Canvas, args: ImageArgs) 
   if (canvas) {
     const src = frame(source)
     const { w, h } = src
+    if (
+      src.colorType === 'float16' &&
+      dest.colorType === 'float16' &&
+      src.space === dest.space &&
+      !dest.vector
+    ) {
+      const rects = args.length === 8 ? args : [0, 0, w, h, args[0], args[1], args[2] ?? w, args[3] ?? h]
+      dest.add('drawFloatImage', [dest.resource(src.pixels('drawImage', true)), w, h, ...rects])
+      return
+    }
     // A fully covered, opaque source has a single sample at every scale.
     // Keep drawImage's sampling and clipping even for this one-texel image.
     const last = src.commands.at(-1)
@@ -171,7 +209,7 @@ export function drawImage(dest: Frame, source: Image | Canvas, args: ImageArgs) 
   }
   if (!original) throw new TypeError('Image is not loaded')
   const bitmap = inSpace(original, dest.space)
-  const { width: w, height: h, data } = bitmap
+  const { width: w, height: h } = bitmap
   const rects = args.length === 8 ? args : [0, 0, w, h, args[0], args[1], args[2] ?? w, args[3] ?? h]
   const decode = (!canvas && !dest.vector) || dest.space === 'display-p3'
   if (decode) {
@@ -227,7 +265,7 @@ export function drawImage(dest: Frame, source: Image | Canvas, args: ImageArgs) 
     }
   }
   const [sx, sy, sw, sh, dx, dy, dw, dh] = rects
-  const draw = [dest.resource(data), w, h, sx, sy, sw, sh, dx, dy, dw, dh]
+  const draw = [dest.resource(bitmap.data), w, h, sx, sy, sw, sh, dx, dy, dw, dh]
   if (!decode && dest.state.imageSmoothingQuality !== 'low') {
     // Canvas uses trilinear sampling on reduction. An undecoded Image
     // uses the nearest mip level at medium and Mitchell at high.

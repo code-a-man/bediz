@@ -1,3 +1,7 @@
+import { hslToRgb, interpolate, rgbChannels, rgbToHsl } from './color-mix.js'
+import { labRgb, lchRgb, profileRgb } from './color-spaces.js'
+import { calculation } from './math.js'
+
 // CSS names from color-name 1.1.4 (MIT). See vendor/color-name.LICENSE.
 const names = new Map(
   Object.entries({
@@ -157,10 +161,13 @@ const names = new Map(
 function clamp(n: number) {
   return Math.min(1, Math.max(0, n))
 }
-function channel(v: string, scale: number) {
+function component(v: string, percent: number) {
   if (v === 'none') return 0
   if (!/^[+-]?(?:\d*\.)?\d+(?:e[+-]?\d+)?%?$/.test(v)) return NaN
-  return clamp(v.endsWith('%') ? Number(v.slice(0, -1)) / 100 : Number(v) / scale)
+  return v.endsWith('%') ? (Number(v.slice(0, -1)) / 100) * percent : Number(v)
+}
+function channel(v: string, scale: number) {
+  return clamp(component(v, scale) / scale)
 }
 function hueDegrees(value: string) {
   const hue = /^([+-]?(?:\d*\.)?\d+)(deg|grad|turn|rad)?$/.exec(value)
@@ -171,50 +178,87 @@ function hueDegrees(value: string) {
   )
 }
 
-// OKLCH to linear sRGB through the OKLab cone response, then encode sRGB.
-function oklch(values: string[]) {
-  const light = channel(values[0], 1)
-  const chroma = values[1].endsWith('%') ? channel(values[1], 1) * 0.4 : Math.max(0, Number(values[1]))
-  const hue = (hueDegrees(values[2]) * Math.PI) / 180
-  const a = chroma * Math.cos(hue)
-  const b = chroma * Math.sin(hue)
-  const l = (light + 0.3963377774 * a + 0.2158037573 * b) ** 3
-  const m = (light - 0.1055613458 * a - 0.0638541728 * b) ** 3
-  const s = (light - 0.0894841775 * a - 1.291485548 * b) ** 3
-  return [
-    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-    -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
-  ].map((v) => clamp(v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055))
+// Skip separators inside nested color functions and arithmetic.
+function splitAt(text: string, separator: RegExp) {
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '(') depth++
+    if (text[i] === ')') depth--
+    if (depth === 0 && separator.test(text[i])) return [text.slice(0, i), text.slice(i + 1).trim()]
+  }
 }
 
-// Non-nested sRGB mixtures interpolate premultiplied channels.
-function mixture(s: string): number | undefined {
-  const m = /^color-mix\(in\s+srgb\s*,\s*((?:[^,()]|\([^()]*\))+)\s*,\s*((?:[^,()]|\([^()]*\))+)\)$/.exec(s)
-  if (!m) return
-  const part = (v: string) => {
-    const amount = /\s+([\d.]+)%$/.exec(v.trim())
-    const value = color(amount ? v.slice(0, amount.index) : v)
+function mixture(s: string, depth: number) {
+  const m = /^color-mix\(in\s+(srgb|srgb-linear|display-p3|hsl|oklab|oklch|lab|lch)\s*,\s*/.exec(s)
+  if (!m || !s.endsWith(')')) return
+  const parts = splitAt(s.slice(m[0].length, -1), /,/)
+  if (!parts) return
+  const [a, b] = parts.map((raw) => {
+    const v = raw.trim()
+    const amount = /\s+([+]?(?:\d*\.)?\d+)%$/.exec(v)
+    const value = parseColor(amount ? v.slice(0, amount.index) : v, depth + 1)
     return { value, weight: amount ? Number(amount[1]) / 100 : undefined }
-  }
-  const a = part(m[1]),
-    b = part(m[2])
+  })
   if (a.value === undefined || b.value === undefined) return
   const x = a.weight ?? 1 - (b.weight ?? 0.5)
   const y = b.weight ?? 1 - x
   if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1 && x + y > 0)) return
-  const u = x * (a.value & 255),
-    v = y * (b.value & 255)
-  if (u + v === 0) return 0
-  let word = 0
-  for (const shift of [24, 16, 8]) {
-    const sum = ((a.value >>> shift) & 255) * u + ((b.value >>> shift) & 255) * v
-    word = word * 256 + Math.round(sum / (u + v))
-  }
-  return word * 256 + Math.round((u + v) / Math.max(1, x + y))
+  return interpolate(m[1], a.value, b.value, x, y)
 }
 
-export function color(style: string): number | undefined {
+function resolveMath(text: string) {
+  let result = ''
+  let start = 0
+  for (;;) {
+    const i = text.indexOf('calc(', start)
+    if (i < 0) return result + text.slice(start)
+    if (i && !/[\s,/]/.test(text[i - 1])) return
+    const parts = splitAt(text.slice(i), /\)/)
+    if (!parts) return
+    const end = i + parts[0].length + 1
+    if (end < text.length && !/[\s,/]/.test(text[end])) return
+    const value = calculation(text.slice(i, end), (word) => {
+      if (word === 'none') return
+      const n = component(word, 100)
+      if (Number.isFinite(n)) return { n, type: word.endsWith('%') ? '%' : 'number' }
+      const degrees = hueDegrees(word)
+      if (Number.isFinite(degrees)) return { n: degrees, type: 'angle' }
+    })
+    if (!value || !Number.isFinite(value.n)) return
+    const unit = value.type === 'angle' ? 'deg' : value.type === '%' ? '%' : ''
+    result += text.slice(start, i) + value.n + unit
+    start = end
+  }
+}
+
+function relative(s: string, depth: number) {
+  const m = /^(rgb|hsl)a?\(\s*from\s+/.exec(s)
+  if (!m || !s.endsWith(')')) return
+  const parts = splitAt(s.slice(m[0].length, -1), /\s/)
+  if (!parts) return
+  const base = parseColor(parts[0], depth + 1)
+  if (base === undefined) return
+  const alpha = (base & 255) / 255
+  const channels = rgbChannels(base)
+  if (m[1] === 'hsl') {
+    const [h, sat, l] = rgbToHsl(channels.map((n) => n / 255))
+    channels.splice(0, 3, h, sat * 100, l * 100)
+  }
+  const values = parts[1].replace(/\b(alpha|[rgbhsl])\b/g, (name) =>
+    String(name === 'alpha' ? alpha : channels[m[1].indexOf(name)]),
+  )
+  const raw = resolveMath(values)
+  if (!raw || raw.includes(',')) return
+  const opacity = raw.includes('/') ? '' : ` / ${alpha}`
+  return parseColor(`${m[1]}(${raw}${opacity})`, depth + 1)
+}
+
+export function color(style: string, displayP3 = false): number | undefined {
+  return parseColor(style, 0, displayP3)
+}
+
+function parseColor(style: string, depth: number, displayP3 = false): number | undefined {
+  if (depth > 32) return
   const css = style.replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, '').toLowerCase()
   const named = names.get(css)
   if (named !== undefined) return named
@@ -223,53 +267,58 @@ export function color(style: string): number | undefined {
     const hex = s.length < 6 ? s.slice(1).replace(/./g, '$&$&') : s.slice(1)
     return Number.parseInt(hex.length === 6 ? `${hex}ff` : hex, 16)
   }
-  if (s.startsWith('color-mix(')) return mixture(s)
-  if (s.startsWith('rgb(from ')) {
-    const relative = /^rgb\(from\s+(\w+\([^()]*\)|[^()\s]+)\s+([^()]+)\)$/.exec(s)
-    if (!relative) return
-    const base = color(relative[1])
-    if (base === undefined) return
-    const channels = [base >>> 24, (base >>> 16) & 255, (base >>> 8) & 255]
-    const rgb = relative[2].replace(/\b[rgb]\b/g, (k) => String(channels['rgb'.indexOf(k)]))
-    const alpha = rgb.includes('/') ? '' : ` / ${(base & 255) / 255}`
-    return color(`rgb(${rgb}${alpha})`)
-  }
-  const match = /^(rgb|hsl|hwb|oklch|color)a?\(([^()]*)\)?$/.exec(s)
+  if (s.startsWith('color-mix(')) return mixture(s, depth)
+  if (s.includes('from') && /^(?:rgb|hsl)a?\(\s*from\s/.test(s)) return relative(s, depth)
+  const match = /^(rgb|hsl|hwb|oklch|oklab|lab|lch|color)a?\(([\s\S]*?)\)?$/.exec(s)
   if (!match) return
-  const raw = match[2].trim()
+  const raw = resolveMath(match[2].trim())
+  if (!raw) return
   const modern = match[1] !== 'rgb' && match[1] !== 'hsl'
   if (modern && (raw.includes(',') || !s.startsWith(`${match[1]}(`))) return
   const comma = raw.includes(',')
   const parts = comma ? raw.split(/\s*,\s*/) : raw.split(/\s*\/\s*/)
   if (!comma && parts.length > 2) return
   const values = comma ? parts.slice(0, 3) : parts[0].split(/\s+/)
-  if (match[1] === 'color' && values.shift() !== 'srgb') return
+  const profile = match[1] === 'color' ? values.shift() : undefined
+  const directP3 = displayP3 && profile === 'display-p3'
   if (values.length !== 3 || parts.length > 4 || (comma && parts.includes('none'))) return
   const alpha = channel(parts[comma ? 3 : 1] ?? '1', 1)
-  let rgb: number[]
+  let rgb: number[] | undefined
   if (match[1] === 'rgb') {
     if (comma && values.some((v) => v.endsWith('%') !== values[0].endsWith('%'))) return
     rgb = values.map((v) => channel(v, 255))
-  } else if (match[1] === 'color') {
-    rgb = values.map((v) => channel(v, 1))
-  } else if (match[1] === 'oklch') {
-    rgb = oklch(values)
+  } else if (profile !== undefined) {
+    rgb =
+      profile === 'srgb' || directP3
+        ? values.map((v) => channel(v, 1))
+        : profileRgb(
+            profile,
+            values.map((v) => component(v, 1)),
+          )
+  } else if (match[1].endsWith('lab') || match[1].endsWith('lch')) {
+    const ok = match[1].startsWith('ok')
+    const light = channel(values[0], ok ? 1 : 100)
+    if (match[1].endsWith('lch')) {
+      const chroma = Math.max(0, component(values[1], ok ? 0.4 : 150))
+      const hue = values[2] === 'none' ? 0 : hueDegrees(values[2])
+      rgb = lchRgb(light, chroma, hue, ok)
+    } else {
+      const axis = ok ? 0.4 : 125
+      rgb = labRgb(light, component(values[1], axis), component(values[2], axis), ok)
+    }
   } else {
     const h = hueDegrees(values[0])
     if (comma && (!values[1].endsWith('%') || !values[2].endsWith('%'))) return
     const hwb = match[1] === 'hwb'
     const l = hwb ? 0.5 : channel(values[2], 100)
-    const a = hwb ? 0.5 : channel(values[1], 100) * Math.min(l, 1 - l)
-    rgb = [0, 8, 4].map((n) => {
-      const k = (((n + h / 30) % 12) + 12) % 12
-      return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1))
-    })
+    rgb = hslToRgb(h, hwb ? 1 : channel(values[1], 100), l)
     if (hwb) {
       const white = channel(values[1], 100)
       const black = channel(values[2], 100)
       rgb = rgb.map((v) => (white + black >= 1 ? white / (white + black) : white + v * (1 - white - black)))
     }
   }
-  if (!rgb.every(Number.isFinite) || !Number.isFinite(alpha)) return
-  return [...rgb, alpha].reduce((word, v) => word * 256 + Math.round(255 * v), 0)
+  if (!rgb?.every(Number.isFinite) || !Number.isFinite(alpha)) return
+  // Bit 32 tells the native paint reader the low 32 bits already use Display P3.
+  return [...rgb, alpha].reduce((word, v) => word * 256 + Math.round(Math.fround(255 * v)), Number(directP3))
 }

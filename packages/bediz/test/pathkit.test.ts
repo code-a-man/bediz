@@ -152,6 +152,26 @@ test('Boolean operations snapshot both paths and reset cached bounds', () => {
   expect(p.op(p, PathOp.Xor).toSVGString()).toBe('')
 })
 
+test('a clip crossing the outer contour and a hole keeps PathKit winding for each ring', () => {
+  const ctx = createCanvas(32, 32).getContext('2d')
+  const clip = new Path2D()
+  clip.rect(13, 12, 16, 16)
+  for (const shape of ['M3 4L25 5Q30 22 20 25L4 24ZM9 8L10 19L16 9Z', 'M3 4H25V25H3ZM9 8V19H16V8Z']) {
+    for (const op of [PathOp.Union, PathOp.Xor]) {
+      const p = new Path2D(shape).op(clip, op)
+      const union = op === PathOp.Union
+      expect(ctx.isPointInPath(p, 11.25, 11.25, 'evenodd')).toBe(false)
+      expect(ctx.isPointInPath(p, 17.25, 17.25, 'evenodd')).toBe(union)
+      ctx.clearRect(0, 0, 32, 32)
+      ctx.fill(p)
+      for (const xy of [11, 17]) {
+        expect(ctx.isPointInPath(p, xy + 0.25, xy + 0.25)).toBe(union)
+        expect(ctx.getImageData(xy, xy, 1, 1).data[3]).toBe(union ? 255 : 0)
+      }
+    }
+  }
+})
+
 test('Boolean operations respect parity and inverse fill types on each operand', () => {
   const types = Object.values(FillType)
   for (const left of types) {

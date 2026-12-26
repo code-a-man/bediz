@@ -2,10 +2,10 @@ namespace addon
 
 // napi_create_buffer_copy owns its copy. Release the codec allocation even
 // when Node refuses the buffer, without a second copy into a Blood vector.
-priv fn codec_result(env: Handle, addr: u64, size: u64, owner: u32, mut result: u64) needs { Node } fails { Invalid } {
+priv fn avif_result(env: Handle, addr: u64, size: u64, mut result: u64) needs { Node } fails { Invalid } {
     if addr == 0 { fail Invalid {} }
     let ok = size > 0 && size <= 128*1024*1024 && Node.codec_buffer(env,size,addr,.None,mut result) == 0
-    Node.codec_free(addr,owner)
+    Node.avif_free(addr)
     if !ok { fail Invalid {} }
 }
 
@@ -19,12 +19,12 @@ priv fn avif_pixels(env: Handle, encoded: [u8], mut profile: u32, mut result: u6
     let addr = Node.avif_decode(encoded,mut w,mut h,mut flags)
     if addr == 0 { fail Invalid {} }
     let n = w.to_u64()*h.to_u64()
-    if n == 0 || n > image.DEFAULT_MAX_PIXELS { Node.codec_free(addr,0); fail Invalid {} }
+    if n == 0 || n > image.DEFAULT_MAX_PIXELS { Node.avif_free(addr); fail Invalid {} }
     profile = flags&3
     let turns = (flags>>2)&3
     let mirror = flags>>4
     if turns == 0 && mirror == 0 {
-        codec_result(env,addr,n*4,0,mut result)?
+        avif_result(env,addr,n*4,mut result)?
         return (w,h)
     }
     let swap = (turns&1) != 0
@@ -41,29 +41,7 @@ priv fn avif_pixels(env: Handle, encoded: [u8], mut profile: u32, mut result: u6
             pixels[v.to_u64()*width.to_u64()+u.to_u64()] = std.ffi.Ptr.from_raw<u32>(addr+index*4).read()
         }
     }
-    Node.codec_free(addr,0)
+    Node.avif_free(addr)
     if Node.pixel_buffer(env,n*4,pixels,.None,mut result) != 0 { fail Invalid {} }
     (width,height)
-}
-
-priv fn encode_pixels(env: Handle, move c: bediz.Canvas, req: Request, a: [f64], p3: bool, mut result: u64)
-    needs { Node } fails { Invalid, bediz.ImageDataError } {
-    let avif = req.format == "avif"
-    if a.len() != (if avif { 5u64 } else { 1u64 }) || !(a[0] >= 0.0 && a[0] <= 100.0) { fail Invalid {} }
-    let size = 0u64
-    let addr = if avif {
-        if !(a[1] >= 0.0 && a[1] <= 100.0 && a[2] >= 0.0 && a[2] <= 10.0 &&
-            a[3] >= 1.0 && a[3] <= 64.0 && a[4] >= 0.0 && a[4] <= 3.0) { fail Invalid {} }
-        let pixels = c.into_readback_le()
-        Node.avif_encode(pixels,req.w,req.h,a[0].to_u32(),a[1].to_u32(),a[2].to_u32(),
-            a[3].to_u32(),a[4].to_u32(),if p3 { 1u32 } else { 0u32 },mut size)
-    } else if p3 {
-        let data = c.get_image_data(0,0,req.w.to_i32(),req.h.to_i32())?
-        data.convert_colors(.DisplayP3,.SRGB,.Draw)
-        Node.webp_encode_bytes(data.data,req.w,req.h,a[0].to_f32(),mut size)
-    } else {
-        let pixels = c.into_readback_le()
-        Node.webp_encode(pixels,req.w,req.h,a[0].to_f32(),mut size)
-    }
-    codec_result(env,addr,size,if avif { 1u32 } else { 2u32 },mut result)?
 }

@@ -1,5 +1,6 @@
 import { createCanvas, Image, ImageData, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
+import type { ImageArgs } from '../src/canvas/draw-image.js'
 
 function stripes() {
   const src = createCanvas(8, 8)
@@ -66,6 +67,62 @@ test('cached levels respect source cropping, later src replacement and pending w
   ctx.drawImage(image, 0, 0, 2, 8, 2, 0, 1, 2)
   expect(await first).toEqual(expected)
   expect([...ctx.getImageData(0, 0, 3, 1).data]).toEqual([127, 127, 0, 255, 127, 127, 255, 255, 0, 0, 0, 0])
+})
+
+function bitmapPng(color: string, size = 512) {
+  const canvas = createCanvas(size, size)
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = color
+  ctx.fillRect(0, 0, size, size)
+  return canvas.encodeSync('png')
+}
+
+test('a thumbnail keeps its pixels and can restore the original after another decode', async () => {
+  const bytes = bitmapPng('red')
+  const first = await loadImage(bytes)
+  bytes.fill(0)
+  const small = createCanvas(128, 128)
+  small.getContext('2d').drawImage(first, 0, 0, 128, 128)
+  const pending = small.encode('png')
+  const second = await loadImage(bitmapPng('blue'))
+  const draw = (image: Image, n: number) => {
+    const ctx = createCanvas(n, n).getContext('2d')
+    ctx.drawImage(image, 0, 0, n, n)
+    return [...ctx.getImageData(n - 1, n - 1, 1, 1).data]
+  }
+  expect(draw(second, 512)).toEqual([0, 0, 255, 255])
+  for (const n of [128, 64, 512]) expect(draw(first, n)).toEqual([255, 0, 0, 255])
+  expect((await pending).equals(small.encodeSync('png'))).toBe(true)
+})
+
+test('full-size draws and patterns retain their source across reductions and new decodes', async () => {
+  const ctx = createCanvas(512, 512).getContext('2d')
+  const tile = await loadImage(bitmapPng('lime'))
+  ctx.drawImage(tile, 0, 0)
+  ctx.drawImage(tile, 0, 0, 64, 64)
+  const other = await loadImage(bitmapPng('blue'))
+  const pattern = ctx.createPattern(other, 'repeat')
+  if (!pattern) throw Error('missing pattern')
+  ctx.drawImage(other, 0, 0, 64, 64)
+  await loadImage(bitmapPng('red'))
+  ctx.fillStyle = pattern
+  ctx.fillRect(0, 0, 100, 100)
+  expect([...ctx.getImageData(511, 511, 1, 1).data]).toEqual([0, 255, 0, 255])
+  expect([...ctx.getImageData(91, 91, 1, 1).data]).toEqual([0, 0, 255, 255])
+})
+
+test('worker encodes keep decoded pixels private across failed loads and src changes', async () => {
+  const bytes = bitmapPng('orange', 128)
+  await expect(loadImage(bytes.subarray(0, 32))).rejects.toThrow()
+  const image = await loadImage(bytes)
+  const canvas = createCanvas(128, 128)
+  canvas.getContext('2d').drawImage(image, 0, 0)
+  const expected = canvas.encodeSync('png')
+  const pending = canvas.encode('png')
+  image.src = bitmapPng('blue', 128)
+  await image.decode()
+  expect((await pending).equals(expected)).toBe(true)
+  expect(canvas.encodeSync('png').equals(expected)).toBe(true)
 })
 
 test('high quality uses cubic filtering only on a magnified canvas', async () => {
@@ -176,6 +233,39 @@ test('drawCanvas replays transformed vectors in an isolated layer at destination
   r.fillStyle = 'lime'
   r.fillRect(0, 0, 64, 32)
   expect(out.data().equals(ref.data())).toBe(true)
+})
+
+test('drawCanvas rejects empty sources before clipping', () => {
+  const src = createCanvas(8, 8)
+  src.width = 0
+  const ctx = createCanvas(8, 8).getContext('2d')
+  const error = expect.objectContaining({ name: 'InvalidStateError' })
+  expect(() => ctx.drawCanvas(src, 0, 0)).toThrow(error)
+  expect(() => ctx.drawCanvas(src, 0, 0, 8, 8, 0, 0, 8, 8)).toThrow(error)
+})
+
+test('drawCanvas preserves thin vectors when clipping or normalizing signed rectangles', () => {
+  const src = createCanvas(8, 8)
+  const s = src.getContext('2d')
+  s.antialias = 'none'
+  s.fillRect(1, 1, 0.25, 3)
+  for (const quality of ['low', 'medium', 'high'] as const) {
+    const draw = (...args: ImageArgs) => {
+      const out = createCanvas(32, 32)
+      const ctx = out.getContext('2d')
+      ctx.imageSmoothingQuality = quality
+      ctx.drawCanvas(src, ...args)
+      return out.data()
+    }
+    const clipped = draw(0, 0, 6, 6, 6, 6, 18, 18)
+    expect(clipped.some(Boolean)).toBe(true)
+    expect(draw(-2, -2, 8, 8, 0, 0, 24, 24).equals(clipped)).toBe(true)
+    const scaled = draw(4, 8, 16, 12)
+    expect(scaled.some(Boolean)).toBe(true)
+    expect(draw(20, 20, -16, -12).equals(scaled)).toBe(true)
+    expect(draw(10, 10, -10, -10, 4, 8, 20, 15).equals(scaled)).toBe(true)
+    expect(draw(8, 8, 2, 2, 0, 0, 32, 32).some(Boolean)).toBe(false)
+  }
 })
 
 test('nested drawCanvas keeps source crops, the current path and the destination save stack', () => {

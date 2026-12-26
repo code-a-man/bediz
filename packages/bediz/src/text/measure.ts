@@ -74,10 +74,15 @@ let recent:
       letter: number
       word: number
       flags: number
+      features?: Buffer
       ink?: Buffer
       entries: Map<string, Buffer>
     }
   | undefined
+
+export function clearMeasurements() {
+  recent = undefined
+}
 
 export function measure(
   font: Buffer,
@@ -91,7 +96,7 @@ export function measure(
   match: Match,
 ) {
   if (!size) return new TextMetrics(Buffer.alloc(96))
-  const system = match.axes && (match.flags & 6 || /\p{Script=Arabic}/u.test(text))
+  const system = !match.features && match.axes && (match.flags & 6 || /\p{Script=Arabic}/u.test(text))
   const flags =
     Number(rtl) |
     (match.axes ? 2 : 0) |
@@ -101,6 +106,7 @@ export function measure(
   if (
     !recent ||
     recent.font !== font ||
+    recent.features !== match.features ||
     recent.size !== size ||
     recent.align !== align ||
     recent.baseline !== baseline ||
@@ -109,14 +115,25 @@ export function measure(
     recent.flags !== flags
   ) {
     const ink = font.readUInt32BE(0) === 0x4f54544f ? Buffer.alloc(128 * 36) : undefined
-    recent = { font, size, align, baseline, letter, word, flags, ink, entries: new Map() }
+    recent = {
+      font,
+      size,
+      align,
+      baseline,
+      letter,
+      word,
+      flags,
+      features: match.features,
+      ink,
+      entries: new Map(),
+    }
   }
   const result = recent.entries.get(text)
   if (result) return new TextMetrics(result)
   // A leading zero distinguishes this single query from a JSON drawing job.
   const commands = Buffer.allocUnsafe(28 + Buffer.byteLength(text))
   commands[0] = 0
-  commands[1] = align
+  commands[1] = align | (match.features ? 128 : 0)
   commands[2] = baseline
   commands.writeDoubleBE(size, 3)
   commands.writeDoubleBE(letter, 11)
@@ -124,6 +141,7 @@ export function measure(
   commands[27] = flags | (recent.ink ? 4 : 0)
   commands.write(text, 28)
   const resources = recent.ink ? [font, recent.ink] : [font]
+  if (match.features) resources.push(match.features)
   if (system && match.axes) {
     resources.push(match.face.data)
     if (match.axes.length) resources.push(match.axes)
@@ -136,7 +154,16 @@ export function measure(
   return new TextMetrics(data)
 }
 
-export function measureRuns(primary: TextMetrics, parts: TextMetrics[], align: number) {
+type RunBounds = Pick<
+  TextMetrics,
+  | 'width'
+  | 'actualBoundingBoxLeft'
+  | 'actualBoundingBoxRight'
+  | 'actualBoundingBoxAscent'
+  | 'actualBoundingBoxDescent'
+>
+
+export function measureRuns(primary: TextMetrics, parts: RunBounds[], align: number) {
   const data = Buffer.alloc(96)
   const width = parts.reduce((total, part) => total + part.width, 0)
   let x = (-width * align) / 2

@@ -1,6 +1,9 @@
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { availableParallelism } from 'node:os'
+import os from 'node:os'
 import { Worker } from 'node:worker_threads'
+import { insertMetadata, type Metadata } from '../export/metadata.js'
+import { nativePackages, nativeTarget } from './target.js'
 
 export interface Command {
   op: string
@@ -11,13 +14,23 @@ export interface Job {
   commands: Buffer
   resources: Buffer[]
   face?: number
+  metadata?: Metadata
   record?: { key: string; slot: number }[]
 }
-export interface PngEncodeOptions {
+export interface ImageMetadata {
+  resolution?: number
+  title?: string
+  author?: string
+  description?: string
+  copyright?: string
+  software?: string
+  comment?: string
+}
+export interface PngEncodeOptions extends ImageMetadata {
   compressionLevel?: number
   filters?: number
 }
-export interface JpegEncodeOptions {
+export interface JpegEncodeOptions extends ImageMetadata {
   quality?: number
 }
 export const ChromaSubsampling = { Yuv444: 0, Yuv422: 1, Yuv420: 2, Yuv400: 3 } as const
@@ -33,12 +46,18 @@ export type EncodeFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'gif'
 export type EncodeOptions = PngEncodeOptions | JpegEncodeOptions | AvifConfig | number
 export type Format =
   | EncodeFormat
+  | 'streamNext'
+  | 'streamCancel'
+  | 'gifFrame'
   | 'data'
   | 'raw'
   | 'reduce'
   | 'convert'
   | 'decode'
+  | 'decodeInto'
   | 'font'
+  | 'bidiOrder'
+  | 'emoji'
   | 'fontCoverage'
   | 'fontPages'
   | 'fontInstance'
@@ -78,6 +97,8 @@ function polygonRun(commands: Command[], start: number) {
       commands[j]?.op !== 'closePath' ||
       commands[j + 1]?.op !== 'fill' ||
       commands[j + 1].args.length !== 1 ||
+      // A 32-bit polygon header cannot carry the Display P3 color tag.
+      commands[j + 1].args[0] > 0xffffffff ||
       commands[j + 2]?.op !== 'popPath'
     )
       break
@@ -262,7 +283,9 @@ function avifArgs(options: EncodeOptions | undefined) {
   const speed = typeof cfg?.speed === 'number' ? Math.min(10, cfg.speed >>> 0) : 5
   const rawThreads = typeof cfg?.threads === 'number' ? cfg.threads >>> 0 : 0
   const threads =
-    rawThreads > 0 ? Math.min(64, rawThreads) : Math.max(1, Math.min(64, availableParallelism()))
+    rawThreads > 0
+      ? Math.min(64, rawThreads)
+      : Math.max(1, Math.min(64, os.availableParallelism?.() ?? os.cpus().length))
   const rawChroma = typeof cfg?.chromaSubsampling === 'number' ? cfg.chromaSubsampling | 0 : 0
   const chroma = rawChroma >= 0 && rawChroma <= 3 ? rawChroma : 0
   return [quality, alphaQuality, speed, threads, chroma]
@@ -282,6 +305,7 @@ export function job(
   format: Format,
   options?: EncodeOptions,
   read?: number[],
+  stream?: number,
 ): Job {
   const png = format === 'png' ? (options as PngEncodeOptions | undefined) : undefined
   let level = format === 'svg' && typeof options === 'number' ? options : (png?.compressionLevel ?? 6)
@@ -289,6 +313,7 @@ export function job(
     const q = typeof options === 'number' ? options : (options as JpegEncodeOptions)?.quality
     level = typeof q === 'number' ? Math.max(1, Math.min(100, q >>> 0)) : 92
   }
+  if (format === 'gif') level = typeof options === 'number' ? Math.min(30, Math.max(1, options)) : 10
   const filters = png?.filters ?? 248
   let record: Job['record']
   const vector = format === 'svg' || format === 'pdfPage'
@@ -315,7 +340,10 @@ export function job(
     resources = [...resources, Buffer.from([0])]
   }
   let out = resources.length && commands.length > 1 ? imageRuns(commands) : commands
-  if (format === 'avif' || format === 'webp') {
+  if (stream !== undefined) {
+    if (format === 'webp') level = webpQuality(options)
+    out = out.concat({ op: 'codec', text: format, args: [stream] })
+  } else if (format === 'avif' || format === 'webp') {
     const args = format === 'avif' ? avifArgs(options) : [webpQuality(options)]
     out = out.concat({ op: 'codec', text: '', args })
   }
@@ -323,29 +351,49 @@ export function job(
     w,
     h,
     commands: out,
-    format,
-    level: Number.isInteger(level) && level >= 0 && level <= (format === 'jpeg' ? 100 : 9) ? level : 6,
+    format: stream === undefined ? format : 'stream',
+    level:
+      Number.isInteger(level) &&
+      level >= 0 &&
+      level <= (format === 'jpeg' || format === 'gif' || format === 'webp' ? 100 : 9)
+        ? level
+        : 6,
     filters: Number.isInteger(filters) && filters > 0 && filters <= 248 && filters % 8 === 0 ? filters : 248,
   }
   return { commands: Buffer.from(JSON.stringify(request)), resources, face, record }
 }
 
 let glyphs: { font: Buffer; masks: Buffer } | undefined
-function loadBinding(): { render(input: Buffer, assets: Buffer[] | Buffer): Buffer } {
-  const target = `${process.platform}-${process.arch}`
+function loadBinding(): {
+  render(input: Buffer, assets: Buffer[] | Buffer): Buffer
+  fontStore(): number
+  fontStore(version: number): Buffer | 0
+  fontStore(version: number, snapshot: Buffer): number
+} {
+  const target = nativeTarget()
+  const name = nativePackages[target]
+  if (!name) throw new Error(`Unsupported Bediz platform: ${target}`)
+  const require = createRequire(import.meta.url)
+  const local = `./bediz.${target}.node`
   try {
-    return createRequire(import.meta.url)(`./bediz.${target}.node`)
+    // Source builds and private local archives contain the addon beside this file.
+    if (existsSync(new URL(local, import.meta.url))) return require(local)
+    const expected = require('../package.json').version
+    const installed = require(`${name}/package.json`).version
+    if (installed !== expected) throw new Error(`Expected ${name}@${expected}, found ${installed}.`)
+    return require(name)
   } catch (cause) {
     const code = (cause as NodeJS.ErrnoException).code
     if (code !== 'MODULE_NOT_FOUND' && code !== 'ERR_DLOPEN_FAILED') throw cause
     const hint =
       code === 'MODULE_NOT_FOUND'
-        ? 'Bediz ships binaries for macOS arm64 and Linux x64.'
-        : 'Check the system ABI and shared libraries (libavif 16 and libwebp 7).'
+        ? `Missing ${name}. Reinstall with npm install --include=optional.`
+        : 'Check the system ABI and native module architecture.'
     throw Object.assign(new Error(`Cannot load Bediz for ${target}. ${hint}`, { cause }), { code })
   }
 }
 const binding = loadBinding()
+export const fontStore = binding.fontStore
 // Tag 1 uses the second argument for eight float32 values. Only this
 // fixed-size result stays with the path, regardless of the input size.
 export function svgBounds(text: string): Buffer {
@@ -363,11 +411,22 @@ export function render(input: Job): Buffer {
   if (font) {
     glyphs = { font, masks: input.resources[input.resources.length - 1] }
   }
-  return result
+  return input.metadata ? insertMetadata(result, input.metadata) : result
 }
 
 // One FIFO per JS isolate. postMessage snapshots the buffers before returning.
 let worker: Worker | undefined
+let clearedBefore = 0
+
+export function clearRenderCaches() {
+  masks.clear()
+  maskBytes = 0
+  glyphs = undefined
+  // Let pending encodes finish without repopulating the evicted masks.
+  clearedBefore = nextId
+  worker?.postMessage({ clear: true })
+}
+
 export async function encodeAsync(input: Job): Promise<Buffer> {
   if (!worker) {
     // Keep Node's Worker initialization outside WebIDL conversion. Commands
@@ -383,7 +442,7 @@ export async function encodeAsync(input: Job): Promise<Buffer> {
         const pending = jobs.get(id)
         if (!pending) return
         jobs.delete(id)
-        if (recorded)
+        if (recorded && id >= clearedBefore)
           for (const [key, mask] of recorded)
             remember(key, Buffer.from(mask.buffer, mask.byteOffset, mask.byteLength))
         if (error) pending.reject(new Error(error))

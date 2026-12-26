@@ -25,20 +25,28 @@ priv fn fill_polygons(mut c: bediz.Canvas, b: [u8], p3: bool) fails { Invalid } 
     }
 }
 
+priv fn full_image(a: [f64], w: u32, h: u32) -> bool {
+    a.len() == 11 && a[1] == w.to_f64() && a[2] == h.to_f64() &&
+    a[3] == 0.0 && a[4] == 0.0 && a[5] == a[1] && a[6] == a[2] &&
+    a[7] == 0.0 && a[8] == 0.0 && a[9] == a[1] && a[10] == a[2]
+}
+
 priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfDocument, scale: f64) -> Vec<u8> needs { Node, std.Unsafe } fails {
     Invalid, bediz.InvalidStop, bediz.DashError, bediz.PathOpError, image.Error, bediz.InvalidRadius, bediz.FontError, bediz.ImageDataError
 } {
     if req.format == "raw" && direct_read(req,input,mut result)? { return [] }
-    if (req.format == "png" || req.format == "jpeg") && req.commands.len() == 1 && req.commands[0].op == "putImageData" {
+    if (req.format == "png" || req.format == "jpeg") && req.commands.len() == 1 {
+        let op = req.commands[0].op
         let a = req.commands[0].args.view_of()
-        if a.len() == 9 && a[1] == req.w.to_f64() && a[2] == req.h.to_f64() &&
-            a[3] == 0.0 && a[4] == 0.0 && a[5] == 0.0 && a[6] == 0.0 && a[7] == a[1] && a[8] == a[2] {
+        let put = op == "putImageData" && a.len() == 9 && a[1] == req.w.to_f64() && a[2] == req.h.to_f64() &&
+            a[3] == 0.0 && a[4] == 0.0 && a[5] == 0.0 && a[6] == 0.0 && a[7] == a[1] && a[8] == a[2]
+        if put || (op == "drawImage" && full_image(a,req.w,req.h)) {
             let addr = rgba_address(input,a)?
             if req.format == "jpeg" {
                 // Opaque input is already in the JPEG encoder's byte order.
                 // Translucent pixels still need the canvas black matte.
                 let n = req.w.to_u64()*req.h.to_u64()
-                if n > 0 && n <= image.DEFAULT_MAX_PIXELS && opaque_rgba(addr,n) {
+                if n > 0 && n <= image.MAX_RASTER_PIXELS && opaque_rgba(addr,n) {
                     let data = Vec.filled<u8>(n*4,0)
                     let _ = Node.copy(mut data,addr,n*4)
                     let src = image.Image { w:req.w,h:req.h,pixels:move data }
@@ -46,10 +54,13 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
                     return image.jpeg_encode_420(src,req.level.to_u32())?
                 }
             } else {
-                let enc = std.hot.box_take<bediz.PngEncoder>(input.encoder)
+                let enc = std.hot.box_take<Encoders>(input.encoder)
                 defer std.hot.box_put(input.encoder,move enc)
-                let opts = bediz.PngOptions { compression_level:req.level,filters:req.filters }
-                if enc.rgba_blocks(req.w,req.h,opts,{ at,n => rgba_block(addr+at,n) }) is .Some(data) {
+                let opts = bediz.PngOptions { rounding: .Canvas, compression_level:req.level,filters:req.filters }
+                if enc.png.rgba_rows(req.w,req.h,opts,{ at,mut dst =>
+                    let size = dst.len()
+                    let _ = Node.copy(mut dst,addr+at,size)
+                }) is .Some(data) {
                     return move data
                 }
             }
@@ -67,7 +78,7 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
         for cmd in req.commands {
             if cmd.op == "putImageData" { factor = 1.0; break }
         }
-        if !(factor > 0.0 && (req.w.to_f64()*factor).ceil()*(req.h.to_f64()*factor).ceil() <= 32000000.0) {
+        if !(factor > 0.0 && (req.w.to_f64()*factor).ceil()*(req.h.to_f64()*factor).ceil() <= image.MAX_RASTER_PIXELS.to_f64()) {
             fail Invalid {}
         }
     }
@@ -86,13 +97,16 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
         }
     }
     let end = req.commands.len()
-    if req.format == "avif" || req.format == "webp" {
+    if req.format == "avif" || req.format == "webp" || req.format == "stream" {
         if end <= offset || req.commands[end-1].op != "codec" { fail Invalid {} }
         end -= 1
     }
     let opaque = req.commands.len() > 0 && req.commands[0].op == "opaque"
+    let marker = if opaque { 1u64 } else { 0u64 }
+    let half = !vector && end > marker && req.commands[marker].op == "float16"
     let c = if vector { bediz.Canvas.new(1,1)? } else {
-        bediz.Canvas.new((req.w.to_f64()*factor).ceil().to_u32(),(req.h.to_f64()*factor).ceil().to_u32(),background,opaque,.Browser)?
+        bediz.Canvas.new((req.w.to_f64()*factor).ceil().to_u32(),(req.h.to_f64()*factor).ceil().to_u32(),background,opaque,.Browser,
+            if half { bediz.ColorType.Float16 } else { .Unorm8 })?
     }
     if factor != 1.0 { c.scale(factor,factor) }
     let family = "sans-serif"
@@ -123,6 +137,7 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
         if op == "opaque" {
             if svg && vector { doc.rect(c,0.0,0.0,req.w.to_f64(),req.h.to_f64(),bediz.Paint.solid(255))? }
         } else if paper && (op == "url" || op == "destination" || op == "link") { pdf.annotate(op,a,cmd.text) }
+        else if op == "float16" { continue }
         else if op == "displayP3" { p3 = true }
         else if op == "beginPath" { path = bediz.Path.new() }
         else if op == "svgPath" { path = bediz.Path.from_svg(cmd.text) }
@@ -292,12 +307,19 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
         else if op == "shadow" && n == 4 {
             c.set_shadow(bediz.Shadow { color: paint_color(a[0], p3), blur: a[1]*factor, offset_x: a[2]*factor, offset_y: a[3]*factor })
         }
+        else if op == "antialias" && n == 1 { c.set_antialias(a[0] != 0.0) }
         else if op == "smooth" && n == 1 { c.set_image_smoothing(a[0] != 0.0) }
         else if op == "blend" && n == 1 && a[0].to_u64() < modes.len() { c.set_composite(modes[a[0].to_u64()]) }
         else if op == "drawSvg" && (n == 3 || n == 5 || n == 9) {
             let data = asset(input,a[0].to_u32())?
             let metrics: bediz.SvgFontMetrics = if cmd.text == "system" { .System } else { .Portable }
             let .Ok(_) = try c.draw_svg(data,a[1..n],p3,metrics) else { fail Invalid {} }
+        }
+        else if op == "drawFloatImage" && half && n == 11 {
+            let data = asset(input,a[0].to_u32(),256*1024*1024)?
+            let from = bediz.ImageRect { x:a[3],y:a[4],w:a[5],h:a[6] }
+            let to = bediz.ImageRect { x:a[7],y:a[8],w:a[9],h:a[10] }
+            c.draw_float16(data,a[1].to_u32(),a[2].to_u32(),from,to)?
         }
         else if op == "solidImage" && n == 7 {
             let to = bediz.ImageRect { x:a[3],y:a[4],w:a[5],h:a[6] }
@@ -335,9 +357,7 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
             }
             // A first 1:1 image covers transparent black. Premultiply straight
             // into the destination without allocating a second surface.
-            if first && factor == 1.0 && n == 11 && a[1] == req.w.to_f64() && a[2] == req.h.to_f64() &&
-                a[3] == 0.0 && a[4] == 0.0 && a[5] == a[1] && a[6] == a[2] &&
-                a[7] == 0.0 && a[8] == 0.0 && a[9] == a[1] && a[10] == a[2] {
+            if first && factor == 1.0 && full_image(a,req.w,req.h) {
                 let addr = rgba_address(input,a)?
                 c.replace_rgba_blocks({ offset,count => rgba_block(addr+offset,count) })
                 continue
@@ -357,6 +377,13 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
                 last_index = index
             }
         } else if op == "putImageData" && (n == 9 || n == 10) {
+            if half {
+                let data = asset(input,a[0].to_u32(),256*1024*1024)?
+                let source: Option<bediz.ColorSpace> = if n == 10 { .Some(if p3 { .SRGB } else { .DisplayP3 }) } else { .None }
+                c.put_float16(data,a[1].to_u32(),a[2].to_u32(),a[3].to_i32(),a[4].to_i32(),
+                    a[5].to_i32(),a[6].to_i32(),a[7].to_i32(),a[8].to_i32(),cmd.text == "stored",source)?
+                continue
+            }
             if !opaque && factor == 1.0 && n == 9 && a[1] == req.w.to_f64() && a[2] == req.h.to_f64() &&
                 a[3] == 0.0 && a[4] == 0.0 && a[5] == 0.0 && a[6] == 0.0 && a[7] == a[1] && a[8] == a[2] {
                 let addr = rgba_address(input,a)?
@@ -387,9 +414,13 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
             let spacing = bediz.TextSpacing { letter: a[6], word: a[7], rtl: (flags&1) != 0,
                 grid_fit: (flags&34) == 32 && !vector, heavy: (flags&64) != 0, installed: (flags&8) != 0, horizontal_metrics: (flags&16) != 0 }
             fonts[0].set_spacing(spacing)
-            let pos = fonts[0].place_text(cmd.text, size, a[0], a[1], alignment(a[4])?, baseline(a[5])?, a[3])?
+            let features = flags>>7
+            fonts[0].set_features(if features == 0 { [] } else { asset(input,features-1)? })?
+            let layout = text_layout(fonts[0].font_data(),cmd.text,size,spacing.rtl,spacing.letter)
+            let positioned = layout.glyphs.len() != 0
+            let pos = fonts[0].place_text(cmd.text, size, a[0], a[1], alignment(a[4])?, baseline(a[5])?, a[3],layout)?
             let x = pos.x
-            if !vector && platform.len() > 0 && (flags&16) != 0 && op == "fillText" && n == 10 && pos.scale_x == 1.0 &&
+            if !positioned && !vector && features == 0 && platform.len() > 0 && (flags&16) != 0 && op == "fillText" && n == 10 && pos.scale_x == 1.0 &&
                 system_fill(mut c,platform.view_of(),axes.view_of(),cmd.text,a,pos.y,paint_color(a[9],p3),req.w,req.h) { continue }
             if pos.scale_x != 1.0 {
                 c.save()
@@ -399,8 +430,8 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
             }
             if vector {
                 let (brush,style) = svg_brush(input,a[9..n],op == "strokeText")?
-                if (flags&6) != 0 {
-                    let letters = fonts[0].styled_outline(cmd.text,x,pos.y,size,synthesis)?
+                if positioned || (flags&6) != 0 || features != 0 {
+                    let letters = fonts[0].styled_outline(cmd.text,x,pos.y,size,synthesis,layout)?
                     if paper { pdf.path(c,letters,brush,.NonZero,style)? }
                     else { doc.path(c,letters,brush,.NonZero,style)? }
                 } else if paper { pdf.text(c,fonts[0],face,cmd.text,x,pos.y,size,brush,style)? }
@@ -408,16 +439,20 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
                     let letters = fonts[0].svg_outline(cmd.text,x,pos.y,size)?
                     doc.path(c,letters,brush,.NonZero,style)?
                 } else { doc.text(c,cmd.text,x,pos.y,size,family,spacing,brush,style)? }
-            } else if op == "fillText" && n == 10 && (flags&6) == 0 {
+            } else if !positioned && op == "fillText" && n == 10 && (flags&6) == 0 {
                 fonts[0].fill_text(mut c, cmd.text, x, pos.y, size, paint_color(a[9], p3))?
             } else {
-                let letters = fonts[0].styled_outline(cmd.text,x,pos.y,size,synthesis)?
+                let letters = fonts[0].styled_outline(cmd.text,x,pos.y,size,synthesis,layout)?
                 if op == "fillText" && n == 10 && (flags&20) == 20 && c.accepts_glyph_mask() {
                     c.fill_bold_text(letters,paint_color(a[9],p3))
                 } else if op == "fillText" { c.fill_paint(letters, paint(input, p3, a[9..n],true)?, .NonZero) }
                 else { stroke(mut c, input, p3, letters, a[9..n],true)? }
             }
             if pos.scale_x != 1.0 { c.restore() }
+        } else if op == "read" && half && n >= 4 && n <= 6 {
+            let source: Option<bediz.ColorSpace> = if n > 4 && a[4] != 0.0 { .Some(if p3 { .DisplayP3 } else { .SRGB }) } else { .None }
+            return c.read_float16(a[0].to_i32(),a[1].to_i32(),a[2].to_i32(),a[3].to_i32(),
+                if n == 6 { a[5].to_u64() } else { 1u64 },false,source)?
         } else if op == "read" && (n == 4 || n == 5) {
             if req.format == "raw" && n == 4 && a[0] == 0.0 && a[1] == 0.0 &&
                 a[2] == req.w.to_f64() && a[3] == req.h.to_f64() {
@@ -435,6 +470,10 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
     if slot != 0 && fonts[0].masks_changed() {
         store_cache(input, slot, fonts[0].save_masks())?
     }
+    if half {
+        if req.format == "data" { return c.data() }
+        c.finish_float16(!svg && !paper)
+    }
     if opaque && req.format == "raw" { c.prepare_opaque_source() }
     if req.format == "raw" {
         pixel_result(input.env,c.into_readback_le(),mut result)?
@@ -446,12 +485,20 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
     }
     if end < req.commands.len() {
         let options = req.commands[end].args.view_of()
-        if req.format == "avif" || options.len() != 1 || options[0] != 100.0 {
-            encode_pixels(input.env,move c,req,options,p3,mut result)?
+        if req.format == "avif" {
+            if options.len() != 5 || !(options[0] >= 0.0 && options[0] <= 100.0 && options[1] >= 0.0 &&
+                options[1] <= 100.0 && options[2] >= 0.0 && options[2] <= 10.0 && options[3] >= 1.0 &&
+                options[3] <= 64.0 && options[4] >= 0.0 && options[4] <= 3.0) { fail Invalid {} }
+            let pixels = c.into_readback_le()
+            let size = 0u64
+            let addr = Node.avif_encode(pixels,req.w,req.h,options[0].to_u32(),options[1].to_u32(),
+                options[2].to_u32(),options[3].to_u32(),options[4].to_u32(),if p3 { 1u32 } else { 0u32 },mut size)
+            avif_result(input.env,addr,size,mut result)?
             return []
         }
+        if options.len() != 1 { fail Invalid {} }
     }
-    if p3 && !vector && req.format != "png" {
+    if p3 && !vector && req.format != "png" && !(req.format == "stream" && req.commands[end].text == "png") {
         let data = c.get_image_data(0,0,req.w.to_i32(),req.h.to_i32())?
         data.convert_colors(.DisplayP3,.SRGB,.Draw)
         c.put_image_data(data,0,0)?
@@ -466,14 +513,24 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
         data.push_str(doc.finish())
         return move data
     }
-    if req.format == "gif" { return c.gif()? }
-    if req.format == "webp" { return c.webp()? }
+    if req.format == "stream" {
+        let cmd = req.commands[end]
+        let id = cmd.args[0].to_u64()
+        let stream = c.stream(cmd.text,req.level.to_u32(),p3,.Canvas)?
+        let bytes = stream.next()?
+        let enc = std.hot.box_take<Encoders>(input.encoder)
+        defer std.hot.box_put(input.encoder,move enc)
+        let _ = enc.streams.insert(id,move stream)
+        return move bytes
+    }
+    if req.format == "gif" { return c.gif(req.level.to_u32())? }
+    if req.format == "webp" { return c.webp(req.commands[end].args[0])? }
     if req.format == "jpeg" {
         if req.level == 100 { return c.jpeg(100)? }
         return c.jpeg_420(req.level.to_u32())?
     }
     if req.format != "png" { fail Invalid {} }
-    let enc = std.hot.box_take<bediz.PngEncoder>(input.encoder)
+    let enc = std.hot.box_take<Encoders>(input.encoder)
     defer std.hot.box_put(input.encoder,move enc)
-    enc.encode(c, bediz.PngOptions { compression_level: req.level, filters: req.filters, display_p3: p3 })
+    enc.png.encode(c, bediz.PngOptions { rounding: .Canvas, compression_level: req.level, filters: req.filters, display_p3: p3 })
 }

@@ -1,5 +1,5 @@
 // Offsets are relative to the beginning of a stand-alone SFNT face.
-function table(bytes: Buffer, tag: string) {
+export function table(bytes: Buffer, tag: string) {
   if (bytes.length < 12) return
   const end = 12 + bytes.readUInt16BE(4) * 16
   if (end > bytes.length) return
@@ -9,6 +9,48 @@ function table(bytes: Buffer, tag: string) {
     const length = bytes.readUInt32BE(i + 12)
     if (offset >= end && offset + length <= bytes.length) return bytes.subarray(offset, offset + length)
   }
+}
+
+export function supportsFeature(data: Buffer, tag: string) {
+  const gsub = table(data, 'GSUB')
+  if (!gsub || gsub.length < 10) return false
+  const list = gsub.readUInt16BE(6)
+  if (list + 2 > gsub.length) return false
+  const end = list + 2 + 6 * gsub.readUInt16BE(list)
+  if (end > gsub.length) return false
+  for (let at = list + 2; at < end; at += 6) {
+    if (gsub.toString('latin1', at, at + 4) === tag) return true
+  }
+  return false
+}
+
+// Bitmap-only emoji fonts have advances and a cmap but no outline tables.
+// Build a compact face for Blood's metrics reader. The original unmodified
+// font stays available to the platform bitmap provider.
+export function bitmapMetrics(source: Buffer) {
+  if (!table(source, 'CBDT') || !table(source, 'CBLC') || table(source, 'glyf')) return
+  const maxp = table(source, 'maxp')
+  const head = table(source, 'head')
+  if (!maxp || maxp.length < 6 || !head || head.length < 54) return
+  const loca = (maxp.readUInt16BE(4) + 1) * (head.readUInt16BE(50) === 1 ? 4 : 2)
+  const tags = ['OS/2', 'cmap', 'glyf', 'head', 'hhea', 'hmtx', 'loca', 'maxp', 'name', 'post']
+  const directory = Buffer.alloc(12 + 16 * tags.length)
+  directory.writeUInt32BE(0x10000)
+  directory.writeUInt16BE(tags.length, 4)
+  const parts: Buffer[] = [directory]
+  let offset = directory.length
+  for (const [index, tag] of tags.entries()) {
+    const bytes = tag === 'loca' ? Buffer.alloc(loca) : (table(source, tag) ?? Buffer.alloc(0))
+    if (offset + bytes.length > 4 * 1024 * 1024) return
+    const record = 12 + 16 * index
+    directory.write(tag, record)
+    directory.writeUInt32BE(offset, record + 8)
+    directory.writeUInt32BE(bytes.length, record + 12)
+    const padding = -bytes.length & 3
+    parts.push(bytes, Buffer.alloc(padding))
+    offset += bytes.length + padding
+  }
+  return Buffer.concat(parts)
 }
 
 // Portable layout can use a TrueType face with metrics but no outlines.

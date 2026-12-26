@@ -179,12 +179,71 @@ function pathAttributes(attrs: Attrs, parent: Attrs) {
   return { ...a, d: new Path2D(d).toSVGString() }
 }
 
-function convert(data: Buffer) {
+// A use element establishes a viewport for a symbol. Its viewBox transform
+// is applied after the instance's own transform and x/y translation.
+function instanceTransform(use: Attrs, target: Element, width: number, height: number) {
+  const x = length(use.x, defaultFont, width) ?? 0
+  const y = length(use.y, defaultFont, height) ?? 0
+  const transforms = [use.transform, `translate(${x} ${y})`]
+  let clip: Attrs | undefined
+  if (target.tag === 'symbol') {
+    const a = target.attrs
+    const w = length(use.width ?? a.width, defaultFont, width) ?? width
+    const h = length(use.height ?? a.height, defaultFont, height) ?? height
+    if (w <= 0 || h <= 0) return
+    const box = a.viewBox
+      ?.trim()
+      .split(/[\s,]+/)
+      .map(Number)
+    if (box?.length === 4 && box.every(Number.isFinite)) {
+      const [left, top, bw, bh] = box
+      if (bw <= 0 || bh <= 0) return
+      const [align, fit] = (a.preserveAspectRatio || 'xMidYMid meet').trim().split(/\s+/)
+      let sx = w / bw
+      let sy = h / bh
+      if (align !== 'none') sx = sy = fit === 'slice' ? Math.max(sx, sy) : Math.min(sx, sy)
+      const dx = (w - bw * sx) * (align.includes('xMax') ? 1 : align.includes('xMid') ? 0.5 : 0)
+      const dy = (h - bh * sy) * (align.includes('YMax') ? 1 : align.includes('YMid') ? 0.5 : 0)
+      if ((fit === 'slice' || a.overflow === 'hidden') && a.overflow !== 'visible') {
+        clip = {
+          x: String(left - dx / sx),
+          y: String(top - dy / sy),
+          width: String(w / sx),
+          height: String(h / sy),
+        }
+      }
+      transforms.push(`matrix(${sx} 0 0 ${sy} ${dx - left * sx} ${dy - top * sy})`)
+    }
+  }
+  return { transform: transforms.filter(Boolean).join(' '), clip }
+}
+
+export function prepareSvg(data: Buffer) {
+  if (
+    data.includes('<text') ||
+    data.includes(':text') ||
+    data.includes('<style') ||
+    data.includes(':style') ||
+    data.includes('hsl(') ||
+    data.includes('hsla(') ||
+    data.includes('HSL(') ||
+    data.includes('HSLA(') ||
+    (data.includes('<use') &&
+      (data.includes('<radialGradient') || data.includes('<pattern') || data.includes('<image'))) ||
+    data.includes('<symbol') ||
+    data.includes(':symbol')
+  )
+    return convert(data, true)
+  return data
+}
+
+function convert(data: Buffer, raster = false) {
   const { root, ids, hasUse } = documentTree(data)
   const blocked = hasUse ? expansionGuard(root, ids) : undefined
   const base = { 'font-family': 'serif', 'font-size': '16' }
   const out: (string | Positioned)[] = []
   const required = new Set<string>()
+  let clipIndex = 0
   const gradientBudget = { left: visitLimit }
   const patternBudget = { left: visitLimit }
   const patternCache = new Map<Element, PatternSize>()
@@ -215,17 +274,24 @@ function convert(data: Buffer) {
       a = { ...a }
       delete a.id
     }
-    for (const key of ['fill', 'stroke', 'clip-path', 'mask']) {
-      const ref = a[key]?.trim().match(/^url\(#([\w.:-]+)\)(?:\s+([\w#]+))?$/)
+    for (const key of ['fill', 'stroke', 'clip-path', 'mask', 'filter']) {
+      const ref = a[key]?.trim().match(/^url\(\s*(["']?)#([\w.:-]+)\1\s*\)(?:\s+([\w#]+))?$/i)
       if (!ref) continue
-      const target = ids.get(ref[1])
+      const [, , id, fallback] = ref
+      const url = `url(#${id})`
+      if (a[key] !== url) a = { ...a, [key]: url }
+      const target = ids.get(id)
       if (key === 'clip-path' && target && blocked?.has(target)) return
-      if (key === 'clip-path' || key === 'mask') {
-        if (target?.tag === (key === 'clip-path' ? 'clipPath' : 'mask')) required.add(ref[1])
+      if (key === 'clip-path' || key === 'mask' || key === 'filter') {
+        if (target?.tag === (key === 'clip-path' ? 'clipPath' : key)) required.add(id)
         else {
           a = { ...a }
           delete a[key]
         }
+        continue
+      }
+      if (raster && target?.tag === 'pattern') {
+        required.add(id)
         continue
       }
       if (target?.tag === 'pattern') {
@@ -238,14 +304,12 @@ function convert(data: Buffer) {
             a = { ...a }
             delete a.fill
           } else a = { ...a, [key]: 'black' }
-        } else a = { ...a, [key]: ref[2] ?? 'none' }
+        } else a = { ...a, [key]: fallback ?? 'none' }
         continue
       }
       const valid = target?.tag === 'linearGradient' || target?.tag === 'radialGradient'
-      if (valid) {
-        required.add(ref[1])
-        if (ref[2]) a = { ...a, [key]: `url(#${ref[1]})` }
-      } else a = { ...a, [key]: ref[2] ?? 'none' }
+      if (valid) required.add(id)
+      else a = { ...a, [key]: fallback ?? 'none' }
     }
     const s = style(a, parent)
     if (tag === 'text' || baseline) line = new TextLine()
@@ -255,21 +319,33 @@ function convert(data: Buffer) {
     if (tag === 'use') {
       const href = a.href ?? a['xlink:href']
       const target = href?.startsWith('#') ? ids.get(href.slice(1)) : undefined
-      if (target) {
-        const transform = [
-          a.transform,
-          `translate(${length(a.x, defaultFont, width) ?? 0} ${length(a.y, defaultFont, height) ?? 0})`,
-        ]
-          .filter(Boolean)
-          .join(' ')
-        out.push(open('g', { ...a, transform }, true))
+      const instance = target && instanceTransform(a, target, width, height)
+      if (target && instance) {
+        out.push(open('g', { ...a, transform: instance.transform }, true))
+        if (instance.clip) {
+          let id: string
+          do {
+            id = `symbolClip${clipIndex++}`
+          } while (ids.has(id))
+          ids.set(id, {
+            tag: 'clipPath',
+            attrs: { id },
+            children: [{ tag: 'rect', attrs: instance.clip, children: [] }],
+          })
+          required.add(id)
+          out.push(`<g clip-path="url(#${id})">`)
+        }
+        const start = out.length
         visit(target, s, line, true)
-        if (out.length > under + 1) out.push('</g>')
-        else out.pop()
+        if (out.length === start) out.length = under
+        else {
+          if (instance.clip) out.push('</g>')
+          out.push('</g>')
+        }
       }
     } else {
       const name = text || (copy && tag === 'symbol') ? 'g' : tag
-      if (tag === 'path' && a.d) a = pathAttributes(a, parent)
+      if (!raster && tag === 'path' && a.d) a = pathAttributes(a, parent)
       if (text && a.fill && color(a.fill) === 255 && (!parent.fill || color(parent.fill) === 255)) {
         a = { ...a }
         delete a.fill
@@ -304,7 +380,7 @@ function convert(data: Buffer) {
     out.push('<defs>')
     for (const id of required) {
       const target = ids.get(id)
-      if (!target || !resources.has(target.tag) || target.tag === 'pattern') continue
+      if (!target || !resources.has(target.tag) || (!raster && target.tag === 'pattern')) continue
       const resolved = target.tag.endsWith('Gradient') ? gradient(target, ids, gradientBudget) : target
       const href = resolved.attrs.href ?? resolved.attrs['xlink:href']
       if (href?.startsWith('#')) required.add(href.slice(1))

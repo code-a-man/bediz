@@ -1,22 +1,24 @@
+import { color } from '../css/color.js'
 import { job, render } from '../native/binding.js'
 import { defaultFont, type FontStyle, getTextRenderer, type TextRenderer } from '../text/fonts.js'
 import { factor } from '../text/spacing.js'
+import { applyStyles } from './svg-style.js'
 
 type Event = { tag: string; attrs: string[]; text: string; close: boolean }
 export type Attrs = Record<string, string>
 export const limit = 16 * 1024 * 1024
 export const shapes = new Set(
-  'svg g defs symbol use clipPath mask pattern linearGradient radialGradient stop path rect circle ellipse line polyline polygon'.split(
+  'svg g defs symbol use image clipPath mask filter feGaussianBlur feColorMatrix feOffset feFlood feBlend feComposite feComponentTransfer feFuncR feFuncG feFuncB feFuncA feMorphology feMerge feMergeNode feTurbulence pattern linearGradient radialGradient stop path rect circle ellipse line polyline polygon'.split(
     ' ',
   ),
 )
 const paint = new Set(
-  'id transform fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-linejoin stroke-linecap stroke-miterlimit stroke-dashoffset stroke-dasharray opacity color clip-path clip-rule mask visibility'.split(
+  'id transform fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-linejoin stroke-linecap stroke-miterlimit stroke-dashoffset stroke-dasharray opacity color clip-path clip-rule mask mask-type filter flood-color flood-opacity color-interpolation-filters visibility overflow'.split(
     ' ',
   ),
 )
 const geometry = new Set(
-  'x y x1 y1 x2 y2 cx cy rx ry r fx fy width height viewBox preserveAspectRatio d points gradientTransform gradientUnits spreadMethod offset stop-color stop-opacity clipPathUnits patternTransform patternUnits patternContentUnits href xlink:href'.split(
+  'x y x1 y1 x2 y2 cx cy rx ry r fx fy width height viewBox preserveAspectRatio d points gradientTransform gradientUnits spreadMethod offset stop-color stop-opacity clipPathUnits maskUnits maskContentUnits filterUnits primitiveUnits stdDeviation in in2 result type values mode operator k1 k2 k3 k4 slope intercept amplitude exponent tableValues radius baseFrequency numOctaves seed stitchTiles dx dy patternTransform patternUnits patternContentUnits href xlink:href'.split(
     ' ',
   ),
 )
@@ -36,8 +38,8 @@ function attributes(fields: string[], root: boolean) {
   for (let i = 0; i < fields.length; i += 2) {
     const key = fields[i],
       value = fields[i + 1]
-    if (key !== 'style') set(key, value)
-    else
+    set(key, value)
+    if (key === 'style')
       for (const rule of value.split(';')) {
         const j = rule.indexOf(':')
         if (j > 0) set(rule.slice(0, j).trim().toLowerCase(), rule.slice(j + 1).trim())
@@ -69,9 +71,20 @@ export function open(tag: string, attrs: Attrs, text: boolean) {
   let result = `<${tag}`
   if (tag === 'svg')
     result += ' xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
-  for (const [key, value] of Object.entries(attrs)) {
+  for (const [key, raw] of Object.entries(attrs)) {
     if (!paint.has(key) && (text || !geometry.has(key))) continue
-    if (key.endsWith('href') && !/^#[\w.:-]+$/.test(value)) continue
+    let value = raw
+    if (/^(?:fill|stroke|color|stop-color|flood-color)$/.test(key) && /^\s*hsla?\(/i.test(value)) {
+      const rgba = color(value)
+      if (rgba !== undefined) value = `#${rgba.toString(16).padStart(8, '0')}`
+    }
+    if (key.endsWith('href') && !/^#[\w.:-]+$/.test(value)) {
+      if (
+        tag !== 'image' ||
+        !/^data:image\/(?:png|jpeg|webp|gif|svg\+xml);base64,[a-z0-9+/\s]+={0,2}$/i.test(value)
+      )
+        continue
+    }
     if (/url\s*\(|\\/i.test(value) && !/^url\(#[\w.:-]+\)(?: [a-zA-Z0-9#]+)?$/.test(value)) continue
     const escaped = value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
     result += ` ${key}="${escaped}"`
@@ -80,7 +93,14 @@ export function open(tag: string, attrs: Attrs, text: boolean) {
 }
 
 export type Element = { tag: string; attrs: Attrs; children: (Element | string)[] }
-export const resources = new Set(['linearGradient', 'radialGradient', 'pattern', 'clipPath', 'mask'])
+export const resources = new Set([
+  'linearGradient',
+  'radialGradient',
+  'pattern',
+  'clipPath',
+  'mask',
+  'filter',
+])
 
 export function svgMetadata(
   data: Buffer,
@@ -97,6 +117,7 @@ export function documentTree(data: Buffer) {
   const tokens: Event[] = JSON.parse(svgMetadata(data, 1, 1, 'svgEvents', getTextRenderer()).toString())
   const ids = new Map<string, Element>()
   const stack: Element[] = []
+  const sheets: string[] = []
   let root: Element | undefined
   let hasUse = false
   for (const t of tokens) {
@@ -108,9 +129,14 @@ export function documentTree(data: Buffer) {
       stack.at(-1)?.children.push(el)
       if (el.attrs.id && !ids.has(el.attrs.id)) ids.set(el.attrs.id, el)
       stack.push(el)
-    } else if (t.text && stack.length) stack[stack.length - 1].children.push(t.text)
+    } else if (t.text && stack.length) {
+      const parent = stack[stack.length - 1]
+      if (parent.tag === 'style') sheets.push(t.text)
+      else parent.children.push(t.text)
+    }
   }
   if (!root) throw Error()
+  if (sheets.length) applyStyles(root, sheets)
   // The rasterizer applies transforms on child elements. Preserve the
   // viewport on the root and place its transform outside each child.
   const transform = root.attrs.transform
