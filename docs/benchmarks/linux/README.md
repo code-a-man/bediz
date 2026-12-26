@@ -8,44 +8,44 @@ Report charts, watermarks and thumbnails use PNG level 6 unless marked JPEG, Web
 
 | Workload | Bediz | @napi-rs/canvas | canvas |
 | --- | ---: | ---: | ---: |
-| [Report chart](jobs.json) | 43.7<br><sub>2.72×</sub> | 16.1<br><sub>1×</sub> | 17.9<br><sub>1.11×</sub> |
-| [Watermark](jobs.json) | 46.7<br><sub>3.64×</sub> | 12.8<br><sub>1×</sub> | 17<br><sub>1.32×</sub> |
-| [Thumbnail](jobs.json) | 105.5<br><sub>2.63×</sub> | 40.1<br><sub>1×</sub> | 28.9<br><sub>0.72×</sub> |
-| [Report chart · JPEG](jobs-jpeg.json) | 72<br><sub>1.47×</sub> | 49<br><sub>1×</sub> | 69.6<br><sub>1.42×</sub> |
-| [Watermark · JPEG](jobs-jpeg.json) | 112.7<br><sub>3.63×</sub> | 31<br><sub>1×</sub> | 58<br><sub>1.87×</sub> |
-| [Thumbnail · JPEG](jobs-jpeg.json) | 147.8<br><sub>2.86×</sub> | 51.8<br><sub>1×</sub> | 38.4<br><sub>0.74×</sub> |
-| [Report chart · WebP](jobs-webp.json) | 34.1<br><sub>2.56×</sub> | 13.3<br><sub>1×</sub> | — |
-| [Watermark · WebP](jobs-webp.json) | 34.1<br><sub>2.94×</sub> | 11.6<br><sub>1×</sub> | — |
-| [Thumbnail · WebP](jobs-webp.json) | 95.3<br><sub>2.88×</sub> | 33.1<br><sub>1×</sub> | — |
-| [Report chart · AVIF](jobs-avif.json) | 5.2<br><sub>1.23×</sub> | 4.2<br><sub>1×</sub> | — |
-| [Watermark · AVIF](jobs-avif.json) | 5.1<br><sub>1.26×</sub> | 4<br><sub>1×</sub> | — |
-| [Thumbnail · AVIF](jobs-avif.json) | 19<br><sub>1.26×</sub> | 15.1<br><sub>1×</sub> | — |
-| [Profile card · PNG 6](node-profile-results.json) | 101<br><sub>3.26×</sub> | 31<br><sub>1×</sub> | 38<br><sub>1.23×</sub> |
-| [Profile card · PNG 1](node-profile-results.json) | 318<br><sub>2.69×</sub> | 118<br><sub>1×</sub> | 98<br><sub>0.83×</sub> |
-| [Async profile · PNG 6](async-profile-results.json) | 77<br><sub>3.08×</sub> | 25<br><sub>1×</sub> | 30<br><sub>1.20×</sub> |
-| [Async profile · PNG 1](async-profile-results.json) | 159<br><sub>2.06×</sub> | 77<br><sub>1×</sub> | 66<br><sub>0.86×</sub> |
-| [RGBA read + write](rgba.json) | 651.6<br><sub>1.78×</sub> | 366.9<br><sub>1×</sub> | 353.3<br><sub>0.96×</sub> |
-| [Horizontal gradient](paint-results.json) | 933<br><sub>5.36×</sub> | 174<br><sub>1×</sub> | 279<br><sub>1.60×</sub> |
-| [Vertical gradient](paint-results.json) | 1,743<br><sub>5.23×</sub> | 333<br><sub>1×</sub> | 345<br><sub>1.04×</sub> |
-| [Diagonal gradient](paint-results.json) | 252<br><sub>2.57×</sub> | 98<br><sub>1×</sub> | 149<br><sub>1.52×</sub> |
-| [Radial gradient](paint-results.json) | 224<br><sub>2.33×</sub> | 96<br><sub>1×</sub> | 97<br><sub>1.01×</sub> |
-| [Conic gradient](paint-results.json) | 253<br><sub>2.30×</sub> | 110<br><sub>1×</sub> | — |
-| [Path fill](paint-results.json) | 377<br><sub>2.43×</sub> | 155<br><sub>1×</sub> | 171<br><sub>1.10×</sub> |
-| [Dashed stroke](paint-results.json) | 945<br><sub>2.72×</sub> | 348<br><sub>1×</sub> | 257<br><sub>0.74×</sub> |
-| [Fill + stroke](paint-results.json) | 302<br><sub>2.20×</sub> | 137<br><sub>1×</sub> | 159<br><sub>1.16×</sub> |
-| [Shadow · 0 px](shadow-results.json) | 2,445.1<br><sub>3.14×</sub> | 778.2<br><sub>1×</sub> | 822.8<br><sub>1.06×</sub> |
-| [Shadow · 4 px](shadow-results.json) | 1,112.1<br><sub>1.83×</sub> | 606.1<br><sub>1×</sub> | 280.6<br><sub>0.46×</sub> |
-| [Shadow · 20 px](shadow-results.json) | 809.9<br><sub>1.66×</sub> | 489<br><sub>1×</sub> | 171.9<br><sub>0.35×</sub> |
-| [CSS filter · 0 px](filter-results.json) | 1,003.8<br><sub>5.38×</sub> | 186.7<br><sub>1×</sub> | — |
-| [CSS filter · 2 px](filter-results.json) | 603.7<br><sub>6.56×</sub> | 92<br><sub>1×</sub> | — |
-| [CSS filter · 8 px](filter-results.json) | 403.3<br><sub>5.66×</sub> | 71.3<br><sub>1×</sub> | — |
-| [AVIF · quality 80](codec-node.json) | 21.8<br><sub>0.71×</sub> | 30.9<br><sub>1×</sub> | — |
-| [WebP · quality 80](codec-node.json) | 151.5<br><sub>2.19×</sub> | 69.3<br><sub>1×</sub> | — |
-| [AVIF · quality 100](codec-node.json) | 15.9<br><sub>0.71×</sub> | 22.3<br><sub>1×</sub> | — |
-| [WebP · quality 100](codec-node.json) | 298.9<br><sub>3.33×</sub> | 89.8<br><sub>1×</sub> | — |
-| [Export · JPEG 92](export-results.json) | 321.2<br><sub>3.33×</sub> | 96.3<br><sub>1×</sub> | 239.1<br><sub>2.48×</sub> |
-| [Export · JPEG 100](export-results.json) | 213<br><sub>3.94×</sub> | 54.1<br><sub>1×</sub> | 207.2<br><sub>3.83×</sub> |
-| [Export · WebP 100](export-results.json) | 163.2<br><sub>3.28×</sub> | 49.8<br><sub>1×</sub> | — |
-| [Export · GIF](export-results.json) | 94.6<br><sub>5.99×</sub> | 15.8<br><sub>1×</sub> | — |
-| [Export · Default PNG](export-results.json) | 105.3<br><sub>3.39×</sub> | 31.1<br><sub>1×</sub> | 39.1<br><sub>1.26×</sub> |
-| [Export · PNG 1](export-results.json) | 382.8<br><sub>3.03×</sub> | 126.3<br><sub>1×</sub> | 126.6<br><sub>1.00×</sub> |
+| [Report chart](jobs.json) | 100<br><sub>6.26×</sub> | 16<br><sub>1×</sub> | 17.5<br><sub>1.09×</sub> |
+| [Watermark](jobs.json) | 83.9<br><sub>6.84×</sub> | 12.3<br><sub>1×</sub> | 15.6<br><sub>1.27×</sub> |
+| [Thumbnail](jobs.json) | 193.8<br><sub>5.31×</sub> | 36.5<br><sub>1×</sub> | 29.3<br><sub>0.80×</sub> |
+| [Report chart · JPEG](jobs-jpeg.json) | 84.4<br><sub>1.92×</sub> | 44<br><sub>1×</sub> | 66.2<br><sub>1.50×</sub> |
+| [Watermark · JPEG](jobs-jpeg.json) | 100<br><sub>3.64×</sub> | 27.4<br><sub>1×</sub> | 57.7<br><sub>2.10×</sub> |
+| [Thumbnail · JPEG](jobs-jpeg.json) | 225.1<br><sub>4.51×</sub> | 49.9<br><sub>1×</sub> | 38<br><sub>0.76×</sub> |
+| [Report chart · WebP](jobs-webp.json) | 39.9<br><sub>3.13×</sub> | 12.8<br><sub>1×</sub> | — |
+| [Watermark · WebP](jobs-webp.json) | 44.4<br><sub>3.84×</sub> | 11.6<br><sub>1×</sub> | — |
+| [Thumbnail · WebP](jobs-webp.json) | 157<br><sub>4.82×</sub> | 32.6<br><sub>1×</sub> | — |
+| [Report chart · AVIF](jobs-avif.json) | 4.9<br><sub>1.18×</sub> | 4.1<br><sub>1×</sub> | — |
+| [Watermark · AVIF](jobs-avif.json) | 4.7<br><sub>1.16×</sub> | 4<br><sub>1×</sub> | — |
+| [Thumbnail · AVIF](jobs-avif.json) | 20.5<br><sub>1.37×</sub> | 15<br><sub>1×</sub> | — |
+| [Profile card · PNG 6](node-profile-results.json) | 188<br><sub>6.06×</sub> | 31<br><sub>1×</sub> | 37<br><sub>1.19×</sub> |
+| [Profile card · PNG 1](node-profile-results.json) | 305<br><sub>2.58×</sub> | 118<br><sub>1×</sub> | 100<br><sub>0.85×</sub> |
+| [Async profile · PNG 6](async-profile-results.json) | 114<br><sub>4.56×</sub> | 25<br><sub>1×</sub> | 29<br><sub>1.16×</sub> |
+| [Async profile · PNG 1](async-profile-results.json) | 161<br><sub>1.99×</sub> | 81<br><sub>1×</sub> | 65<br><sub>0.80×</sub> |
+| [RGBA read + write](rgba.json) | 776.7<br><sub>2.02×</sub> | 383.6<br><sub>1×</sub> | 373.9<br><sub>0.97×</sub> |
+| [Horizontal gradient](paint-results.json) | 986<br><sub>5.03×</sub> | 196<br><sub>1×</sub> | 306<br><sub>1.56×</sub> |
+| [Vertical gradient](paint-results.json) | 1,811<br><sub>5.52×</sub> | 328<br><sub>1×</sub> | 321<br><sub>0.98×</sub> |
+| [Diagonal gradient](paint-results.json) | 251<br><sub>2.54×</sub> | 99<br><sub>1×</sub> | 142<br><sub>1.43×</sub> |
+| [Radial gradient](paint-results.json) | 259<br><sub>2.67×</sub> | 97<br><sub>1×</sub> | 99<br><sub>1.02×</sub> |
+| [Conic gradient](paint-results.json) | 266<br><sub>2.31×</sub> | 115<br><sub>1×</sub> | — |
+| [Path fill](paint-results.json) | 395<br><sub>2.52×</sub> | 157<br><sub>1×</sub> | 179<br><sub>1.14×</sub> |
+| [Dashed stroke](paint-results.json) | 1,053<br><sub>2.85×</sub> | 369<br><sub>1×</sub> | 249<br><sub>0.67×</sub> |
+| [Fill + stroke](paint-results.json) | 330<br><sub>2.26×</sub> | 146<br><sub>1×</sub> | 165<br><sub>1.13×</sub> |
+| [Shadow · 0 px](shadow-results.json) | 2,434.3<br><sub>2.61×</sub> | 931.5<br><sub>1×</sub> | 755.9<br><sub>0.81×</sub> |
+| [Shadow · 4 px](shadow-results.json) | 1,202.5<br><sub>1.92×</sub> | 626.3<br><sub>1×</sub> | 286<br><sub>0.46×</sub> |
+| [Shadow · 20 px](shadow-results.json) | 866.1<br><sub>1.70×</sub> | 509.2<br><sub>1×</sub> | 165.8<br><sub>0.33×</sub> |
+| [CSS filter · 0 px](filter-results.json) | 1,075.1<br><sub>5.41×</sub> | 198.7<br><sub>1×</sub> | — |
+| [CSS filter · 2 px](filter-results.json) | 627.1<br><sub>7.00×</sub> | 89.6<br><sub>1×</sub> | — |
+| [CSS filter · 8 px](filter-results.json) | 446.3<br><sub>6.10×</sub> | 73.2<br><sub>1×</sub> | — |
+| [AVIF · quality 80](codec-node.json) | 34.5<br><sub>1.07×</sub> | 32.2<br><sub>1×</sub> | — |
+| [WebP · quality 80](codec-node.json) | 230.5<br><sub>3.44×</sub> | 67<br><sub>1×</sub> | — |
+| [AVIF · quality 100](codec-node.json) | 21.1<br><sub>0.92×</sub> | 23.1<br><sub>1×</sub> | — |
+| [WebP · quality 100](codec-node.json) | 320.8<br><sub>3.44×</sub> | 93.2<br><sub>1×</sub> | — |
+| [Export · JPEG 92](export-results.json) | 327.7<br><sub>3.40×</sub> | 96.5<br><sub>1×</sub> | 238.3<br><sub>2.47×</sub> |
+| [Export · JPEG 100](export-results.json) | 178.3<br><sub>3.40×</sub> | 52.5<br><sub>1×</sub> | 208.8<br><sub>3.98×</sub> |
+| [Export · WebP 100](export-results.json) | 158<br><sub>3.05×</sub> | 51.8<br><sub>1×</sub> | — |
+| [Export · GIF](export-results.json) | 95.7<br><sub>6.06×</sub> | 15.8<br><sub>1×</sub> | — |
+| [Export · Default PNG](export-results.json) | 219.4<br><sub>6.90×</sub> | 31.8<br><sub>1×</sub> | 40.8<br><sub>1.28×</sub> |
+| [Export · PNG 1](export-results.json) | 368.5<br><sub>3.18×</sub> | 116<br><sub>1×</sub> | 123<br><sub>1.06×</sub> |

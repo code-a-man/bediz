@@ -3,8 +3,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { nativeTarget } from '../../packages/bediz/src/native/target.ts'
 
-const binding = createRequire(import.meta.url)(process.argv[2] ?? `../../packages/bediz/dist/bediz.${process.platform}-${process.arch}.node`)
+const binding = createRequire(import.meta.url)(process.argv[2] ?? `../../packages/bediz/dist/bediz.${nativeTarget()}.node`)
 const base = 'others/napi-rs-canvas/__test__/fonts/'
 const paths = [
   'assets/SpaceGrotesk-Bold.ttf',

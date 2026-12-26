@@ -1,6 +1,13 @@
-# Bediz benchmarks
+# Bediz 0.0.2 benchmarks
 
-We ran 41 raster workloads and three SVG export cases on each host using the same [Bediz 0.0.1 archive](#measured-build). Each chart shows median throughput relative to `@napi-rs/canvas` (1×). The bars scale independently within each row. We calculate ratios before rounding.
+We measured 41 raster workloads on each host. Bediz had higher median throughput than `@napi-rs/canvas` in 81 of 82 comparisons. The measured ranges overlapped in 4 comparisons.
+
+| Host | Faster than napi-rs | All 41 vs napi-rs | PNG scenarios vs napi-rs | Faster than canvas |
+| --- | ---: | ---: | ---: | ---: |
+| Apple M4 | 41/41 | 3.10× | 5.01× | 24/25 |
+| Hetzner Linux x64 | 40/41 | 3.11× | 5.75× | 24/25 |
+
+The ratios are geometric means of per-workload median rates. The PNG subset includes report charts, watermarks, thumbnails and synchronous and asynchronous profile cards at compression level 6. Each chart uses napi-rs as 1× and scales bars independently within each row. SVG export and AVIF decoding are measured separately.
 
 [Drawing and export](#operation-benchmarks) · [Real-world scenarios](#scenario-benchmarks) · [CPU and memory](#reading-resource-measurements) · [Reproduce the measurements](#reproduce-the-measurements)
 
@@ -13,15 +20,22 @@ We ran 41 raster workloads and three SVG export cases on each host using the sam
 
 Node.js 24.15.0, Blood 0.0.22, CPU rendering, one request in flight. We ran the packages in separate processes and rotated their order. No GPU, CPU pinning or clock pinning. A library can use internal threads. The Hetzner VM shares hardware, so small changes between runs can reflect host load.
 
-| Host | OS and architecture | Cairo / Pango | libavif / libwebp |
-| --- | --- | --- | --- |
-| Apple M4 | macOS 27.3 arm64 | 1.18.6 / 1.59.0 | 1.4.2 / 1.6.0 |
-| Hetzner, 2 vCPUs, Intel Xeon Skylake | Ubuntu 24.04 x64 | 1.16.0 / 1.48.0 | 1.0.4 / 1.3.2 |
+| Host | OS and architecture | Cairo / Pango |
+| --- | --- | --- |
+| Apple M4 | macOS 27.3 arm64 | 1.18.6 / 1.59.0 |
+| Hetzner, 2 vCPUs, Intel Xeon Skylake | Ubuntu 24.04 x64 | 1.16.0 / 1.48.0 |
 
-We benchmarked Bediz 0.0.1 before adding the npm scope [`@code-a-man/bediz`](https://www.npmjs.com/package/@code-a-man/bediz/v/0.0.1). Only the name in `package.json` and the package README changed. The other 137 files, including both native modules and all JavaScript, match byte for byte.
+We measured the 0.0.2 release candidate on 26 December 2026 (UTC). After updating ImageData storage, we reran RGBA read and write, codec quality and image export with the packaged build on both hosts. The remaining measurements are from the preceding run with the same native modules. The Linux x64 build targets x86-64-v3 and links against glibc on Debian 12. Bediz links libavif 1.4.2 and libaom 3.15.3 statically.
 
-- Measured archive SHA-256 `214fa96e2cdadda1a4b7be91f953ddf4d11409e01c12fc411acb2f9bcc3ea774`
-- Published archive SHA-256 `31c79ea1ea3d84fed0f5b8e2d9280e747378b7fa2336b48b06fb7f20ad0cb01a`
+<details>
+<summary>SHA-256 of the measured native modules</summary>
+
+```text
+7dbf115cd3bf6d8d8c2b86f01b0e30af6b3348df4a4d0e8c9ac1379451f7dc47  bediz.darwin-arm64.node
+a6aebcb59286e41e97b73f83268e650b94d0d6849e80cfdde67b9d963761cd9c  bediz.linux-x64.node
+```
+
+</details>
 
 We installed [`@napi-rs/canvas` 1.2.1](https://github.com/Brooooooklyn/canvas/tree/040880ce4d72e7353319657d816536878fd478f8) and [`canvas` 3.2.5](https://github.com/Automattic/node-canvas/tree/bac0df616a4f55d7c6509406d2de7edefcb1eb82) from npm. The source links refer to their release commits. The [compatibility tests](COMPATIBILITY.md#upstream-results) use a separate upstream revision.
 
@@ -59,12 +73,12 @@ The [SVG harness](bench/documents/svg-export.mjs) measures document creation and
 
 | Host | Workload | Bediz SVG/s | @napi-rs/canvas SVG/s | Relative rate |
 | --- | --- | ---: | ---: | ---: |
-| [Apple M4](docs/benchmarks/m4/svg-export.json) | Geometry | 89,645 | 10,587.5 | 8.47× |
-| [Apple M4](docs/benchmarks/m4/svg-export.json) | Pattern | 25,531 | 7,092 | 3.60× |
-| [Apple M4](docs/benchmarks/m4/svg-export.json) | Image crops | 3,045 | 353.5 | 8.61× |
-| [Linux x64](docs/benchmarks/linux/svg-export.json) | Geometry | 15,068 | 1,447 | 10.41× |
-| [Linux x64](docs/benchmarks/linux/svg-export.json) | Pattern | 4,657.5 | 1,247 | 3.73× |
-| [Linux x64](docs/benchmarks/linux/svg-export.json) | Image crops | 639.5 | 76 | 8.41× |
+| [Apple M4](docs/benchmarks/m4/svg-export.json) | Geometry | 77,994 | 9,721.5 | 8.02× |
+| [Apple M4](docs/benchmarks/m4/svg-export.json) | Pattern | 23,238.5 | 6,910 | 3.36× |
+| [Apple M4](docs/benchmarks/m4/svg-export.json) | Image crops | 3,249 | 311.5 | 10.43× |
+| [Hetzner Linux x64](docs/benchmarks/linux/svg-export.json) | Geometry | 13,519.5 | 1,405 | 9.62× |
+| [Hetzner Linux x64](docs/benchmarks/linux/svg-export.json) | Pattern | 4,792.5 | 1,107 | 4.33× |
+| [Hetzner Linux x64](docs/benchmarks/linux/svg-export.json) | Image crops | 718.5 | 79 | 9.09× |
 
 ## Scenario benchmarks
 
@@ -84,6 +98,8 @@ The latter two jobs use a shared input generated by napi-rs on each host. For PN
 
 ### JPEG, WebP and AVIF
 
+On Linux, Bediz processed the three WebP jobs at 3.13–4.82× the napi-rs rate. Its files were 18–34% larger and had higher mean absolute RGB error at quality 85. The [Linux CSV](docs/benchmarks/linux/metrics.csv) lists both measurements.
+
 ![Apple M4 JPEG, WebP and AVIF throughput](docs/assets/formats.svg)
 
 ![Linux x64 JPEG, WebP and AVIF throughput](docs/assets/formats-linux.svg)
@@ -93,6 +109,17 @@ The same three jobs run at quality 85 for all three formats. AVIF uses 4:4:4 chr
 After timing, napi-rs decodes each output. We check dimensions and opacity, then compare RGB against **the same package’s PNG** to isolate compression error from differences in fonts and rasterization. The CSV columns `mae` and `psnr` report mean absolute error on a 0–255 scale and peak signal-to-noise ratio in dB for these nine jobs. Equal quality settings can produce different file sizes and errors.
 
 [Apple M4 JPEG](docs/benchmarks/m4/jobs-jpeg.json) · [Apple M4 WebP](docs/benchmarks/m4/jobs-webp.json) · [Apple M4 AVIF](docs/benchmarks/m4/jobs-avif.json) · [Linux JPEG](docs/benchmarks/linux/jobs-jpeg.json) · [Linux WebP](docs/benchmarks/linux/jobs-webp.json) · [Linux AVIF](docs/benchmarks/linux/jobs-avif.json)
+
+### AVIF decoding
+
+The [decoder harness](bench/image/avif-decode.mjs) checks 320 pixel comparisons across both encoders on each host. All passed. For timing, both readers decode the same 320 × 240 napi-rs image and draw it on a fresh canvas. Each of six rounds uses six warmups and 75 timed frames.
+
+| Host | Chroma | Bediz images/s | @napi-rs/canvas images/s | Relative rate |
+| --- | --- | ---: | ---: | ---: |
+| [Apple M4](docs/benchmarks/m4/avif-decode.json) | 4:4:4 | 397.1 | 405.9 | 0.98× |
+| [Apple M4](docs/benchmarks/m4/avif-decode.json) | 4:2:0 | 484.6 | 476.1 | 1.02× |
+| [Hetzner Linux x64](docs/benchmarks/linux/avif-decode.json) | 4:4:4 | 74.4 | 67.7 | 1.10× |
+| [Hetzner Linux x64](docs/benchmarks/linux/avif-decode.json) | 4:2:0 | 81.1 | 72.5 | 1.12× |
 
 ### Profile card
 
@@ -106,12 +133,12 @@ For each workload we compare the median CPU time and peak resident memory (RSS) 
 
 | Host | Reference | Lower CPU time | Lower peak RSS | Equal peak RSS | Higher peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Apple M4 | @napi-rs/canvas | 40/41 | 41/41 | 0 | 0 |
-| Apple M4 | canvas | 23/25 | 22/25 | 0 | 3 |
-| Linux x64 | @napi-rs/canvas | 39/41 | 32/41 | 3 | 6 |
-| Linux x64 | canvas | 24/25 | 16/25 | 3 | 6 |
+| Apple M4 | @napi-rs/canvas | 41/41 | 41/41 | 0 | 0 |
+| Apple M4 | canvas | 23/25 | 24/25 | 0 | 1 |
+| Hetzner Linux x64 | @napi-rs/canvas | 40/41 | 34/41 | 5 | 2 |
+| Hetzner Linux x64 | canvas | 24/25 | 14/25 | 4 | 7 |
 
-For the Linux PNG thumbnail, Bediz used 10.31 ms of CPU time per image and peaked at 177.9 MiB. The same job with napi-rs used 25.77 ms per image and peaked at 150.7 MiB. These are process peaks, including Node.js and the loaded libraries. CPU time measures work across threads. Elapsed time and CPU utilization are separate metrics.
+For a Linux PNG thumbnail, Bediz used 5.31 ms of CPU time per image and peaked at 91.0 MiB. The same job with napi-rs used 28.31 ms per image and peaked at 150.2 MiB.
 
 [Apple M4 resource data](docs/benchmarks/m4/metrics.csv) · [Linux resource data](docs/benchmarks/linux/metrics.csv)
 
@@ -123,29 +150,14 @@ The CSV files report median values per metric. The minimum and maximum rates sho
 
 ## Reproduce the measurements
 
-Follow the [build guide](docs/build.md) and run `npm ci` in the repository root for a development run. To reproduce the published comparison, copy `assets/` and `bench/` to a fresh directory outside this checkout and run `npm init -y` there. Install the [published build](#measured-build) under the local alias `bediz` used by the benchmark scripts.
+Follow the [Node build guide](docs/build.md#node-package). Run the following commands from the repository root using Node.js 24.15.0. The profile harness requires `/usr/bin/time`. If npm skipped the Cairo install script, run `npm rebuild canvas --ignore-scripts=false` after installing dependencies.
 
 ```sh
-npm install bediz@npm:@code-a-man/bediz@0.0.1 @napi-rs/canvas@1.2.1 canvas@3.2.5 pngjs@7.0.0 opentype.js@1.3.4 @resvg/resvg-js@2.6.2
+npm ci
+npm run bench
+node bench/image/avif-decode.mjs
 ```
 
-Check that all three native modules load before timing. If npm skipped the canvas install script, run `npm rebuild canvas --ignore-scripts=false` in the benchmark directory. The profile harness also needs `/usr/bin/time`. Run these commands in order. JPEG, WebP and AVIF jobs use the source and reference PNGs from the first command. The asynchronous profile test reads PNGs from the synchronous run.
+The [runner](bench/run.mjs) executes the raster and SVG workloads sequentially. It generates shared PNG inputs before encoding other formats, then checks the asynchronous profile output against the synchronous run.
 
-```sh
-node bench/jobs.mjs
-node bench/jobs.mjs jpeg
-node bench/jobs.mjs webp
-node bench/jobs.mjs avif
-node bench/prepare.mjs
-node bench/profile.mjs --node
-node bench/profile.mjs --async
-node bench/rgba.mjs
-node bench/paint.mjs
-node bench/shadow.mjs
-node bench/shadow.mjs --filter
-node bench/codec-node.mjs
-node bench/image/export.mjs
-node bench/documents/svg-export.mjs
-```
-
-Runs write JSON and samples to `out/`. For each host, copy the twelve raster result files and `svg-export.json` to `docs/benchmarks/m4/` or `docs/benchmarks/linux/` and the gallery samples into its `outputs/` directory. From the repository root, run [`node bench/chart.mjs`](bench/chart.mjs) to rebuild both rate tables, CSV files and all six charts. Update the archive digest and resource counts from the same run.
+Results and samples go to `out/`. To refresh the published tables, replace the twelve raster JSON files, `svg-export.json`, `avif-decode.json` and the corresponding gallery samples in each host directory. Run `npm run bench:charts` to regenerate the two rate tables, CSV files and six charts. Update the summaries and module hashes above from the same runs.

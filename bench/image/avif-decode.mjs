@@ -44,10 +44,12 @@ if(process.argv[2]==='--run') {
   let checks=0
   for(const [w,h] of [[1,1],[1,5],[3,1],[3,2],[2,3],[5,3],[9,8],[16,17],[31,19],[32,32]]) {
     for(const opaque of [true,false]) for(const chroma of [0,1,2,3]) for(const quality of [80,100]) {
-      const bytes=encode(napi,w,h,chroma,quality,opaque)
-      const a=await draw(napi,bytes,w,h), b=await draw(bediz,bytes,w,h)
-      assert(a.equals(b),JSON.stringify({w,h,opaque,chroma,quality}))
-      checks++
+      for(const [encoder,api] of Object.entries({napi,bediz})) {
+        const bytes=encode(api,w,h,chroma,quality,opaque)
+        const a=await draw(napi,bytes,w,h), b=await draw(bediz,bytes,w,h)
+        assert(a.equals(b),JSON.stringify({encoder,w,h,opaque,chroma,quality}))
+        checks++
+      }
     }
   }
   const order=Object.keys(engines), results={}, summary={}
@@ -79,8 +81,8 @@ if(process.argv[2]==='--run') {
     const v=rows.map(row=>row[field]).sort((a,b)=>a-b)
     summary[key][field]=+((v[rounds/2-1]+v[rounds/2])/2).toFixed(4)
   }
-  console.log(checks,'pixel comparisons passed')
+  console.log(checks,'pixel comparisons passed across both encoders')
   console.table(summary)
   mkdirSync('out',{recursive:true})
-  writeFileSync('out/avif-decode.json',JSON.stringify({width,height,frames,warmup,rounds,checks,summary,results},null,2))
+  writeFileSync('out/avif-decode.json',JSON.stringify({width,height,frames,warmup,rounds,checks,inputEncoder:'napi',summary,results},null,2))
 }

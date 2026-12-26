@@ -1,12 +1,12 @@
 <img src="docs/assets/bediz.svg" width="100%" alt="Bediz — A high-performance 2D graphics engine written in Blood.">
 
-Bediz is a CPU renderer written in [Blood](https://blood-lang.org/). Use the Canvas API in Node.js to turn paths, text and images into PNGs.
+Bediz is a 2D graphics engine written in [Blood](https://blood-lang.org/). Render charts, thumbnails and profile cards to PNG with the Canvas API in Node.js. Drawing runs on the CPU.
 
-[Node.js API](packages/bediz/README.md) · [Examples](docs/examples.md) · [Build from source](docs/build.md) · [Compatibility](COMPATIBILITY.md) · [Benchmarks](BENCHMARK.md)
+[Node.js API](packages/bediz/README.md) · [Examples](docs/examples.md) · [Build from source](docs/build.md) · [Compatibility](COMPATIBILITY.md) · [Benchmarks](BENCHMARK.md) · [Changelog](CHANGELOG.md)
 
 ## Quick start
 
-Use Node.js 24+ on Apple Silicon or Linux x64. Install the [system libraries](packages/bediz/README.md#installation) first.
+Use Node.js 18 or later on a [supported platform](packages/bediz/README.md#installation). Linux x64 requires x86-64-v3.
 
 ```sh
 npm install @code-a-man/bediz
@@ -26,9 +26,11 @@ ctx.fillText('Bediz', 32, 80)
 await writeFile('bediz.png', await canvas.encode('png'))
 ```
 
+Already using `@napi-rs/canvas`? Start by [changing the import](packages/bediz/README.md#use-an-existing-renderer) and check text layout and image output with your own fixtures.
+
 ## Drawing and PNG output
 
-Median throughput on Apple M4 with Node.js 24.15.0 and [Bediz 0.0.1](BENCHMARK.md#measured-build). Each row uses `@napi-rs/canvas` as the 1× baseline.
+On Apple M4, [Bediz 0.0.2](BENCHMARK.md#measured-build) encoded **873 PNGs/s** at default settings, compared with **125 PNGs/s** for `@napi-rs/canvas` 1.2.1. The test includes importing the same RGBA image into a fresh canvas for each export.
 
 ![Drawing and PNG operations per second](docs/assets/throughput.svg)
 

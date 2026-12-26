@@ -1,6 +1,6 @@
 # Node.js examples
 
-Run these ES modules with Node.js 24+ after [installing Bediz](../packages/bediz/README.md). See the [Node.js guide](../packages/bediz/README.md) for fonts and buffer output.
+Run these ES modules with Node.js 18+ after [installing Bediz](../packages/bediz/README.md). See the [Node.js guide](../packages/bediz/README.md) for fonts and buffer output.
 
 ## Draw an SVG wave
 

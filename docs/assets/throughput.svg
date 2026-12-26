@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 684" width="1200" height="684" role="img" aria-labelledby="title desc">
   <title id="title">CPU throughput on Apple M4, in operations per second</title>
-  <desc id="desc">Bars follow column order and scale independently per row. RGBA read + write, Bediz 6,512.1 (2.32×), @napi-rs/canvas 2,805.9 (1×), canvas 2,547.1 (0.91×). Vertical gradient, Bediz 7,786 (6.81×), @napi-rs/canvas 1,144 (1×), canvas 1,124 (0.98×). Conic gradient, Bediz 828 (2.39×), @napi-rs/canvas 346 (1×), canvas n/a. Fill + stroke, Bediz 1,055 (2.16×), @napi-rs/canvas 489 (1×), canvas 500 (1.02×). Shadow · 4 px, Bediz 6,158.7 (2.11×), @napi-rs/canvas 2,923 (1×), canvas 853.7 (0.29×). CSS filter · 2 px, Bediz 2,946.2 (20.43×), @napi-rs/canvas 144.2 (1×), canvas n/a. Export · Default PNG, Bediz 317.7 (2.44×), @napi-rs/canvas 130 (1×), canvas 106.4 (0.82×). Export · PNG 1, Bediz 2,057.9 (3.22×), @napi-rs/canvas 639.5 (1×), canvas 421 (0.66×).</desc>
+  <desc id="desc">Bars follow column order and scale independently per row. RGBA read + write, Bediz 6,785.3 (2.42×), @napi-rs/canvas 2,807.1 (1×), canvas 2,788 (0.99×). Vertical gradient, Bediz 7,201 (6.44×), @napi-rs/canvas 1,118 (1×), canvas 1,056 (0.94×). Conic gradient, Bediz 809 (2.39×), @napi-rs/canvas 338 (1×), canvas n/a. Fill + stroke, Bediz 1,048 (2.13×), @napi-rs/canvas 492 (1×), canvas 509 (1.03×). Shadow · 4 px, Bediz 5,592.5 (2.09×), @napi-rs/canvas 2,682.1 (1×), canvas 902.3 (0.34×). CSS filter · 2 px, Bediz 2,958.5 (20.74×), @napi-rs/canvas 142.6 (1×), canvas n/a. Export · Default PNG, Bediz 872.6 (6.96×), @napi-rs/canvas 125.4 (1×), canvas 100 (0.80×). Export · PNG 1, Bediz 2,085.2 (3.20×), @napi-rs/canvas 652.2 (1×), canvas 418.8 (0.64×).</desc>
   <defs>
     <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse">
       <path d="M-1 1L1-1M0 7L7 0M6 8L8 6" stroke="#eeeaea" stroke-width="2"/>
@@ -20,29 +20,29 @@
   <g transform="translate(0 111)">
     <text x="36" y="7">RGBA read + write</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="132.3" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="120.1" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="127.0" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="126.1" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">6,512.1</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">2.32×</text>
-      <text x="1005" y="-3" fill="#eae7e7">2,805.9</text>
+      <text x="771" y="-3" fill="#ff5268">6,785.3</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.42×</text>
+      <text x="1005" y="-3" fill="#eae7e7">2,807.1</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">2,547.1</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.91×</text>
+      <text x="1164" y="-3" fill="#eae7e7">2,788</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.99×</text>
     </g>
   </g>
   <g transform="translate(0 177)">
     <text x="36" y="7">Vertical gradient</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="45.1" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="44.3" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="47.7" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="45.0" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">7,786</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">6.81×</text>
-      <text x="1005" y="-3" fill="#eae7e7">1,144</text>
+      <text x="771" y="-3" fill="#ff5268">7,201</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">6.44×</text>
+      <text x="1005" y="-3" fill="#eae7e7">1,118</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">1,124</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.98×</text>
+      <text x="1164" y="-3" fill="#eae7e7">1,056</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.94×</text>
     </g>
   </g>
   <g transform="translate(0 243)">
@@ -51,9 +51,9 @@
     <rect x="339" y="-6" width="128.3" height="10" fill="url(#hatch)"/>
 
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">828</text>
+      <text x="771" y="-3" fill="#ff5268">809</text>
       <text x="771" y="21" font-size="18" fill="#ff8794">2.39×</text>
-      <text x="1005" y="-3" fill="#eae7e7">346</text>
+      <text x="1005" y="-3" fill="#eae7e7">338</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
       <text x="1164" y="7" fill="#b9b4b5">n/a</text>
     </g>
@@ -61,40 +61,40 @@
   <g transform="translate(0 309)">
     <text x="36" y="7">Fill + stroke</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="142.3" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="145.5" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="144.1" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="149.1" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">1,055</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">2.16×</text>
-      <text x="1005" y="-3" fill="#eae7e7">489</text>
+      <text x="771" y="-3" fill="#ff5268">1,048</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.13×</text>
+      <text x="1005" y="-3" fill="#eae7e7">492</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">500</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.02×</text>
+      <text x="1164" y="-3" fill="#eae7e7">509</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.03×</text>
     </g>
   </g>
   <g transform="translate(0 375)">
     <text x="36" y="7">Shadow · 4 px</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="145.7" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="42.6" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="147.2" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="49.5" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">6,158.7</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">2.11×</text>
-      <text x="1005" y="-3" fill="#eae7e7">2,923</text>
+      <text x="771" y="-3" fill="#ff5268">5,592.5</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.09×</text>
+      <text x="1005" y="-3" fill="#eae7e7">2,682.1</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">853.7</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.29×</text>
+      <text x="1164" y="-3" fill="#eae7e7">902.3</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.34×</text>
     </g>
   </g>
   <g transform="translate(0 441)">
     <text x="36" y="7">CSS filter · 2 px</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="15.0" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="-6" width="14.8" height="10" fill="url(#hatch)"/>
 
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">2,946.2</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">20.43×</text>
-      <text x="1005" y="-3" fill="#eae7e7">144.2</text>
+      <text x="771" y="-3" fill="#ff5268">2,958.5</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">20.74×</text>
+      <text x="1005" y="-3" fill="#eae7e7">142.6</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
       <text x="1164" y="7" fill="#b9b4b5">n/a</text>
     </g>
@@ -102,29 +102,29 @@
   <g transform="translate(0 507)">
     <text x="36" y="7">Export · Default PNG</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="125.6" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="102.8" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="44.1" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="35.2" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">317.7</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">2.44×</text>
-      <text x="1005" y="-3" fill="#eae7e7">130</text>
+      <text x="771" y="-3" fill="#ff5268">872.6</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">6.96×</text>
+      <text x="1005" y="-3" fill="#eae7e7">125.4</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">106.4</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.82×</text>
+      <text x="1164" y="-3" fill="#eae7e7">100</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.80×</text>
     </g>
   </g>
   <g transform="translate(0 573)">
     <text x="36" y="7">Export · PNG 1</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="95.4" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="62.8" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="96.0" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="61.7" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">2,057.9</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">3.22×</text>
-      <text x="1005" y="-3" fill="#eae7e7">639.5</text>
+      <text x="771" y="-3" fill="#ff5268">2,085.2</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">3.20×</text>
+      <text x="1005" y="-3" fill="#eae7e7">652.2</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">421</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.66×</text>
+      <text x="1164" y="-3" fill="#eae7e7">418.8</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.64×</text>
     </g>
   </g>
     <g font-size="19" fill="#b9b4b5">

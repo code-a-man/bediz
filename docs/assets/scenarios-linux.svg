@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 486" width="1200" height="486" role="img" aria-labelledby="title desc">
   <title id="title">CPU throughput on Hetzner Linux x64, in images per second</title>
-  <desc id="desc">Bars follow column order and scale independently per row. Report chart, Bediz 43.7 (2.72×), @napi-rs/canvas 16.1 (1×), canvas 17.9 (1.11×). Watermark, Bediz 46.7 (3.64×), @napi-rs/canvas 12.8 (1×), canvas 17 (1.32×). Thumbnail, Bediz 105.5 (2.63×), @napi-rs/canvas 40.1 (1×), canvas 28.9 (0.72×). Profile card · PNG 6, Bediz 101 (3.26×), @napi-rs/canvas 31 (1×), canvas 38 (1.23×). Profile card · PNG 1, Bediz 318 (2.69×), @napi-rs/canvas 118 (1×), canvas 98 (0.83×).</desc>
+  <desc id="desc">Bars follow column order and scale independently per row. Report chart, Bediz 100 (6.26×), @napi-rs/canvas 16 (1×), canvas 17.5 (1.09×). Watermark, Bediz 83.9 (6.84×), @napi-rs/canvas 12.3 (1×), canvas 15.6 (1.27×). Thumbnail, Bediz 193.8 (5.31×), @napi-rs/canvas 36.5 (1×), canvas 29.3 (0.80×). Profile card · PNG 6, Bediz 188 (6.06×), @napi-rs/canvas 31 (1×), canvas 37 (1.19×). Profile card · PNG 1, Bediz 305 (2.58×), @napi-rs/canvas 118 (1×), canvas 100 (0.85×).</desc>
   <defs>
     <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse">
       <path d="M-1 1L1-1M0 7L7 0M6 8L8 6" stroke="#eeeaea" stroke-width="2"/>
@@ -20,71 +20,71 @@
   <g transform="translate(0 111)">
     <text x="36" y="7">Report chart</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="113.1" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="125.4" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="49.1" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="53.7" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">43.7</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">2.72×</text>
-      <text x="1005" y="-3" fill="#eae7e7">16.1</text>
+      <text x="771" y="-3" fill="#ff5268">100</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">6.26×</text>
+      <text x="1005" y="-3" fill="#eae7e7">16</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">17.9</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.11×</text>
+      <text x="1164" y="-3" fill="#eae7e7">17.5</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.09×</text>
     </g>
   </g>
   <g transform="translate(0 177)">
     <text x="36" y="7">Watermark</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="84.4" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="111.7" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="44.9" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="56.9" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">46.7</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">3.64×</text>
-      <text x="1005" y="-3" fill="#eae7e7">12.8</text>
+      <text x="771" y="-3" fill="#ff5268">83.9</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">6.84×</text>
+      <text x="1005" y="-3" fill="#eae7e7">12.3</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">17</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.32×</text>
+      <text x="1164" y="-3" fill="#eae7e7">15.6</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.27×</text>
     </g>
   </g>
   <g transform="translate(0 243)">
     <text x="36" y="7">Thumbnail</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="116.8" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="84.2" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="57.8" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="46.5" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">105.5</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">2.63×</text>
-      <text x="1005" y="-3" fill="#eae7e7">40.1</text>
+      <text x="771" y="-3" fill="#ff5268">193.8</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">5.31×</text>
+      <text x="1005" y="-3" fill="#eae7e7">36.5</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">28.9</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.72×</text>
+      <text x="1164" y="-3" fill="#eae7e7">29.3</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.80×</text>
     </g>
   </g>
   <g transform="translate(0 309)">
     <text x="36" y="7">Profile card · PNG 6</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="94.2" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="115.5" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="50.6" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="60.4" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">101</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">3.26×</text>
+      <text x="771" y="-3" fill="#ff5268">188</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">6.06×</text>
       <text x="1005" y="-3" fill="#eae7e7">31</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">38</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.23×</text>
+      <text x="1164" y="-3" fill="#eae7e7">37</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">1.19×</text>
     </g>
   </g>
   <g transform="translate(0 375)">
     <text x="36" y="7">Profile card · PNG 1</text>
     <rect x="339" y="-19" width="307.0" height="10" fill="#f02743"/>
-    <rect x="339" y="-6" width="113.9" height="10" fill="url(#hatch)"/>
-    <rect x="339" y="7" width="94.6" height="10" fill="#97979e"/>
+    <rect x="339" y="-6" width="118.8" height="10" fill="url(#hatch)"/>
+    <rect x="339" y="7" width="100.7" height="10" fill="#97979e"/>
     <g text-anchor="end">
-      <text x="771" y="-3" fill="#ff5268">318</text>
-      <text x="771" y="21" font-size="18" fill="#ff8794">2.69×</text>
+      <text x="771" y="-3" fill="#ff5268">305</text>
+      <text x="771" y="21" font-size="18" fill="#ff8794">2.58×</text>
       <text x="1005" y="-3" fill="#eae7e7">118</text>
       <text x="1005" y="21" font-size="18" fill="#b9b4b5">1×</text>
-      <text x="1164" y="-3" fill="#eae7e7">98</text>
-      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.83×</text>
+      <text x="1164" y="-3" fill="#eae7e7">100</text>
+      <text x="1164" y="21" font-size="18" fill="#b9b4b5">0.85×</text>
     </g>
   </g>
     <g font-size="19" fill="#b9b4b5">

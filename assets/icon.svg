@@ -1,4 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Bediz">
-  <rect width="64" height="64" rx="7" fill="#090909"/>
-  <path fill="#ef2340" fill-rule="evenodd" d="M17 8h16q14 0 14 11v4q0 6-6 8 7 2 7 9v5q0 11-14 11H17ZM29 16v11h3q4 0 4-4v-3q0-4-4-4ZM29 35v13h3q4 0 4-4v-5q0-4-4-4Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-64 -56 128 128" fill="#080808" stroke-width="1.33" role="img" aria-label="Bediz">
+  <!-- Keep one ring in three at navigation and favicon sizes. -->
+  <style>
+    @media (max-width: 80px) {
+      svg { stroke-width: 3.6; }
+      .fine { display: none; }
+    }
+    @media (max-width: 24px) {
+      svg { stroke-width: 5.5; }
+    }
+  </style>
+  <g id="back">
+    <ellipse class="fine" ry="13.07" rx="0.52" transform="translate(20.65 29.92) rotate(104.46)" stroke="#4e0402"/>
+    <ellipse class="fine" ry="13.07" rx="0.54" transform="translate(20.11 31.83) rotate(107.5)" stroke="#4e0402"/>
+    <ellipse ry="13.07" rx="1.53" transform="translate(21.11 27.95) rotate(101.51)" stroke="#4f0403"/>
+    <ellipse ry="13.07" rx="1.63" transform="translate(19.47 33.67) rotate(110.63)" stroke="#4f0403"/>
+    <ellipse class="fine" ry="13.07" rx="2.72" transform="translate(18.75 35.43) rotate(113.87)" stroke="#510403"/>
+    <ellipse class="fine" ry="13.07" rx="2.46" transform="translate(21.47 25.91) rotate(98.63)" stroke="#510403"/>
+    <ellipse class="fine" ry="13.07" rx="3.78" transform="translate(17.95 37.1) rotate(117.22)" stroke="#540503"/>
+    <ellipse class="fine" ry="13.07" rx="3.31" transform="translate(21.73 23.83) rotate(95.83)" stroke="#540503"/>
+    <ellipse ry="13.07" rx="4.07" transform="translate(21.9 21.7) rotate(93.1)" stroke="#570503"/>
+    <ellipse ry="13.07" rx="4.79" transform="translate(17.07 38.7) rotate(120.68)" stroke="#570503"/>
+    <ellipse class="fine" ry="13.07" rx="4.75" transform="translate(21.96 19.52) rotate(90.43)" stroke="#5c0503"/>
+    <ellipse class="fine" ry="13.07" rx="5.72" transform="translate(16.12 40.19) rotate(124.27)" stroke="#5c0503"/>
+    <ellipse class="fine" ry="13.07" rx="6.55" transform="translate(15.1 41.6) rotate(127.98)" stroke="#610604"/>
+    <ellipse class="fine" ry="13.07" rx="5.34" transform="translate(21.93 17.32) rotate(87.81)" stroke="#610604"/>
+    <ellipse ry="13.07" rx="7.29" transform="translate(14.01 42.9) rotate(131.84)" stroke="#670704"/>
+    <ellipse ry="13.07" rx="5.85" transform="translate(21.79 15.09) rotate(85.24)" stroke="#670704"/>
+    <ellipse class="fine" ry="13.07" rx="7.92" transform="translate(12.86 44.09) rotate(135.84)" stroke="#6e0805"/>
+    <ellipse class="fine" ry="13.07" rx="6.28" transform="translate(21.55 12.83) rotate(82.71)" stroke="#6e0805"/>
+    <ellipse class="fine" ry="13.07" rx="8.47" transform="translate(11.66 45.18) rotate(139.98)" stroke="#750906"/>
+    <ellipse class="fine" ry="13.07" rx="6.66" transform="translate(21.21 10.57) rotate(80.22)" stroke="#750906"/>
+    <ellipse ry="13.07" rx="8.92" transform="translate(10.41 46.16) rotate(144.26)" stroke="#7d0a06"/>
+    <ellipse ry="13.07" rx="6.97" transform="translate(20.77 8.3) rotate(77.77)" stroke="#7d0a06"/>
+    <ellipse class="fine" ry="13.07" rx="9.3" transform="translate(9.11 47.02) rotate(148.68)" stroke="#860c07"/>
+    <ellipse class="fine" ry="13.07" rx="7.24" transform="translate(20.23 6.02) rotate(75.34)" stroke="#860c07"/>
+    <ellipse class="fine" ry="13.07" rx="7.45" transform="translate(19.58 3.76) rotate(72.94)" stroke="#8f0d08"/>
+    <ellipse class="fine" ry="13.07" rx="9.6" transform="translate(7.77 47.76) rotate(153.24)" stroke="#8f0d08"/>
+    <ellipse ry="13.07" rx="7.63" transform="translate(18.84 1.51) rotate(70.56)" stroke="#990f09"/>
+    <ellipse ry="13.07" rx="9.85" transform="translate(6.41 48.38) rotate(157.92)" stroke="#990f09"/>
+    <ellipse class="fine" ry="13.07" rx="10.03" transform="translate(5.01 48.88) rotate(162.7)" stroke="#a3110b"/>
+    <ellipse class="fine" ry="13.07" rx="7.76" transform="translate(18 -0.72) rotate(68.2)" stroke="#a3110b"/>
+    <ellipse class="fine" ry="13.07" rx="10.17" transform="translate(3.59 49.26) rotate(167.58)" stroke="#ad130c"/>
+    <ellipse class="fine" ry="13.07" rx="7.86" transform="translate(17.07 -2.93) rotate(65.85)" stroke="#ad130c"/>
+    <ellipse ry="13.07" rx="7.93" transform="translate(16.04 -5.1) rotate(63.51)" stroke="#b7160d"/>
+    <ellipse ry="13.07" rx="10.25" transform="translate(2.16 49.51) rotate(172.52)" stroke="#b7160d"/>
+    <ellipse class="fine" ry="13.07" rx="10.3" transform="translate(0.72 49.63) rotate(177.51)" stroke="#c2180f"/>
+    <ellipse class="fine" ry="13.07" rx="7.96" transform="translate(14.92 -7.23) rotate(61.17)" stroke="#c2180f"/>
+  </g>
+  <use href="#back" transform="rotate(120)"/>
+  <use href="#back" transform="rotate(240)"/>
+  <g id="front">
+    <ellipse class="fine" ry="13.07" rx="10.3" transform="translate(-0.72 49.63) rotate(-177.49)" stroke="#cc1b11"/>
+    <ellipse class="fine" ry="13.07" rx="7.96" transform="translate(-14.92 -7.23) rotate(-61.16)" stroke="#cc1b11"/>
+    <ellipse ry="13.07" rx="10.25" transform="translate(-2.16 49.51) rotate(-172.51)" stroke="#d71e12"/>
+    <ellipse ry="13.07" rx="7.93" transform="translate(-16.04 -5.1) rotate(-63.5)" stroke="#d71e12"/>
+    <ellipse class="fine" ry="13.07" rx="10.17" transform="translate(-3.59 49.26) rotate(-167.56)" stroke="#e12114"/>
+    <ellipse class="fine" ry="13.07" rx="7.86" transform="translate(-17.07 -2.93) rotate(-65.84)" stroke="#e12114"/>
+    <ellipse class="fine" ry="13.07" rx="7.76" transform="translate(-18 -0.72) rotate(-68.19)" stroke="#eb2416"/>
+    <ellipse class="fine" ry="13.07" rx="10.03" transform="translate(-5.01 48.88) rotate(-162.69)" stroke="#eb2416"/>
+    <ellipse ry="13.07" rx="9.85" transform="translate(-6.41 48.38) rotate(-157.9)" stroke="#f52718"/>
+    <ellipse ry="13.07" rx="7.63" transform="translate(-18.84 1.51) rotate(-70.55)" stroke="#f52718"/>
+    <ellipse class="fine" ry="13.07" rx="7.45" transform="translate(-19.58 3.76) rotate(-72.93)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="9.6" transform="translate(-7.77 47.76) rotate(-153.22)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="7.24" transform="translate(-20.23 6.02) rotate(-75.33)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="9.3" transform="translate(-9.11 47.02) rotate(-148.67)" stroke="#ff2a1a"/>
+    <ellipse ry="13.07" rx="8.92" transform="translate(-10.41 46.16) rotate(-144.24)" stroke="#ff2a1a"/>
+    <ellipse ry="13.07" rx="6.97" transform="translate(-20.77 8.3) rotate(-77.76)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="8.47" transform="translate(-11.66 45.18) rotate(-139.96)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="6.66" transform="translate(-21.21 10.57) rotate(-80.21)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="7.92" transform="translate(-12.86 44.09) rotate(-135.82)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="6.28" transform="translate(-21.55 12.83) rotate(-82.7)" stroke="#ff2a1a"/>
+    <ellipse ry="13.07" rx="7.29" transform="translate(-14.01 42.9) rotate(-131.83)" stroke="#ff2a1a"/>
+    <ellipse ry="13.07" rx="5.85" transform="translate(-21.79 15.09) rotate(-85.23)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="5.34" transform="translate(-21.93 17.32) rotate(-87.8)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="6.55" transform="translate(-15.1 41.6) rotate(-127.97)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="5.71" transform="translate(-16.12 40.19) rotate(-124.25)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="4.75" transform="translate(-21.96 19.52) rotate(-90.42)" stroke="#ff2a1a"/>
+    <ellipse ry="13.07" rx="4.08" transform="translate(-21.9 21.7) rotate(-93.09)" stroke="#ff2a1a"/>
+    <ellipse ry="13.07" rx="4.79" transform="translate(-17.07 38.7) rotate(-120.67)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="3.32" transform="translate(-21.73 23.83) rotate(-95.83)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="3.78" transform="translate(-17.95 37.1) rotate(-117.2)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="2.72" transform="translate(-18.75 35.43) rotate(-113.86)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="2.47" transform="translate(-21.47 25.91) rotate(-98.62)" stroke="#ff2a1a"/>
+    <ellipse ry="13.07" rx="1.63" transform="translate(-19.47 33.67) rotate(-110.62)" stroke="#ff2a1a"/>
+    <ellipse ry="13.07" rx="1.53" transform="translate(-21.11 27.95) rotate(-101.5)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="0.53" transform="translate(-20.11 31.83) rotate(-107.49)" stroke="#ff2a1a"/>
+    <ellipse class="fine" ry="13.07" rx="0.53" transform="translate(-20.65 29.92) rotate(-104.45)" stroke="#ff2a1a"/>
+  </g>
+  <use href="#front" transform="rotate(120)"/>
+  <use href="#front" transform="rotate(240)"/>
 </svg>
