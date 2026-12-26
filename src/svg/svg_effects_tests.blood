@@ -1,0 +1,119 @@
+namespace bediz
+
+test "SVG masks multiply luminance by opacity, with alpha masks opting out of color" {
+    let data = b"<svg width='32' height='8'><mask id='m'><rect width='8' height='8' fill='black'/><rect x='8' width='8' height='8' fill='red' fill-opacity='.5'/><rect x='16' width='8' height='8' fill='white'/></mask><rect width='32' height='8' fill='red' mask='url(#m)'/></svg>"
+    let c = Canvas.new(32,8)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(2,4) == 0
+    assert c.pixel(12,4)&255 == 27
+    assert c.pixel(20,4) == 0xff0000ff
+    assert c.pixel(28,4) == 0
+    let alpha = b"<svg width='32' height='8'><mask id='m' style='mask-type:alpha'><rect width='8' height='8' fill='black'/></mask><rect width='32' height='8' mask='url(#m)'/></svg>"
+    let rgba = svg_tile(alpha,32,8,32,8,false)?
+    assert rgba[3] == 255 && rgba[40+3] == 0
+}
+
+test "SVG masks follow nested transforms without touching siblings" {
+    let data = b"<svg width='32' height='8'><rect width='32' height='8' fill='blue'/><g transform='translate(4 0)'><g transform='translate(3 0)' mask='url(#m)'><rect width='24' height='8' fill='red'/></g><rect x='4' width='2' height='8' fill='lime'/></g><defs><mask id='m' maskContentUnits='objectBoundingBox'><rect width='.5' height='1' fill='white'/></mask></defs></svg>"
+    let c = Canvas.new(32,8)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(6,3) == 0x0000ffff && c.pixel(7,3) == 0xff0000ff
+    assert c.pixel(8,3) == 0x00ff00ff
+    assert c.pixel(18,3) == 0xff0000ff && c.pixel(19,3) == 0x0000ffff
+}
+
+test "SVG Gaussian blur clips at the filter region and only affects referenced geometry" {
+    let data = b"<svg width='32' height='32'><filter id='blur'><feGaussianBlur stdDeviation='3'/></filter><rect x='9' y='9' width='14' height='14' fill='red' filter='url(#blur)'/></svg>"
+    let c = Canvas.new(32,32)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(6,16) == 0 && c.pixel(25,16) == 0
+    assert c.pixel(7,16)&255 == 81
+    assert c.pixel(16,16)&255 == 245
+    assert c.pixel(24,16) == c.pixel(7,16)
+}
+
+test "SVG Gaussian blur supports distinct axes, transformed groups and a user-space filter region" {
+    let data = b"<svg width='32' height='32'><defs><filter id='b' filterUnits='userSpaceOnUse' x='0' y='0' width='32' height='32'><feGaussianBlur stdDeviation='1.5 0'/></filter></defs><g transform='scale(2)' filter='url(#b)'><rect x='5' y='4' width='6' height='8' fill='red'/></g></svg>"
+    let c = Canvas.new(32,32)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(15,7) == 0
+    assert c.pixel(8,12)&255 == 83
+    assert c.pixel(6,12)&255 > 0
+    assert c.pixel(15,12)&255 > 200
+}
+
+test "SVG explicit mask regions limit the affected pixels, including quoted CSS references" {
+    let data = b"<svg width='24' height='8'><defs><mask id='m' maskUnits='userSpaceOnUse' x='5' y='0' width='9' height='8' fill='white'><rect width='24' height='8'/></mask></defs><rect width='24' height='8' style='fill:red;mask:url(&quot;#m&quot;)'/></svg>"
+    let c = Canvas.new(24,8)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(4,4) == 0 && c.pixel(5,4) == 0xff0000ff
+    assert c.pixel(13,4) == 0xff0000ff && c.pixel(14,4) == 0
+}
+
+test "SVG filters are applied before parent masks" {
+    let data = b"<svg width='32' height='32'><defs><mask id='m'><rect width='16' height='32' fill='white'/></mask><filter id='b'><feGaussianBlur stdDeviation='3'/></filter></defs><g mask='url(#m)'><rect x='9' y='9' width='14' height='14' fill='red' filter='url(#b)'/></g></svg>"
+    let c = Canvas.new(32,32)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(7,16)&255 == 81
+    assert c.pixel(15,16)&255 == 245
+    assert c.pixel(16,16) == 0
+}
+
+test "SVG nested viewport applies its viewBox after the parent transform and clips overflow" {
+    let data = b"<svg width='32' height='16'><g transform='translate(3 0)'><svg x='4' width='12' height='16' viewBox='0 0 3 4'><svg x='1' width='2' height='4'><rect x='-1' width='4' height='100%' fill='red'/></svg></svg></g><rect x='23' y='2' width='2' height='8' fill='blue'/></svg>"
+    let c = Canvas.new(32,16)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(10,8) == 0
+    assert c.pixel(11,8) == 0xff0000ff
+    assert c.pixel(18,8) == 0xff0000ff
+    assert c.pixel(19,8) == 0
+    assert c.pixel(23,8) == 0x0000ffff
+}
+
+test "SVG embedded PNG respects the image viewport and surrounding paint order" {
+    let image = Canvas.new(4,2)?
+    image.fill_rect(0.0,0.0,4.0,2.0,0xff0000ff)
+    let png = std.enc.base64_str(image.png()?,.Standard)
+    let data = "<svg width='16' height='16'><image width='16' height='16' href='data:image/png;base64,$png'/><rect width='4' height='16' fill='blue'/></svg>"
+    let c = Canvas.new(16,16)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(1,8) == 0x0000ffff
+    assert c.pixel(8,3) == 0
+    assert c.pixel(8,4) == 0xff0000ff && c.pixel(8,11) == 0xff0000ff
+    assert c.pixel(8,12) == 0
+}
+
+test "SVG image percentages use the root viewBox inside clipped nested viewports" {
+    let tile = Canvas.new(2,1)?
+    tile.put_pixel(0,0,0xff0000ff)
+    tile.put_pixel(1,0,0x0000ffff)
+    let png = std.enc.base64_str(tile.png()?,.Standard)
+    let data = "<svg width='32' height='32' viewBox='0 0 16 16'><g transform='translate(2 0)'><svg x='2' y='2' width='8' height='10' transform='scale(0)'><image x='25%' y='25%' width='50%' height='50%' href='data:image/png;base64,$png'/></svg></g></svg>"
+    let c = Canvas.new(32,32)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(15,16) == 0 && c.pixel(16,15) == 0
+    assert c.pixel(16,16) == 0xff0000ff
+    assert c.pixel(23,23) != 0 && c.pixel(24,23) == 0
+}
+
+test "SVG color matrices and offsets use filter order and the same region" {
+    let data = b"<svg width='32' height='16'><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='18' height='16'><feOffset dx='12'/><feColorMatrix type='matrix' values='0 0 0 0 0, 1 0 0 0 0, 0 0 0 0 0, 0 0 0 1 0'/></filter><rect width='8' height='16' fill='red' filter='url(#f)'/></svg>"
+    let c = Canvas.new(32,16)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(4,8) == 0
+    assert c.pixel(12,8) == 0x00ff00ff
+    assert c.pixel(17,8) == 0x00ff00ff
+    assert c.pixel(18,8) == 0
+}
+
+test "SVG embedded PNG dimensions and filter chain lengths are bounded before rendering" {
+    let header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x01\x00\x00\x00\x01\x00\x00"
+    let png = std.enc.base64_str(header,.Standard)
+    let data = "<svg width='4' height='4'><image href='data:image/png;base64,$png'/></svg>"
+    let c = Canvas.new(4,4)?
+    assert (try c.draw_svg(data,[0.0,0.0])) is .Err(_)
+    let filter = "<svg width='4' height='4'><filter id='f'>"
+    for _ in 0..65 { filter.push("<feOffset dx='1'/>") }
+    filter.push("</filter><rect width='4' height='4' filter='url(#f)'/></svg>")
+    assert (try c.draw_svg(filter,[0.0,0.0])) is .Err(_)
+}

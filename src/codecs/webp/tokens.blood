@@ -1,0 +1,120 @@
+namespace bediz
+
+// VP8 uses separate boolean coders for prediction modes and coefficients.
+// Keep the low end of the interval plus up to seven pending bits.
+priv struct Vp8Writer {
+    data: Vec<u8>
+    low: u32 = 0
+    range: u32 = 255
+    pending: u32 = 0
+    probs: [u8;792] = VP8_PROBS
+    sample: bool = false
+    stats: [u32;1584] = [0;1584]
+}
+
+@cold
+priv fn vp8_carry(mut w: Vp8Writer) {
+    let i = w.data.len()
+    while i > 0 {
+        i -= 1
+        w.data[i] = w.data[i].wrapping_add(1)
+        if w.data[i] != 0 { break }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8_bit(mut w: Vp8Writer, prob: u32, one: bool) {
+    if w.sample { return }
+    let split = 1+(((w.range-1)*prob) >> 8)
+    let r = if one { w.range-split } else { split }
+    let shift = r.leading_zeros()-24
+    w.low = (w.low + if one { split } else { 0 }) << shift
+    w.range = r << shift
+    w.pending += shift
+    if w.pending >= 8 {
+        let next = w.low >> w.pending
+        if next >= 256 { vp8_carry(mut w) }
+        w.data.push(next.to_u8())
+        w.low &= (1u32 << w.pending)-1
+        w.pending -= 8
+    }
+}
+
+priv fn vp8_literal(mut w: Vp8Writer, value: u32, n: u32) {
+    for i in 0..n { vp8_bit(mut w,128, ((value >> (n-1-i)) & 1) != 0) }
+}
+
+priv fn vp8_finish(mut w: Vp8Writer) {
+    vp8_literal(mut w,0,32)
+}
+
+priv const VP8_EXTRA: [u8; 23] = [
+    173,148,140, 176,155,140,135, 180,157,141,134,130,
+    254,254,243,230,196,177,153,140,133,130,129,
+]
+
+@overflow(wrap)
+priv fn vp8_large(mut w: Vp8Writer, p: u32, v: u32) {
+    vp8_token(mut w,p+6,v >= 11)
+    if v < 11 {
+        vp8_token(mut w,p+7,v >= 7)
+        if v < 7 { vp8_bit(mut w,159,v == 6) }
+        else { vp8_bit(mut w,165,v >= 9); vp8_bit(mut w,145,(v & 1) == 0) }
+        return
+    }
+    let cat = if v < 19 { 0u32 } else if v < 35 { 1u32 } else if v < 67 { 2u32 } else { 3u32 }
+    vp8_token(mut w,p+8,cat >= 2)
+    vp8_token(mut w,p+9+(cat >> 1),(cat & 1) != 0)
+    let extra = v-(3+(8u32 << cat))
+    let start = [0u32,3,7,12][cat]
+    let n = if cat == 3 { 11u32 } else { cat+3 }
+    for i in 0..n { vp8_bit(mut w,VP8_EXTRA[start+i].to_u32(),((extra >> (n-1-i)) & 1) != 0) }
+}
+
+priv const VP8_BAND: [u32; 16] = [0,1,2,3,6,4,5,6,6,6,6,6,6,6,6,7]
+priv const VP8_ZIG: [u32; 16] = [0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15]
+
+// A zero token implies that at least one more coefficient follows.
+// Plane 0 stores AC only, plane 1 the luma Walsh block, plane 2 chroma.
+@overflow(wrap)
+priv fn vp8_block(mut w: Vp8Writer, plane: u32, context: u32, values: [i32;16], end: u32) -> u32 {
+    let first = if plane == 0 { 1u32 } else { 0u32 }
+    let base = plane*264
+    let ctx = context
+    let eob = true
+    for i in first..16u32 {
+        let p = base+VP8_BAND[i]*33+ctx*11
+        if eob {
+            vp8_token(mut w,p,i < end)
+            if i >= end { break }
+        }
+        let x = values[VP8_ZIG[i]]
+        vp8_token(mut w,p+1,x != 0)
+        eob = x != 0
+        if !eob { ctx = 0; continue }
+        let v = x.abs().to_u32()
+        vp8_token(mut w,p+2,v > 1)
+        ctx = 1
+        if v > 1 {
+            ctx = 2
+            vp8_token(mut w,p+3,v > 4)
+            if v > 4 { vp8_large(mut w,p,v) }
+            else {
+                vp8_token(mut w,p+4,v > 2)
+                if v > 2 { vp8_token(mut w,p+5,v == 4) }
+            }
+        }
+        vp8_bit(mut w,128,x < 0)
+    }
+    if end > first { 1 } else { 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_token(mut w: Vp8Writer, p: u32, one: bool) {
+    if w.sample {
+        let i = 2*p+if one { 1u32 } else { 0u32 }
+        w.stats[i] += 1
+    } else { vp8_bit(mut w,w.probs[p].to_u32(),one) }
+}

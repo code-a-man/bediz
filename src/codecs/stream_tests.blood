@@ -1,0 +1,64 @@
+namespace bediz
+
+test "streamed bands preserve PNG and JPEG pixels across restart boundaries" {
+    for quality in [0u32,75,100] {
+        let c = Canvas.new(519,303)?
+        for i in 0..c.surface.pixels.len() {
+            c.surface.pixels[i] = i.to_u32().wrapping_mul(0x17df5b00) | 255
+        }
+        let expected = if quality == 0 { c.png()? }
+            else if quality == 100 { c.jpeg(quality)? } else { c.jpeg_420(quality)? }
+        let stream = c.stream(if quality == 0 { "png" } else { "jpeg" },quality,false)?
+        let data: Vec<u8> = []
+        let parts = 0u32
+        loop {
+            let bytes = stream.next()?
+            if bytes.len() == 0 { break }
+            data.push_bytes(bytes)
+            parts += 1
+        }
+        assert parts >= 3
+        let actual = image.decode(data,image.Caps.default())?
+        let reference = image.decode(expected,image.Caps.default())?
+        assert actual.w == 519 && actual.h == 303
+        assert std.bytes.eq(actual.pixels,reference.pixels)
+    }
+}
+
+test "streamed WebP preserves lossy and lossless pixels across partial macroblocks" {
+    for q in [79u32,100] {
+        let c = Canvas.new(421,321)?
+        for i in 0..c.surface.pixels.len() {
+            let p = i.to_u32().wrapping_mul(0x14cfad23)
+            c.surface.pixels[i] = premul(p,255)
+        }
+        let original = c.webp(q.to_f64())?
+        let stream = c.stream("webp",q,false)?
+        let encoded = stream.next()?
+        assert encoded.len() < 1024
+        loop {
+            let next = stream.next()?
+            if next.len() == 0 { break }
+            encoded.push_bytes(next)
+        }
+        assert std.bytes.load_u32_le(encoded,4).to_u64()+8 == encoded.len()
+        let decoded = image.decode(encoded,image.Caps.default())?
+        let expected = image.decode(original,image.Caps.default())?
+        assert std.bytes.eq(expected.pixels,decoded.pixels)
+    }
+}
+
+test "WebP streams compress large uniform alpha planes and residual runs" {
+    for q in [91u32,100] {
+        let stream = Canvas.new(401,301)?.stream("webp",q,false)?
+        let data: Vec<u8> = []
+        loop {
+            let bytes = stream.next()?
+            if bytes.len() == 0 { break }
+            data.push_bytes(bytes)
+        }
+        assert data.len() < 2048
+        let decoded = image.decode(data,image.Caps.default())?
+        assert decoded.w == 401 && decoded.h == 301 && decoded.pixels[3] == 0
+    }
+}

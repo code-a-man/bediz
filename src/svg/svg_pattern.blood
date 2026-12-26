@@ -1,0 +1,61 @@
+namespace bediz
+
+// Keep the pattern's user-space period exact, even when its backing tile
+// spans a fractional number of device pixels. Pattern children cannot
+// expand other patterns, so circular references terminate at the tile.
+priv fn paint_pattern(tree: SvgPaintTree, id: u64, vp: svg.Viewport, path: Path, root: svg.Transform,
+                      rule: FillRule, mut budget: u64, mut c: Canvas) fails { InvalidSvg } {
+    let e = tree.events[id]
+    let bounds = paint_bounds(path)
+    let relative = field(e,"patternUnits") != "userSpaceOnUse"
+    let ref_w = if relative { 1.0 } else { vp.ref_w }
+    let ref_h = if relative { 1.0 } else { vp.ref_h }
+    let x = ramp_number(e,"x",0.0,ref_w)?
+    let y = ramp_number(e,"y",0.0,ref_h)?
+    let w = ramp_number(e,"width",0.0,ref_w)?
+    let h = ramp_number(e,"height",0.0,ref_h)?
+    if relative {
+        x = bounds.e+x*bounds.a
+        y = bounds.f+y*bounds.d
+        w *= bounds.a
+        h *= bounds.d
+    }
+    if !(w > 0.0 && h > 0.0) { return }
+    let t = paint_transform(e,"patternTransform")
+    let device = svg.tf_mul(root,t)
+    let px = (w*(device.a*device.a+device.b*device.b).sqrt()).ceil()
+    let py = (h*(device.c*device.c+device.d*device.d).sqrt()).ceil()
+    if !(px > 0.0 && py > 0.0 && px*py <= 4194304.0 && px*py <= budget.to_f64()) { return }
+    let width = px.to_u64()
+    let height = py.to_u64()
+    budget -= width*height
+    let .Ok(tile) = try Canvas.new(width.to_u32(),height.to_u32()) else { fail InvalidSvg {} }
+    let content_box = field(e,"patternContentUnits") == "objectBoundingBox"
+    let content = if content_box { bounds } else { svg.tf_identity() }
+    let ref_x = if content_box { 1.0 } else { vp.ref_w }
+    let ref_y = if content_box { 1.0 } else { vp.ref_h }
+    // A viewBox overrides patternContentUnits and anchors the child viewport
+    // at the tile origin. The default alignment is xMidYMid meet.
+    if svg_view(field(e,"viewBox")) is .Some(view) {
+        if view.w <= 0.0 || view.h <= 0.0 { return }
+        ref_x = view.w
+        ref_y = view.h
+        let sx = w/view.w
+        let sy = h/view.h
+        let aspect = field(e,"preserveAspectRatio")
+        if aspect != "none" {
+            sx = if aspect.ends_with("slice") { std.num.max(sx,sy) } else { std.num.min(sx,sy) }
+            sy = sx
+        }
+        let ax = if aspect.starts_with("xMin") { 0.0 } else if aspect.starts_with("xMax") { 1.0 } else { 0.5 }
+        let ay = if aspect.contains("YMin") { 0.0 } else if aspect.contains("YMax") { 1.0 } else { 0.5 }
+        let tx = x+(w-sx*view.w)*ax-sx*view.x
+        let ty = y+(h-sy*view.h)*ay-sy*view.y
+        content = svg.tf_mul(svg.tf_translate(tx,ty),svg.tf_scale(sx,sy))
+    }
+    let local = svg.tf_mul(svg.tf_scale(px/w,py/h),svg.tf_translate(-x,-y))
+    let tile_vp = svg.Viewport { width,height,ref_w: ref_x,ref_h: ref_y,root_tf: svg.tf_mul(local,content) }
+    paint_events(tree,id+1,tree.ends[id]-1,tile_vp,mut budget,mut tile)?
+    let matrix = svg.tf_mul(t,svg.tf_mul(svg.tf_translate(x,y),svg.tf_scale(w/px,h/py)))
+    fill_tile(mut c,path,tile.surface,.Both,ramp_matrix(matrix),rule,.None)
+}

@@ -1,0 +1,26 @@
+namespace bediz
+
+test "ICO decodes a bottom-up bitmap with an AND mask through Surface" {
+    let data = Vec.with_capacity_u8(78)
+    data.push_bytes([0,0,1,0,1,0,2,1,0,0,1,0,24,0])
+    data.push_u32_le(52)
+    data.push_u32_le(22)
+    data.push_u32_le(40)
+    data.push_u32_le(2)
+    data.push_u32_le(2)
+    data.push_u16_le(1)
+    data.push_u16_le(24)
+    data.resize_u8(62,0)
+    data.push_bytes([0,0,255,255,0,0,0,0,64,0,0,0])
+    let surface = Surface.decode(data)?
+    assert surface.width() == 2 && surface.height() == 1
+    assert surface.pixels[0] == 0xff0000ff && surface.pixels[1] == 0
+    for i in 0..data.len() {
+        assert (try Surface.decode(data.view_of()[0..i])).is_err()
+    }
+}
+
+test "ICO rejects invalid directory sizes and offsets" {
+    assert (try decode_raster([0u8,0,1,0,255,255])).is_err()
+    assert (try decode_raster([0u8,0,1,0,1,0,0,0,0,0,1,0,32,0,255,255,255,255,254,255,255,255])).is_err()
+}

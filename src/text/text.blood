@@ -3,6 +3,7 @@ namespace bediz
 priv struct Pen {
     cursive: bool = false, shifts: Vec<f64> = []
     run: Vec<u64> = [], cursor: u64 = 0
+    continuation: Vec<u8> = [], byte: u64 = 0
     previous: u64 = std.u64.MAX, length: f64 = 0.0
     offset: f64 = 0.0, extra: f64 = 0.0, completed: f32 = 0.0, first: bool = true, leading_space: bool = false
 }
@@ -27,7 +28,7 @@ pub fn GlyphCache.set_spacing(mut cache: GlyphCache, spacing: TextSpacing) {
 }
 
 priv fn place(mut pen: Pen, f: Font, id: u64) -> f64 fails { FontError } {
-    if pen.previous != std.u64.MAX { pen.length += kerning(f, pen.previous, id)? }
+    if f.kerning && pen.previous != std.u64.MAX { pen.length += kerning(f, pen.previous, id)? }
     let origin = pen.length
     pen.length += advance(f, id)
     pen.previous = id
@@ -55,11 +56,12 @@ priv fn spaced_advance(width: f64, spacing: TextSpacing, word: bool) -> f64 {
 priv fn canvas_pen(f: Font, text: str, scale: f64) -> Pen fails { FontError } {
     let joining = joining_run(f,text)?
     if joining.len() != 0 {
-        let shifts = joining_adjustments(f,joining.view_of())?
+        let shifts = if f.kerning { joining_adjustments(f,joining.view_of())? } else { [] }
         return Pen { run: move joining, cursive: true, shifts: move shifts }
     }
-    let run = apple_run(f,text)?
-    if !f.spacing.rtl { return Pen { run: move run } }
+    let run = if f.common_ligatures { apple_run(f,text)? } else { [] }
+    let continuation = if text.len() > 0 { apply_features(f,text,mut run)? } else { [] }
+    if !f.spacing.rtl { return Pen { continuation: move continuation, run: move run } }
     let start = true
     let leading = 0u64
     let trailing = 0u64
@@ -74,7 +76,7 @@ priv fn canvas_pen(f: Font, text: str, scale: f64) -> Pen fails { FontError } {
         } else { trailing += 1 }
     }
     let skip = first_regular && regular == 1 && trailing == 0
-    if start || (leading == 0 && trailing == 0) { return Pen { run: move run, leading_space: skip } }
+    if start || (leading == 0 && trailing == 0) { return Pen { continuation: move continuation, run: move run, leading_space: skip } }
     let width = advance(f, f.glyph_id(32)?)*scale
     let step = spaced_advance(width, f.spacing, true)
     let offset = (trailing.to_f64()-leading.to_f64())*width
@@ -85,7 +87,21 @@ priv fn canvas_pen(f: Font, text: str, scale: f64) -> Pen fails { FontError } {
         }
         offset = trailing.to_f64()*step-before.to_f64()
     }
-    Pen { run: move run, offset, leading_space: skip }
+    Pen { continuation: move continuation, run: move run, offset, leading_space: skip }
+}
+
+// One scalar can produce several glyphs. Consume the input only at
+// cluster starts, including after the last UTF-8 byte has been read.
+priv fn next_glyph(mut pen: Pen, f: Font, text: str, scale: f64) -> Option<(u64, f64)> fails { FontError } {
+    loop {
+        let next = if pen.cursor >= pen.continuation.len() || pen.continuation[pen.cursor] == 0 {
+            if pen.byte >= text.len() { return .None }
+            let ch = std.text.decode_char(text,pen.byte)
+            pen.byte += ch.len
+            canvas_glyph(mut pen,f,ch.c,scale)?
+        } else { canvas_glyph(mut pen,f,0,scale)? }
+        if next.is_some() { return next }
+    }
 }
 
 // Canvas shapes words independently. A visible space advances the pen,
@@ -119,7 +135,8 @@ priv fn canvas_glyph(mut pen: Pen, f: Font, code: u32, scale: f64) -> Option<(u6
         if first && !f.spacing.rtl { pen.leading_space = space && code != 0xa0 }
         let word = space && (!pen.leading_space || code == 0xa0 || (f.spacing.rtl && !first))
         let width = (pen.length-origin)*scale
-        let step = spaced_advance(width, f.spacing, word)
+        let more = pen.cursor < pen.continuation.len() && pen.continuation[pen.cursor] != 0
+        let step = if more { width } else { spaced_advance(width, f.spacing, word) }
         if space {
             pen.completed += x.to_f32()
             x = pen.completed.to_f64()
@@ -146,8 +163,8 @@ priv fn text_path(f: Font, text: str, x: f64, y: f64, size: f64) -> Path fails {
     let scale = size/f.units.to_f64()
     let pen = canvas_pen(f, text, scale)?
     let shape = Outline { points: [], flags: [], ends: [] }
-    for code in text.chars() {
-        let .Some((id, origin)) = canvas_glyph(mut pen, f, code, scale)? else { continue }
+    loop {
+        let .Some((id, origin)) = next_glyph(mut pen,f,text,scale)? else { break }
         place_outline(f,id,mut shape,mut path,x+origin,y,scale)?
     }
     path

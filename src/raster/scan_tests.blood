@@ -304,6 +304,24 @@ test "vertical spans stop at holes and resume after the last inner edge" {
     }
 }
 
+test "grid crossings keep incoming slopes ahead of new edges at the same x" {
+    let edges: Vec<GridEdge> = []
+    for i in [3i64,1,2,0] {
+        edges.push(GridEdge { x: 7, top: if i < 2 { 0i64 } else { 4i64 }, end: 8,
+                              slope: i, winding: 1, rise: 0 })
+    }
+    order_grid(mut edges,4)
+    for i in 0..4u64 { assert edges[i].slope == [1i64,0,2,3][i] }
+
+    // Enough simultaneous crossings to exhaust the insertion budget.
+    for x in 1..80i64 {
+        edges.push(GridEdge { x: -x, top: 0, end: 8, slope: 1, winding: -1, rise: 0 })
+    }
+    order_grid(mut edges,4)
+    for i in 0..79u64 { assert edges[i].x == i.to_i64()-79 }
+    for i in 0..4u64 { assert edges[i+79].slope == [1i64,0,2,3][i] }
+}
+
 test "coverage runs preserve gaps, edge flags and unaligned tails" {
     for n in [1u64,7,15,16,17,31,32,33,63,129] {
         let c = Canvas.new(n.to_u32(),2,0,false,.Browser)?
@@ -321,4 +339,39 @@ test "coverage runs preserve gaps, edge flags and unaligned tails" {
             assert mask.bytes[n+i] == expected
         }
     }
+}
+
+test "steep edges preserve fractional coverage across adjacent scan bands" {
+    let left = Ramp { lo: UNIT_X/4, hi: 3*UNIT_X/4, rise: 0 }
+    let right = Ramp { lo: 3*UNIT_X+UNIT_X/4, hi: 3*UNIT_X+3*UNIT_X/4, rise: 0 }
+    let row = Vec.filled<u16>(4,0)
+    coverage_span(mut row,0,left,right,128,true)
+    assert row[0] == 320 && row[1] == 384 && row[2] == 384 && row[3] == 320
+    coverage_span(mut row,0,left,right,128,true)
+    assert row[0] == 384 && row[1] == 511 && row[2] == 511 && row[3] == 384
+    let full = Vec.filled<u16>(4,0)
+    coverage_span(mut full,0,left,right,255,false)
+    assert full[0] == 128 && full[1] == 255 && full[2] == 255 && full[3] == 128
+}
+
+test "aliased coverage preserves paint alpha, holes, saved state and cache isolation" {
+    let p = Path.from_svg("M-4 2.2L8 0.2L18 2.2V13L12 16H2L-4 11ZM4 4H12V12H4Z")
+    let c = Canvas.new(16,16,0,false,.Browser)?
+    c.save()
+    c.set_antialias(false)
+    c.clip_path(p,.EvenOdd)
+    c.fill_rect(0.25,0.25,15.5,15.5,0xff000080)
+    assert c.pixel(2,8) == 0xff000080
+    assert c.pixel(8,8) == 0
+    for pixel in c.surface.pixels { assert pixel == 0 || pixel == premul(0xff000080,255) }
+    c.restore()
+    assert c.state.antialias
+    let cache = Canvas.new(16,16,0,false,.Browser)?
+    let data = cache.record_fill(p,0x123456ff,.EvenOdd)
+    assert data.len() > 0
+    c.set_antialias(false)
+    assert !c.replay_fill(data.view_of(),0x123456ff)
+    c.fill_path(p,0x123456ff,.NonZero)
+    assert c.pixel(8,8) == 0x123456ff
+    for pixel in c.surface.pixels { assert pixel == 0 || pixel == 0x123456ff }
 }

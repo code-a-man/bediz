@@ -1,0 +1,239 @@
+namespace bediz
+
+// Each setting is a four-byte OpenType tag and a big-endian integer.
+// Empty settings also reset previous commands on the same face.
+priv fn set_font_features(mut f: Font, move features: Vec<u8>) fails { FontError } {
+    if features.len()%8 != 0 { fail FontError.Malformed }
+    if features.len() > 8*256 { fail FontError.Limit }
+    f.kerning = true
+    f.common_ligatures = true
+    for i in 0..features.len()/8 {
+        let tag = std.bytes.load_u32_be(features.view_of(),i*8)
+        let active = std.bytes.load_u32_be(features.view_of(),i*8+4) != 0
+        if tag == 0x6b65726e { f.kerning = active }
+        if tag == 0x6c696761 { f.common_ligatures = active }
+    }
+    f.features = move features
+}
+
+pub fn GlyphCache.set_features(mut cache: GlyphCache, move features: Vec<u8>) fails { FontError } {
+    set_font_features(mut cache.font,move features)?
+}
+
+// Use the Latin language system for Latin runs. Compact instance tables
+// may contain a preselected feature list and no script table.
+priv fn latin_language(b: [u8], language: u64) -> u64 fails { FontError } {
+    let scripts = word(b,4)?
+    if scripts == 0 { return 0 }
+    let script = 0u64
+    for i in 0..word(b,scripts)? {
+        let r = scripts+2+i*6
+        let tag = dword(b,r)?
+        if tag == 0x44464c54 { script = scripts+word(b,r+4)? }
+        if tag == 0x6c61746e { script = scripts+word(b,r+4)?; break }
+    }
+    if script == 0 { return 0 }
+    if language > 1 {
+        for i in 0..word(b,script+2)? {
+            let r = script+4+i*6
+            if dword(b,r)? == language { return script+word(b,r+4)? }
+        }
+    }
+    let offset = word(b,script)?
+    if offset == 0 { return 0 }
+    script+offset
+}
+
+@derive(Copy)
+priv struct GsubLookup { at: u64 = 0, alternate: u64 = 1, depth: u64 = 0 }
+
+// GSUB processes enabled lookups in LookupList order, even when multiple
+// features select the same lookup. Explicit settings override defaults.
+priv fn selected_lookups(b: [u8], features: [u8], spaced: bool, compose: bool) -> Vec<GsubLookup> fails { FontError } {
+    let list = word(b,6)?
+    let lookups = word(b,8)?
+    let language = 0u64
+    for i in 0..features.len()/8 {
+        if dword(features,i*8)? == 0x6c6f636c { language = dword(features,i*8+4)? }
+    }
+    let lang = latin_language(b,language)?
+    let count = if lang != 0 { word(b,lang+4)? } else { word(b,list)? }
+    if count > 4096 { fail FontError.Limit }
+    let out: Vec<GsubLookup> = []
+    for i in 0..count {
+        let idx = if lang != 0 { word(b,lang+6+2*i)? } else { i }
+        if idx >= word(b,list)? { fail FontError.Malformed }
+        let rec = list+2+idx*6
+        let tag = dword(b,rec)?
+        // liga, clig, calt, rlig and canonical composition.
+        let enabled = (!spaced && (tag == 0x6c696761 || tag == 0x636c6967 || tag == 0x63616c74)) ||
+            tag == 0x726c6967 || (compose && tag == 0x63636d70)
+        let alternate = 1u64
+        for j in 0..features.len()/8 {
+            if dword(features,8*j)? == tag {
+                alternate = dword(features,8*j+4)?
+                enabled = alternate != 0
+            }
+        }
+        if !enabled { continue }
+        let table = list+word(b,rec+4)?
+        for j in 0..word(b,table+2)? {
+            if out.len() >= 256 { fail FontError.Limit }
+            out.push(GsubLookup { at: word(b,table+4+2*j)?, alternate })
+        }
+    }
+    if out.len() > 1 {
+        out.sort_by { a,b => if a.at == b.at { std.Ord.cmp(b.alternate,a.alternate) } else { std.Ord.cmp(a.at,b.at) } }
+    }
+    for v in mut out { v.at = lookup_offset(b,lookups,v.at)? }
+    out
+}
+
+priv fn apply_features(f: Font, text: str, mut ids: Vec<u64>) -> Vec<u8> fails { FontError } {
+    if f.gsub.end == 0 { return [] }
+    let b = f.bytes.view_of()[f.gsub.start..f.gsub.end]
+    let compose = for c in text.chars() { if c >= 0x300 { break true } } else { false }
+    let lookups = selected_lookups(b,f.features.view_of(),f.spacing.letter != 0.0,compose)?
+    if lookups.len() == 0 { return [] }
+    if ids.len() == 0 {
+        ids.reserve(std.num.min(text.len(),65536u64))
+        for c in text.chars() { ids.push(f.glyph_id(c)?) }
+    }
+    apply_lookups(b,f.glyphs,lookups.view_of(),mut ids)?
+}
+
+// Allocate the continuation map only if a scalar actually expands. Later
+// lookups see all output glyphs while Canvas still spaces source clusters.
+priv struct GsubWork { cost: u64 = 0, continuation: Vec<u8> = [] }
+
+priv fn apply_lookups(b: [u8], glyphs: u64, lookups: [GsubLookup], mut ids: Vec<u64>) -> Vec<u8> fails { FontError } {
+    let work = GsubWork {}
+    let previous = std.u64.MAX
+    for action in lookups {
+        let lookup = action.at
+        if lookup == previous { continue }
+        previous = lookup
+        let n = word(b,lookup+4)?
+        if n == 0 { continue }
+        if n > 256 { fail FontError.Limit }
+        work.cost += ids.len()*n
+        if work.cost > 4000000 { fail FontError.Limit }
+        let kind = word(b,lookup)?
+        if kind == 1 {
+            let single = [lookup]
+            for id in mut ids {
+                if id != std.u64.MAX { id = required_glyph(b,single,id,glyphs)? }
+            }
+            continue
+        }
+        if kind < 2 || kind > 8 { continue }
+        let reverse = kind == 8 || (kind == 7 && word(b,lookup+word(b,lookup+6)?+2)? == 8)
+        // A multiple substitution does not reprocess its own output.
+        let original = ids.len()
+        for k in 0..original {
+            let i = if reverse { original-1-k } else { k+(ids.len()-original) }
+            if ids[i] != std.u64.MAX { lookup_at(b,action,kind,n,glyphs,mut ids,i,mut work)? }
+        }
+    }
+    move work.continuation
+}
+
+priv fn lookup_at(b: [u8], action: GsubLookup, kind: u64, size: u64, glyphs: u64,
+                  mut ids: Vec<u64>, i: u64, mut work: GsubWork) fails { FontError } {
+    let lookup = action.at
+    // Context actions can reference any lookup, including themselves.
+    if action.depth >= 16 || size > 256 { fail FontError.Limit }
+    for j in 0..size {
+        let sub = lookup+word(b,lookup+6+2*j)?
+        let type = kind
+        if type == 7 {
+            if word(b,sub)? != 1 { continue }
+            type = word(b,sub+2)?
+            sub += dword(b,sub+4)?
+        }
+        if type == 1 {
+            let single = [lookup]
+            ids[i] = required_glyph(b,single,ids[i],glyphs)?
+            break
+        } else if type == 2 {
+            if multiple_at(b,sub,glyphs,mut ids,i,mut work)? { break }
+        } else if type == 3 {
+            // AlternateSet entries are selected by the one-based feature value.
+            if word(b,sub)? != 1 { continue }
+            let index = range_value(b,sub+word(b,sub+2)?,ids[i],true)?
+            if index == std.u64.MAX { continue }
+            if index >= word(b,sub+4)? { fail FontError.Malformed }
+            let set = sub+word(b,sub+6+2*index)?
+            if action.alternate > word(b,set)? { continue }
+            let id = word(b,set+2*action.alternate)?
+            if id >= glyphs { fail FontError.Malformed }
+            ids[i] = id
+            break
+        } else if type == 4 {
+            if ligature_at(b,sub,glyphs,mut ids,i,mut work)? { break }
+        } else if type == 5 || type == 6 {
+            if context_at(b,sub,type == 6,glyphs,mut ids,i,mut work,action)? { break }
+        } else if type == 8 && action.depth == 0 {
+            if reverse_at(b,sub,glyphs,mut ids,i,mut work)? { break }
+        }
+    }
+}
+
+// GSUB 2 replaces one input with a non-empty sequence. Validate it before
+// editing either array and charge the shared budget for moving the suffix.
+priv fn multiple_at(b: [u8], sub: u64, glyphs: u64, mut ids: Vec<u64>, i: u64, mut work: GsubWork)
+    -> bool fails { FontError } {
+    if word(b,sub)? != 1 { return false }
+    let index = range_value(b,sub+word(b,sub+2)?,ids[i],true)?
+    if index == std.u64.MAX { return false }
+    if index >= word(b,sub+4)? { fail FontError.Malformed }
+    let seq = sub+word(b,sub+6+index*2)?
+    let count = word(b,seq)?
+    if count == 0 || seq+2+count*2 > b.len() { fail FontError.Malformed }
+    let n = ids.len()
+    let extra = count-1
+    work.cost += if extra == 0 { 1u64 } else { n-i+extra }
+    if work.cost > 4000000 || n+extra > 1048576 { fail FontError.Limit }
+    for j in 0..count {
+        if word(b,seq+2+2*j)? >= glyphs { fail FontError.Malformed }
+    }
+    if extra != 0 {
+        work.continuation.resize_u8(n+extra,0)
+        for _ in 0..extra { ids.push(0) }
+        for j in 1..n-i {
+            ids[n-j+extra] = ids[n-j]
+            work.continuation[n-j+extra] = work.continuation[n-j]
+        }
+        for j in 1..count { work.continuation[i+j] = 1 }
+    }
+    for j in 0..count { ids[i+j] = word(b,seq+2+2*j)? }
+    true
+}
+
+// Keep a slot for each consumed character, so shaping, metrics and outlines
+// can use the same scalar-based cursor.
+priv fn ligature_at(b: [u8], sub: u64, glyphs: u64, mut ids: Vec<u64>, i: u64, mut work: GsubWork) -> bool fails { FontError } {
+    if word(b,sub)? != 1 { return false }
+    let index = range_value(b,sub+word(b,sub+2)?,ids[i],true)?
+    if index == std.u64.MAX { return false }
+    if index >= word(b,sub+4)? { fail FontError.Malformed }
+    let set = sub+word(b,sub+6+2*index)?
+    for k in 0..word(b,set)? {
+        let at = set+word(b,set+2+2*k)?
+        let count = word(b,at+2)?
+        if count < 2 { fail FontError.Malformed }
+        work.cost += count
+        if work.cost > 4000000 { fail FontError.Limit }
+        if i+count > ids.len() { continue }
+        let matched = for n in 1..count {
+            if ids[i+n] != word(b,at+2+2*n)? { break false }
+        } else { true }
+        if !matched { continue }
+        let id = word(b,at)?
+        if id >= glyphs { fail FontError.Malformed }
+        ids[i] = id
+        for n in 1..count { ids[i+n] = std.u64.MAX }
+        return true
+    }
+    false
+}

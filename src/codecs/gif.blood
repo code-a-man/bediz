@@ -41,13 +41,21 @@ priv fn color_box(bins: [Bin], keys: [u32], start: u64, end: u64) -> ColorBox {
         cut: (lo[axis]+hi[axis])/2, color }
 }
 
-priv fn quantize_gif(mut pixels: [u8]) {
+@inline
+priv fn gif_distance(a: u32, b: u32) -> i64 {
+    let r = (a >> 24).to_i64() - (b >> 24).to_i64()
+    let g = ((a >> 16) & 255).to_i64() - ((b >> 16) & 255).to_i64()
+    let blue = ((a >> 8) & 255).to_i64() - ((b >> 8) & 255).to_i64()
+    r*r + g*g + blue*blue
+}
+
+priv fn gif_reduction(pixels: [u8], quality: u32) -> Vec<u32> {
     let bins = Vec.filled<Bin>(32768,Bin {})
     let keys: Vec<u32> = []
     let limit = 256u64
     for i in 0..pixels.len()/4 {
         let p = std.bytes.load_u32_be(pixels,i*4)
-        if p == 0 { limit = 255; continue }
+        if p & 255 == 0 { limit = 255; continue }
         let k = bin_index(p)
         if bins[k].count == 0 { keys.push(k.to_u32()) }
         bins[k].count += 1
@@ -73,17 +81,44 @@ priv fn quantize_gif(mut pixels: [u8]) {
         boxes.push(color_box(bins,keys,mid,b.end))
     }
     let palette = Vec.filled<u32>(32768,0)
+    // At quality 1 every occupied bin gets a nearest-color search. At 30
+    // use only its partition. Stable ranks spread intermediate budgets
+    // across the color cube without introducing frame-to-frame noise.
+    let skip = (quality-1).to_u64()
     for b in boxes {
-        for i in b.start..b.end { palette[keys[i].to_u64()] = b.color }
+        for i in b.start..b.end {
+            let k = keys[i].to_u64()
+            palette[k] = b.color
+            if skip == 29 || ((k*0x9e3779b1u64) >> 17)%29 < skip { continue }
+            let sample = bins[k]
+            let n = sample.count
+            let mean = (((sample.red+n/2)/n).to_u32()<<24) |
+                (((sample.green+n/2)/n).to_u32()<<16) |
+                (((sample.blue+n/2)/n).to_u32()<<8)
+            let best = gif_distance(mean,b.color)
+            if best == 0 { continue }
+            for candidate in boxes {
+                let d = gif_distance(mean,candidate.color)
+                if d < best {
+                    best = d
+                    palette[k] = candidate.color
+                }
+            }
+        }
     }
+    palette
+}
+
+priv fn quantize_gif(mut pixels: [u8], quality: u32) {
+    let palette = gif_reduction(pixels,quality)
     for i in 0..pixels.len()/4 {
         let p = std.bytes.load_u32_be(pixels,i*4)
         if p != 0 { std.bytes.store_u32_be_slice(mut pixels,i*4,palette[bin_index(p)]) }
     }
 }
 
-pub fn Canvas.gif(c: Canvas) -> Vec<u8> fails { image.Error } {
-    let frame = rgba(c.surface,false,c.opaque)
+pub fn Canvas.gif(c: Canvas, quality: u32 = 30) -> Vec<u8> fails { image.Error } {
+    let frame = codec_image(c,false)
     let pixels = frame.pixels.view_of_mut()
     for i in 0..pixels.len()/4 {
         if pixels[i*4+3] != 0 { pixels[i*4+3] = 255 }
@@ -91,7 +126,7 @@ pub fn Canvas.gif(c: Canvas) -> Vec<u8> fails { image.Error } {
     // Preserve exact colours when they already fit a single GIF palette.
     if frame.w > 65535 || frame.h > 65535 { fail image.Error.PixelLimit { w: frame.w, h: frame.h } }
     let .Ok(data) = try image.gif_encode(frame) else {
-        quantize_gif(mut frame.pixels.view_of_mut())
+        quantize_gif(mut frame.pixels.view_of_mut(),std.num.clamp(quality,1u32,30u32))
         return image.gif_encode(frame)?
     }
     move data

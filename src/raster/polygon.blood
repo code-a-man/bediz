@@ -31,6 +31,7 @@ priv fn grid_x(x: i64, convex: bool) -> i64 {
     if convex { ((x+2048) >> 12)*4096 } else { x }
 }
 
+@overflow(wrap)
 priv fn grid_band(mut row: Vec<u16>, origin: i64, active: [GridEdge], rule: FillRule,
                   step: i64, convex: bool) {
     let height = (255*step+2)/4
@@ -63,6 +64,39 @@ priv fn grid_band(mut row: Vec<u16>, origin: i64, active: [GridEdge], rule: Fill
     }
 }
 
+// At a crossing, keep incoming edges in their previous order. Edges
+// starting on this band use their outgoing slopes instead.
+@inline
+priv fn grid_before(a: GridEdge, b: GridEdge, y: i64) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if a.top == y && b.top == y { return a.slope < b.slope }
+    if a.top == y || b.top == y { return a.top < b.top }
+    a.slope > b.slope
+}
+
+// Adjacent bands usually differ by just a few crossings or new edges.
+// Bound the insertion work when many contours cross on the same band.
+priv fn order_grid(mut active: Vec<GridEdge>, y: i64) {
+    let moved = 0u64
+    for i in 1..active.len() {
+        if !grid_before(active[i],active[i-1],y) { continue }
+        if moved >= active.len() {
+            active.sort_by { a,b =>
+                if grid_before(a,b,y) { .Less } else if grid_before(b,a,y) { .Greater } else { .Equal }
+            }
+            return
+        }
+        let edge = active[i]
+        let j = i
+        while j > 0 && grid_before(edge,active[j-1],y) {
+            active[j] = active[j-1]
+            j -= 1
+        }
+        active[j] = edge
+        moved += i-j
+    }
+}
+
 priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge>, bounds: Rect,
                    color: u32, rule: FillRule, convex: bool, force_runs: bool = false, interpolate_pairs: bool = false) {
     edges.sort_by { a,b =>
@@ -82,14 +116,24 @@ priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge
     }
     let cursor = 0u64
     let y = edges[0].top
+    let next_end = std.i64.MAX
     while cursor < edges.len() || active.len() > 0 {
-        let count = 0u64
-        for i in 0..active.len() {
-            let e = active[i]
-            if e.end > y { active[count] = e; count += 1 }
-            else if e.chain > 0 { ends[e.chain-1] = e.x }
+        // Preserve the incoming order between edge events. Most bands
+        // only advance x and never need to compact the active list.
+        if y >= next_end {
+            next_end = std.i64.MAX
+            let kept = 0u64
+            for i in 0..active.len() {
+                let e = active[i]
+                if e.end > y {
+                    next_end = std.num.min(next_end,e.end)
+                    if kept != i { active[kept] = e }
+                    kept += 1
+                } else if e.chain > 0 { ends[e.chain-1] = e.x }
+            }
+            active.truncate(kept)
         }
-        active.truncate(count)
+        let count = active.len()
         if count == 0 && cursor == edges.len() {
             if y%4 != 0 { coverage_row(mut surface,mut mask,mut row,origin,y/4,color,compact,interpolate) }
             break
@@ -106,23 +150,11 @@ priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge
                 }
                 e.x = x
             }
+            next_end = std.num.min(next_end,e.end)
             active.push(e)
             cursor += 1
         }
-        // At a crossing on the grid, preserve incoming order for the
-        // first subrow. Edges starting here use their outgoing direction.
-        let ordered = for i in 1..active.len() {
-            if active[i-1].x >= active[i].x { break false }
-        } else { true }
-        if !ordered {
-            let band = y
-            active.sort_by { a,b =>
-                if a.x != b.x { std.Ord.cmp(a.x,b.x) }
-                else if a.top == band && b.top == band { std.Ord.cmp(a.slope,b.slope) }
-                else if a.top == band || b.top == band { std.Ord.cmp(a.top,b.top) }
-                else { std.Ord.cmp(b.slope,a.slope) }
-            }
-        }
+        order_grid(mut active,y)
         // Between two vertical pixel boundaries every complete row has
         // identical coverage. Stop at the next edge event, even for holes.
         if active.len() == 2 && y%4 == 0 && active[0].slope == 0 && active[1].slope == 0 &&
@@ -157,10 +189,11 @@ priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge
                 next.dy == 0 && last.x+last.slope > next.x+next.slope { step = 1 }
         }
         if cursor < edges.len() { step = std.num.min(step,edges[cursor].top-y) }
-        for i in 0..active.len() {
-            let e = active[i]
-            step = std.num.min(step,e.end-y)
-            if !convex && i > 0 && active[i-1].x+active[i-1].slope > e.x+e.slope { step = 1 }
+        if active.len() > 0 { step = std.num.min(step,next_end-y) }
+        if !convex && step > 1 {
+            for i in 1..active.len() {
+                if active[i-1].x+active[i-1].slope > active[i].x+active[i].slope { step = 1; break }
+            }
         }
         if step == 3 && !convex { step = 1 }
         grid_band(mut row,origin,active.view_of(),rule,step,convex)
@@ -175,7 +208,7 @@ priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge
 // Clip in device space before snapping. Keep the continuous integrator
 // for non-monotone curves, fractional clips and out-of-range coordinates.
 priv fn grid_polygon(mut c: Canvas, path: Path, color: u32, rule: FillRule, capture: bool, mut mask: Mask) -> bool {
-    if c.planes.len() != 0 { return false }
+    if !c.state.antialias || c.planes.len() != 0 { return false }
     grid_polygon_at(mut c.surface,path,color,rule,capture,mut mask,c.state.matrix,c.state.clip)
 }
 

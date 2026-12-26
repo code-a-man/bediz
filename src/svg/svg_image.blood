@@ -9,7 +9,7 @@ pub struct SvgImage {
     priv view: ImageRect = ImageRect { x: 0.0, y: 0.0, w: -1.0, h: -1.0 }
     priv align_x: f64 = 0.5
     priv align_y: f64 = 0.5
-    priv radial: bool = false
+    priv paint_servers: bool = false
     priv shapes: bool = false
     priv stretch: bool = false
     priv slice: bool = false
@@ -72,7 +72,7 @@ priv fn svg_scan(bytes: [u8], collect: bool, mut items: Vec<SvgEvent>, metrics: 
     let clips = SvgClips { layers: [], defs: [], masks: [], bom: if bom { 3u64 } else { 0u64 } }
     let stack: Vec<xml.Token> = []
     let root: Option<SvgImage> = .None
-    let radial = false
+    let paint_servers = false
     let shapes = true
     let events = 0u64
     loop {
@@ -90,14 +90,18 @@ priv fn svg_scan(bytes: [u8], collect: bool, mut items: Vec<SvgEvent>, metrics: 
                 token.named(buf,"line") || token.named(buf,"path") || token.named(buf,"polygon")) {
                 shapes = false
             }
-            if token.named(buf,"radialGradient") { radial = true }
+            if token.named(buf,"radialGradient") || token.named(buf,"pattern") ||
+                token.attr(buf,"stroke-dasharray").is_some() ||
+                (token.attr(buf,"style").is_some() && !effect_value(buf,token,"stroke-dasharray").is_empty()) {
+                paint_servers = true
+            }
             if stack.len() >= 256 { fail InvalidSvg {} }
             if token.kind is .StartTag { stack.push(token) }
-            else if !collect { svg_part(mut clips,buf,stack.len(),token,token) }
+            else if !collect { svg_part(mut clips,buf,stack,token,token) }
         } else if token.kind is .EndTag {
             let .Ok(open) = try stack.pop() else { fail InvalidSvg {} }
             if !std.bytes.eq(open.qualified(buf),token.qualified(buf)) { fail InvalidSvg {} }
-            if !collect { svg_part(mut clips,buf,stack.len(),open,token) }
+            if !collect { svg_part(mut clips,buf,stack,open,token) }
         } else if stack.len() == 0 && token.kind is .Text {
             for b in token.content(buf) {
                 if b != 32 && b != 9 && b != 10 && b != 13 { fail InvalidSvg {} }
@@ -106,7 +110,7 @@ priv fn svg_scan(bytes: [u8], collect: bool, mut items: Vec<SvgEvent>, metrics: 
     }
     if stack.len() != 0 { fail InvalidSvg {} }
     let .Some(doc) = root else { fail InvalidSvg {} }
-    doc.radial = radial
+    doc.paint_servers = paint_servers
     doc.shapes = shapes
     doc.clips = move clips
     move doc
@@ -135,37 +139,23 @@ pub fn SvgImage.size(doc: SvgImage, fallback_w: u32, fallback_h: u32) -> (u32,u3
 // The embedding viewport sets percentage lengths. Its transform to device
 // pixels is independent of the document's own preserveAspectRatio transform.
 priv fn svg_raster(bytes: [u8], doc: SvgImage, w: u32, h: u32, device: svg.Transform,
-                   width: u32, height: u32, browser: bool = false) -> svg.Canvas fails { InvalidSvg } {
+                   width: u32, height: u32, mut budget: SvgBudget, browser: bool = false) -> svg.Canvas fails { InvalidSvg } {
     if width.to_u64()*height.to_u64() > image.DEFAULT_MAX_PIXELS { fail InvalidSvg {} }
     let .Ok(canvas) = try svg.canvas_try_new(width.to_u64(),height.to_u64()) else { fail InvalidSvg {} }
     let view = doc.view
     if view.w == 0.0 || view.h == 0.0 { return move canvas }
-    let ref_w = w.to_f64()
-    let ref_h = h.to_f64()
-    let root = device
-    if view.w > 0.0 {
-        let sx = ref_w/view.w
-        let sy = ref_h/view.h
-        if !doc.stretch {
-            sx = if doc.slice { std.num.max(sx,sy) } else { std.num.min(sx,sy) }
-            sy = sx
-        }
-        let x = (ref_w-view.w*sx)*doc.align_x-view.x*sx
-        let y = (ref_h-view.h*sy)*doc.align_y-view.y*sy
-        root = svg.tf_mul(device,svg.tf_mul(svg.tf_translate(x,y),svg.tf_scale(sx,sy)))
-        ref_w = view.w
-        ref_h = view.h
-    }
+    let (mapping,ref_w,ref_h) = svg_fit(doc,w.to_f64(),h.to_f64())
+    let root = svg.tf_mul(device,mapping)
     if !root.is_finite() { fail InvalidSvg {} }
     let vp = svg.Viewport { width: width.to_u64(), height: height.to_u64(), root_tf: root, ref_w, ref_h }
-    if doc.clips.layers.len() > 0 && doc.clips.masks.len() > 0 {
-        svg_layers(bytes,doc.clips,vp,mut canvas)?
+    if doc.clips.layers.len() > 0 {
+        svg_layers(bytes,doc.clips,vp,doc.paint_servers,mut canvas,mut budget)?
         return move canvas
     }
     if browser && doc.shapes && bytes.len() <= 65536 {
         if (try svg_shapes(bytes,vp,mut canvas)) is .Ok(_) { return move canvas }
     }
-    if doc.radial {
+    if doc.paint_servers {
         if (try gradient_paths(bytes,vp,mut canvas)) is .Ok(_) { return move canvas }
     }
     let ctx = svg.svg_context_new()
@@ -177,8 +167,19 @@ pub fn svg_tile(bytes: [u8], w: u32, h: u32, width: u32, height: u32, scale: boo
     let doc = SvgImage.parse(bytes)?
     if w == 0 || h == 0 { fail InvalidSvg {} }
     let device = if scale { svg.tf_scale(width.to_f64()/w.to_f64(),height.to_f64()/h.to_f64()) } else { svg.tf_identity() }
-    let canvas = svg_raster(bytes,doc,w,h,device,width,height,coverage_mode == .Browser)?
+    let budget = SvgBudget {}
+    let canvas = svg_raster(bytes,doc,w,h,device,width,height,mut budget,coverage_mode == .Browser)?
     svg.canvas_into_surface(move canvas).pixels
+}
+
+priv fn svg_surface(raster: svg.Canvas, p3: bool) -> Surface {
+    let count = raster.width*raster.height
+    let pixels = Vec.with_capacity<u32>(count)
+    for j in 0..count {
+        let pixel = std.bytes.load_u32_be(raster.pixels,j*4)
+        pixels.push(if p3 { premul(srgb_to_p3(straight(pixel)),255) } else { pixel })
+    }
+    Surface { width: raster.width.to_u32(), height: raster.height.to_u32(), pixels: move pixels }
 }
 
 priv fn svg_outset(mut r: Rect, x: f64, y: f64, sigma: f64) {
@@ -270,14 +271,9 @@ pub fn Canvas.draw_svg(mut c: Canvas, bytes: [u8], args: [f64], p3: bool = false
     if width > 32768.0 || height > 32768.0 { fail InvalidSvg {} }
     device.e -= x
     device.f -= y
-    let raster = svg_raster(bytes,doc,w,h,device,width.to_u32(),height.to_u32(),c.browser_coverage)?
-    let count = raster.width*raster.height
-    let pixels = Vec.with_capacity<u32>(count)
-    for j in 0..count {
-        let pixel = std.bytes.load_u32_be(raster.pixels,j*4)
-        pixels.push(if p3 { premul(srgb_to_p3(straight(pixel)),255) } else { pixel })
-    }
-    let tile = Surface { width: width.to_u32(), height: height.to_u32(), pixels: move pixels }
+    let budget = SvgBudget {}
+    let raster = svg_raster(bytes,doc,w,h,device,width.to_u32(),height.to_u32(),mut budget,c.browser_coverage)?
+    let tile = svg_surface(raster,p3)
     c.reset_transform()
     if axis_aligned(m) && left == left.floor() && top == top.floor() && right == right.floor() && bottom == bottom.floor() {
         c.draw_image(tile,x,y)

@@ -11,6 +11,7 @@ pub fn Surface.bounds(s: Surface) -> ImageRect {
 }
 
 pub fn Canvas.snapshot(c: Canvas) -> Surface {
+    if c.half.len() != 0 { return float_surface(c,false) }
     Surface { width: c.surface.width, height: c.surface.height, pixels: c.surface.pixels.clone() }
 }
 
@@ -117,6 +118,11 @@ pub fn Canvas.draw_image_scaled(mut c: Canvas, src: Surface, x: f64, y: f64, w: 
 }
 
 pub fn Canvas.draw_self(mut c: Canvas, from: ImageRect, to: ImageRect) {
+    if c.half.len() != 0 {
+        let data = c.data()
+        draw_half_snapshot(mut c,data,c.surface.width,c.surface.height,from,to)
+        return
+    }
     let source = c.snapshot()
     c.draw_image_rect(source, from, to)
 }
@@ -282,7 +288,7 @@ pub fn Canvas.draw_sampled_rect(mut c: Canvas, src: Surface, from: ImageRect, to
     let right = std.num.min(src.width.to_f64(), s.x+s.w)
     let bottom = std.num.min(src.height.to_f64(), s.y+s.h)
     if left >= right || top >= bottom { return }
-    let direct_image = !c.opaque || c.state.op == .SourceOver
+    let direct_image = c.half.len() == 0 && (!c.opaque || c.state.op == .SourceOver)
     if direct_image && s.w == d.w && s.h == d.h {
         let crop = Rect { left, top, right, bottom }
         if transfer(mut c, src, crop, d.x-s.x, d.y-s.y, quality) { return }
@@ -317,12 +323,12 @@ pub fn Canvas.draw_sampled_rect(mut c: Canvas, src: Surface, from: ImageRect, to
     let cubic = smooth && (quality == .Mitchell || (quality == .High && sx > 1.0 && sy > 1.0))
     let mode = if smooth && quality == .NearestMip { MipMode.Nearest }
         else if smooth && (quality == .Medium || quality == .High) { MipMode.Linear } else { MipMode.None }
-    if quality != .Low && !cubic && m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 &&
+    if c.half.len() == 0 && quality != .Low && !cubic && m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 &&
         (dw*m.a < 1.0 || dh*m.d < 1.0) && c.state.op == .SourceOver && c.state.alpha == 255 &&
         c.masks.len() == 0 && c.planes.len() == 0 && c.state.filters.len() == 0 && !casts_shadow(c) {
         let r = clipped(c.state,dx,dy,dw,dh)
         let bounds = Rect { left: x0, top: y0, right: x1, bottom: y1 }
-        if thin_rows(mut c,src,s,d,r,bounds,mode) { return }
+        if c.state.antialias && thin_rows(mut c,src,s,d,r,bounds,mode) { return }
     }
     if mode != .None && std.num.min(sx,sy) < 1.0 &&
         (x0 > 0.5 || y0 > 0.5 || x1 < src.width.to_f64()-0.5 || y1 < src.height.to_f64()-0.5) {
@@ -487,6 +493,8 @@ pub fn Canvas.put_surface(mut c: Canvas, src: Surface, x: u32, y: u32) {
     let w = src.width.to_u64()
     for j in 0..src.height.to_u64() {
         let to = (y.to_u64()+j)*c.surface.width.to_u64()+x.to_u64()
-        std.buf.copy_from_slice(mut c.surface.pixels.items,to,pixels,j*w,w)
+        if c.half.len() != 0 {
+            for i in 0..w { c.half[to+i] = pack_half(normalized_rgba(pixels[j*w+i])) }
+        } else { std.buf.copy_from_slice(mut c.surface.pixels.items,to,pixels,j*w,w) }
     }
 }

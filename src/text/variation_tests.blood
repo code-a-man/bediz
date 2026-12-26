@@ -51,11 +51,12 @@ test "required variation substitutions use the matching axis interval and valida
               1,0,0,1,0,16,0,30,
               1,0,6,1,0,0xc000,0xe000,
               1,0,1,0,0,12,0,1,0] { bytes.push_u16_be(w) }
-    let active = required_lookups(bytes,[-0.5])?
+    let gsub = variation_gsub(bytes,[-0.5])?
+    let active = feature_lookups(gsub,0x7276726e)?
     assert active.len() == 1
-    assert required_lookups(bytes,[0.0])?.len() == 0
-    assert required_glyph(bytes,active.view_of(),5,10)? == 9
-    assert required_glyph(bytes,active.view_of(),4,10)? == 4
-    assert (try required_glyph(bytes,active.view_of(),5,9)).is_err()
-    assert (try required_lookups(bytes.view_of()[0..89],[-0.75])).is_err()
+    assert variation_gsub(bytes,[0.0])?.len() == 0
+    assert required_glyph(gsub,active.view_of(),5,10)? == 9
+    assert required_glyph(gsub,active.view_of(),4,10)? == 4
+    assert (try required_glyph(gsub,active.view_of(),5,9)).is_err()
+    assert (try variation_gsub(bytes.view_of()[0..89],[-0.75])).is_err()
 }

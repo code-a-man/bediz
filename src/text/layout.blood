@@ -1,0 +1,23 @@
+namespace bediz
+
+// A shaper can substitute a different number of glyphs than the input
+// contains code points. Origins include mark offsets in canvas coordinates.
+@derive(Copy)
+pub struct PositionedGlyph { id: u64, x: f64, y: f64 }
+
+pub struct TextLayout { width: f64 = 0.0, glyphs: Vec<PositionedGlyph> = [] }
+
+pub fn GlyphCache.font_data(cache: GlyphCache) -> [u8] {
+    cache.font.bytes.view_of()
+}
+
+priv fn layout_path(f: Font, layout: TextLayout, x: f64, y: f64, size: f64) -> Path fails { FontError } {
+    let path = Path.new()
+    let shape = Outline { points: [], flags: [], ends: [] }
+    let scale = size/f.units.to_f64()
+    for glyph in layout.glyphs {
+        if glyph.id >= f.glyphs { fail FontError.Malformed }
+        place_outline(f,glyph.id,mut shape,mut path,x+glyph.x,y+glyph.y,scale)?
+    }
+    move path
+}

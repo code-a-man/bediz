@@ -114,3 +114,55 @@ test "image opacity rows match channel arithmetic for all source and global alph
         }
     }
 }
+
+test "odd mip axes preserve the scalar tent weights across SIMD tails" {
+    let src = [0u32;120]
+    for i in 0..src.len() { src[i] = (i.to_u32()*35471391) ^ 0xc7f300ff }
+    for w in [8u64,9,11,16,17,39] {
+        for rows in [1u64,2,3] {
+            let dst = Vec.filled<u32>(w/2,0)
+            halve_row(src[1..1+w*rows],w,mut dst.view_of_mut())
+            for x in 0..dst.len() {
+                let expected = 0u32
+                for shift in [0u32,8,16,24] {
+                    let sum = 0u32
+                    let total = 0u32
+                    for r in 0..rows {
+                        for k in 0..2+w%2 {
+                            let wx = if w%2 == 1 && k == 1 { 2u32 } else { 1u32 }
+                            let wy = if rows == 3 && r == 1 { 2u32 } else { 1u32 }
+                            sum += wx*wy*((src[1+r*w+2*x+k] >> shift)&255)
+                            total += wx*wy
+                        }
+                    }
+                    expected |= (sum/total) << shift
+                }
+                assert dst[x] == expected
+            }
+        }
+    }
+}
+
+test "image reduction reads only the cropped RGBA rows at odd widths" {
+    let bytes = Vec.filled<u8>(17*7*4,0)
+    for i in 0..bytes.len() { bytes[i] = ((i*193+21)%256).to_u8() }
+    let crop = Surface.new(11,5)?
+    for y in 0..5u64 {
+        let at = ((y+1)*17+3)*4
+        read_rgba(bytes.view_of()[at..at+44],mut crop.pixels.slice_mut(y*11,(y+1)*11))
+    }
+    let half = half_image(crop)
+    for target in [crop,half] {
+        let got = ImageData.canvas_reduced_rows(17,7,3,1,11,5,1,target.width,target.height,{ at,mut dst =>
+            assert at/68 >= 1 && at/68 <= 5 && at%68 == 12 && dst.len() == 44
+            for i in 0..dst.len() { dst[i] = bytes[at+i] }
+        })?
+        let want = Vec.filled<u8>(target.pixels.len()*4,0)
+        write_rgba(target.pixels,mut want,.Png)
+        assert got.view_of().eq(want.view_of())
+    }
+    let invalid: Option<Vec<u8>> = try ImageData.canvas_reduced_rows(17,7,7,1,11,5,1,5,2,{ _,_ =>
+        assert false
+    })
+    assert invalid is .None
+}

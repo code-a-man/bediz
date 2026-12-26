@@ -9,7 +9,11 @@ pub enum Filter {
 }
 
 pub fn Canvas.clear_filters(mut c: Canvas) { c.state.filters.clear() }
-pub fn Canvas.add_filter(mut c: Canvas, filter: Filter) { c.state.filters.push(filter) }
+pub fn Canvas.add_filter(mut c: Canvas, filter: Filter) {
+    // Avoid quantizing a floating draw through a byte layer for an identity filter.
+    if c.half.len() != 0 && filter is .Brightness(t) && t == 1.0 { return }
+    c.state.filters.push(filter)
+}
 
 priv fn color_matrix(f: Filter) -> [f32; 9] {
     let base = [0.213f32, 0.715, 0.072, 0.213, 0.715, 0.072, 0.213, 0.715, 0.072]
@@ -258,7 +262,7 @@ priv fn composite_layer(mut c: Canvas, layer: Layer, tile: Rect, clip: Mask, cli
     if x0 >= x1 || y0 >= y1 { return }
     let out = c.surface.pixels.view_of_mut()
     for y in y0..y1 {
-        if !wide && masks == 0 && !clipped && (!c.opaque || c.state.op == .SourceOver) {
+        if c.half.len() == 0 && !wide && masks == 0 && !clipped && (!c.opaque || c.state.op == .SourceOver) {
             let i = (y-layer.y).to_u64()*layer.w+(x0-layer.x).to_u64()
             let j = y.to_u64()*width+x0.to_u64()
             let n = (x1-x0).to_u64()
@@ -274,7 +278,9 @@ priv fn composite_layer(mut c: Canvas, layer: Layer, tile: Rect, clip: Mask, cli
             let src = if x >= layer.x && y >= layer.y && x < layer.x+layer.w.to_i64() && y < layer.y+layer.h.to_i64() {
                 layer.pixels[(y-layer.y).to_u64()*layer.w+(x-layer.x).to_u64()]
             } else { 0u32 }
-            out[i] = masked_composite(src, out[i], c.state.op, a)
+            if c.half.len() != 0 {
+                composite_half(mut c.half[i],normalized_rgba(src),c.state.op,1.0f32,unit(a))
+            } else { out[i] = masked_composite(src, out[i], c.state.op, a) }
         }
     }
 }

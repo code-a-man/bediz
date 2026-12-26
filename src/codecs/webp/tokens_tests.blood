@@ -1,0 +1,12 @@
+namespace bediz
+
+test "VP8 partition carries across byte boundaries" {
+    // Three carry propagations in this stream. Compare the complete
+    // partition against the bit-at-a-time coder from RFC 6386 section 7.
+    let w = Vp8Writer { data: [] }
+    for i in 0..96u32 {
+        vp8_bit(mut w,(i*31+3)%256,(i*47+3)%113 < 51)
+    }
+    vp8_finish(mut w)
+    assert std.bytes.eq(w.data,[72u8,185,42,221,77,52,41,64,27,17,24,79,80,14,23,1,16,25,60,0,0,0])
+}

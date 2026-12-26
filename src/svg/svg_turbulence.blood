@@ -1,0 +1,96 @@
+namespace bediz
+
+// SVG 1.1 feTurbulence specifies the Park–Miller sequence and channel
+// order. Quantize the unit gradients to the same 16-bit grid as the
+// reference shader before sampling the lattice.
+priv fn noise_random(mut state: u64) -> u64 {
+    state = (state*16807)%2147483647
+    state
+}
+
+priv fn noise_component(x: f32) -> f32 {
+    let n = ((x+1.0f32)*32767.5f32).round()
+    std.f32.fma(n,2.0f32/65535.0f32,-1.0f32)
+}
+
+priv fn noise_lattice(seed: f64, mut permutation: [u64], mut gradients: [[f32;2]]) {
+    let n = std.num.clamp(seed,-2147483648.0,2147483646.0).to_i64()
+    let state = (if n <= 0 { 1-(n%2147483646) } else { n }).to_u64()
+    for gradient in mut gradients {
+        let x = (noise_random(mut state)%512).to_f32()-256.0f32
+        let y = (noise_random(mut state)%512).to_f32()-256.0f32
+        let len = (x*x+y*y).sqrt()
+        if len > 0.0 { gradient = [noise_component(x/len),noise_component(y/len)] }
+    }
+    for i in 0..256u64 { permutation[i] = i }
+    for i in 0..255u64 {
+        let j = noise_random(mut state)%256
+        std.slice.swap(mut permutation,255-i,j)
+    }
+}
+
+@inline
+priv fn noise_dot(v: [f32;2], x: f32, y: f32) -> f32 {
+    std.f32.fma(v[0],x,v[1]*y)
+}
+
+priv fn noise_sample(x: f32, y: f32, perm: [u64], gradients: [[f32;2]], mut rgba: [f32;4],
+                     factor: f32, fractal: bool) {
+    let ix = x.floor().to_i64().to_u64()&255
+    let iy = y.floor().to_i64().to_u64()&255
+    let a = perm[ix]+iy
+    let b = perm[(ix+1)&255]+iy
+    let keys = [perm[a&255],perm[b&255],perm[(a+1)&255],perm[(b+1)&255]]
+    let u = x-x.floor()
+    let v = y-y.floor()
+    let sx = u*u*(3.0f32-2.0f32*u)
+    let sy = v*v*(3.0f32-2.0f32*v)
+    for c in 0..4u64 {
+        let off = 256*c
+        let p = noise_dot(gradients[off+keys[0]],u,v)
+        let q = noise_dot(gradients[off+keys[1]],u-1.0f32,v)
+        let r = noise_dot(gradients[off+keys[2]],u,v-1.0f32)
+        let s = noise_dot(gradients[off+keys[3]],u-1.0f32,v-1.0f32)
+        let top = std.f32.fma(q-p,sx,p)
+        let bottom = std.f32.fma(s-r,sx,r)
+        let value = std.f32.fma(bottom-top,sy,top)
+        rgba[c] += factor*(if fractal { value } else { value.abs() })
+    }
+}
+
+priv fn filter_noise(buf: [u8], tag: xml.Token, t: svg.Transform, linear: bool, mut layer: svg.Canvas,
+                     mut budget: u64) fails { InvalidSvg } {
+    let (fx,fy) = svg_deviation(effect_value(buf,tag,"baseFrequency"))
+    let fractal = effect_value(buf,tag,"type") == "fractalNoise"
+    let n = std.num.clamp(effect_length(buf,tag,"numOctaves",1.0,1.0),0.0,255.0).to_u64()
+    let cost = n*layer.width*layer.height
+    if cost > budget { fail InvalidSvg {} }
+    budget -= cost
+    let perm = [0u64;256]
+    let gradients = [[0.0f32;2];1024]
+    noise_lattice(effect_length(buf,tag,"seed",1.0,0.0),mut perm,mut gradients)
+    let transform = ramp_matrix(t)
+    for j in 0..layer.height {
+        for i in 0..layer.width {
+            let .Some(p) = local_query(transform,i.to_f64()+0.5,j.to_f64()+0.5) else { continue }
+            let x = (p.x.to_f32()+0.5f32)*fx.to_f32()
+            let y = (p.y.to_f32()+0.5f32)*fy.to_f32()
+            let rgba = [0.0f32;4]
+            let factor = 1.0f32
+            for _ in 0..n {
+                if !x.is_finite() || !y.is_finite() { break }
+                noise_sample(x,y,perm,gradients,mut rgba,factor,fractal)
+                x *= 2.0f32
+                y *= 2.0f32
+                factor *= 0.5f32
+            }
+            if fractal { for c in mut rgba { c = c*0.5f32+0.5f32 } }
+            let pixel = 0u32
+            for k in 0..4u64 {
+                let value = if k == 3 { rgba[3] } else { rgba[3]*std.num.clamp(rgba[k],0.0f32,1.0f32) }
+                pixel = (pixel<<8)|(std.num.clamp(value,0.0f32,1.0f32)*255.0f32).round_ties_even().to_u32()
+            }
+            std.bytes.store_u32_be_slice(mut layer.pixels,(j*layer.width+i)*4,if linear { svg_blur_color(pixel,false) } else { pixel })
+        }
+    }
+}

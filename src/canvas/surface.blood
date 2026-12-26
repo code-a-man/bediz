@@ -9,7 +9,7 @@ pub struct Surface {
 
 pub fn Surface.new(width: u32, height: u32, background: u32 = 0) -> Surface fails { image.Error } {
     let count = width.to_u64() * height.to_u64()
-    if count == 0 || count > image.DEFAULT_MAX_PIXELS {
+    if count == 0 || count > image.MAX_RASTER_PIXELS {
         fail image.Error.PixelLimit { w: width, h: height }
     }
     Surface { width, height, pixels: Vec.filled<u32>(count, premul(background,255)) }
@@ -97,8 +97,11 @@ pub fn Surface.width(s: Surface) -> u32 { s.width }
 pub fn Surface.height(s: Surface) -> u32 { s.height }
 
 pub fn Surface.decode(bytes: [u8]) -> Surface fails { image.Error } {
-    let decoded = image.decode(bytes, image.Caps.default())?
-    let source = png_color_space(bytes)
+    let (decoded,source) = decode_raster(bytes)?
+    decoded_surface(move decoded,source)
+}
+
+priv fn decoded_surface(move decoded: image.Image, source: ColorSpace) -> Surface {
     if source != .SRGB {
         let d = ImageData { w: decoded.w, h: decoded.h, data: move decoded.pixels }
         d.convert_colors(source,.SRGB)
@@ -145,22 +148,35 @@ priv fn rgba(s: Surface, black_matte: bool, stored: bool = false) -> image.Image
     image.Image { w: s.width, h: s.height, pixels: move pixels }
 }
 
-pub fn Canvas.data(c: Canvas) -> Vec<u8> { packed_rgba(c.surface.pixels, 0) }
+pub fn Canvas.data(c: Canvas) -> Vec<u8> {
+    if c.half.len() == 0 { return packed_rgba(c.surface.pixels,0) }
+    let data = Vec.with_capacity_u8(c.half.len()*8)
+    for p in c.half { for v in p { data.push_u16_le(v.to_bits()) } }
+    move data
+}
+
+priv fn codec_image(c: Canvas, matte: bool) -> image.Image {
+    if c.half.len() != 0 { return rgba(float_surface(c,true),matte,true) }
+    rgba(c.surface,matte,c.opaque)
+}
 
 pub fn Surface.png(s: Surface) -> Vec<u8> fails { image.Error } {
     image.png_encode(rgba(s, false))?
 }
 
 pub fn Canvas.jpeg(c: Canvas, quality: u32) -> Vec<u8> fails { image.Error } {
-    image.jpeg_encode(rgba(c.surface, true, c.opaque), quality)?
+    image.jpeg_encode(codec_image(c,true), quality)?
 }
 
 pub fn Canvas.jpeg_420(c: Canvas, quality: u32) -> Vec<u8> fails { image.Error } {
-    image.jpeg_encode_420(rgba(c.surface, true, c.opaque), quality)?
+    image.jpeg_encode_420(codec_image(c,true), quality)?
 }
 
-pub fn Canvas.webp(c: Canvas) -> Vec<u8> fails { image.Error } {
-    image.webp_encode(rgba(c.surface, false, c.opaque))?
+pub fn Canvas.webp(c: Canvas, quality: f64 = 100.0) -> Vec<u8> fails { image.Error } {
+    if !(quality >= 0.0 && quality <= 100.0) { fail image.Error.Malformed }
+    let src = codec_image(c,false)
+    if quality == 100.0 { return image.webp_encode(src)? }
+    webp_lossy(move src,quality)?
 }
 
 // A span has constant coverage. Packed addition is safe because each channel
@@ -215,6 +231,7 @@ priv fn span(mut s: Surface, y: u64, start: u64, end: u64, color: u32, coverage:
 // Consume a finished canvas when the caller can copy native words
 // directly to a little-endian RGBA byte buffer.
 pub fn Canvas.into_rgba_le(move c: Canvas) -> Vec<u32> {
+    if c.half.len() != 0 { c.finish_float16(false) }
     let pixels = c.surface.pixels.view_of_mut()
     for pixel in mut pixels { pixel = pixel.swap_bytes() }
     move c.surface.pixels

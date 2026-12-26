@@ -1,0 +1,59 @@
+namespace bediz
+
+test "lossy WebP preserves alpha across partial macroblocks" {
+    for w in [1u32,9,16,17,47] {
+        let c = Canvas.new(w,19)?
+        for y in 0..19u32 {
+            for x in 0..w { c.put_pixel(x.to_i64(),y.to_i64(),0x18c86400 | ((x*31+y*7) & 255)) }
+        }
+        let encoded = c.webp(80.0)?
+        let decoded = Surface.decode(encoded)?
+        for y in 0..19u32 {
+            for x in 0..w {
+                let p = decoded.pixel(x.to_i64(),y.to_i64())
+                assert (p & 255) == ((x*31+y*7) & 255)
+            }
+        }
+    }
+}
+
+test "VP8 emits independent keyframes with accurate flat colors" {
+    let c = Canvas.new(33,41,0x18c864ff)?
+    let bytes = c.webp(85.0)?
+    let decoded = Surface.decode(bytes)?
+    for y in 0..41i64 {
+        for x in 0..33i64 {
+            let p = decoded.pixel(x,y)
+            assert ((p >> 24).to_i32()-24).abs() <= 6
+            assert (((p >> 16) & 255).to_i32()-200).abs() <= 6
+            assert (((p >> 8) & 255).to_i32()-100).abs() <= 6
+        }
+    }
+}
+
+test "WebP predicts adjacent blocks with adaptive token probabilities" {
+    let c = Canvas.new(129,131)?
+    for y in 0..131i64 {
+        for x in 0..129i64 {
+            let r = x.to_u32()*2%256
+            let g = y.to_u32()*2%256
+            c.put_pixel(x,y,(r << 24) | (g << 16) | ((r ^ g) << 8) | 255)
+        }
+    }
+    let high = c.webp(92.0)?
+    let low = c.webp(10.0)?
+    assert low.len() < high.len()
+    assert std.bytes.eq(c.webp()?,c.webp(100.0)?)
+    let decoded = Surface.decode(high)?
+    let error = 0i64
+    for y in 0..131i64 {
+        for x in 0..129i64 {
+            let a = c.surface.pixel(x,y)
+            let b = decoded.pixel(x,y)
+            for shift in [8u32,16,24] {
+                error += (((a >> shift) & 255).to_i64()-((b >> shift) & 255).to_i64()).abs()
+            }
+        }
+    }
+    assert error < 129*131*3*8
+}

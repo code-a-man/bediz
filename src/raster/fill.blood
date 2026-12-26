@@ -27,7 +27,7 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
         .UnclippedMask => (0u32, false, true, false)
     }
     if determinant(m) == 0.0 { return }
-    if c.browser_coverage && !clear && !collect && !(target is .Glyph) && !(target is .LayerMask { bounds: _ }) &&
+    if c.state.antialias && c.browser_coverage && !clear && !collect && !(target is .Glyph) && !(target is .LayerMask { bounds: _ }) &&
         grid_ellipse(mut c,path,m,target,false,mut mask) { return }
     let clip = if target is .LayerMask { bounds } { bounds } else if clipped { c.state.clip } else { full_rect(c) }
     let left = clip.right
@@ -67,7 +67,7 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
                     || (p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x)
             }
         }
-        if path.contours.len() == 1 && points.len() >= 128 && !(target is .Glyph) &&
+        if c.state.antialias && path.contours.len() == 1 && points.len() >= 128 && !(target is .Glyph) &&
             paint_ribbon(mut c.surface, mut mask, points, clip, capture, color, clear) { return }
         if path.contours.len() == 1 { edges.reserve(points.len()) }
         if separate { starts.push(edges.len()) }
@@ -104,6 +104,10 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
     // A single closed rectangle has no winding ambiguity. Use the same
     // clipped bounds as the general path, including fractional edges.
     if capture { mask = new_mask(bounds, target is .Glyph) }
+    if !c.state.antialias {
+        scan_aliased(mut c.surface, mut mask, mut edges, rounded_pixels(bounds), rule, capture, color, clear)
+        return
+    }
     if !capture && rectangle {
         draw_rect(mut c.surface, bounds, color, clear)
         return

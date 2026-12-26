@@ -1,98 +1,271 @@
 namespace bediz
 
-// Retain only offsets into the validated XML. The caller owns the document
-// for the duration of a draw. Definitions can follow the elements using them.
+// Retain only offsets into the validated XML. Definitions can come after
+// their uses, and layer elements are recorded in closing-tag order.
 priv struct SvgPart { tag: xml.Token, inner_end: u64, end: u64 }
+
+@derive(Copy)
+priv struct SvgBudget { pixels: u64 = image.DEFAULT_MAX_PIXELS, filters: u64 = 134217728, depth: u64 = 0 }
+
+priv struct SvgLayer { part: SvgPart, parents: Vec<xml.Token> }
 
 priv struct SvgClips {
     start: u64 = 0, end: u64 = 0, bom: u64 = 0
-    layers: Vec<SvgPart>, defs: Vec<SvgPart>, masks: Vec<SvgPart>
+    root: svg.Transform = svg.tf_identity()
+    layers: Vec<SvgLayer>, defs: Vec<SvgPart>, masks: Vec<SvgPart>
 }
 
-priv fn svg_part(mut plan: SvgClips, buf: [u8], depth: u64, tag: xml.Token, last: xml.Token) {
-    if depth == 0 {
+priv fn effect_value(buf: [u8], tag: xml.Token, key: str) -> str {
+    if tag.attr(buf,"style") is .Some(style) {
+        let text = style.value(buf)
+        let start = 0u64
+        let result = ""
+        while start < text.len() {
+            let end = text.find_from(";",start) ?? text.len()
+            let rule = text[start..end]
+            start = end+1
+            let .Ok(i) = try rule.find(":") else { continue }
+            if rule[0..i].trim() == key { result = rule[i+1..rule.len()].trim() }
+        }
+        if !result.is_empty() { return result }
+    }
+    let .Some(a) = tag.attr(buf,key) else { return "" }
+    a.value(buf).trim()
+}
+
+priv fn effect_ref(buf: [u8], tag: xml.Token, key: str) -> str {
+    let ref = effect_value(buf,tag,key)
+    if !ref.starts_with("url(") || !ref.ends_with(")") { return "" }
+    let name = ref[4..ref.len()-1].trim()
+    if name.len() > 1 && (name.byte(0) == 34 || name.byte(0) == 39) && name.byte(name.len()-1) == name.byte(0) {
+        name = name[1..name.len()-1].clone()
+    }
+    if name.starts_with("#") { name[1..name.len()].clone() } else { "" }
+}
+
+priv fn svg_part(mut plan: SvgClips, buf: [u8], stack: Vec<xml.Token>, tag: xml.Token, last: xml.Token) {
+    if stack.len() == 0 {
+        plan.root = svg_tag_transform(buf,tag)
         plan.start = tag.end
         plan.end = last.start
         return
     }
     let p = SvgPart { tag, inner_end: std.num.max(tag.end,last.start), end: last.end }
-    if tag.named(buf,"clipPath") { plan.masks.push(move p) }
-    else if depth == 1 {
-        if tag.named(buf,"defs") { plan.defs.push(move p) }
-        else if tag.attr(buf,"clip-path") is .Some(a) {
-            let ref = std.text.trim(a.value(buf))
-            if std.text.starts_with(ref,"url(#") && std.text.ends_with(ref,")") { plan.layers.push(move p) }
-        }
+    if tag.named(buf,"clipPath") || tag.named(buf,"mask") || tag.named(buf,"filter") { plan.masks.push(move p); return }
+    if tag.named(buf,"defs") {
+        if stack.len() == 1 { plan.defs.push(move p) }
+        return
     }
+    if plan.layers.len() > 64 { return }
+    if !tag.named(buf,"svg") && !tag.named(buf,"image") {
+        if tag.attr(buf,"clip-path").is_none() && tag.attr(buf,"mask").is_none() &&
+           tag.attr(buf,"filter").is_none() && tag.attr(buf,"style").is_none() { return }
+        if effect_ref(buf,tag,"clip-path").is_empty() && effect_ref(buf,tag,"mask").is_empty() &&
+           effect_ref(buf,tag,"filter").is_empty() { return }
+    }
+    for i in 1..stack.len() {
+        if !stack[i].named(buf,"g") && !stack[i].named(buf,"svg") { return }
+    }
+    plan.layers.push(SvgLayer { part: move p, parents: stack.slice(1,stack.len()) })
 }
 
-priv fn svg_mask_tag(mut xml_data: Vec<u8>, buf: [u8], tag: xml.Token) {
-    xml_data.push_bytes(b"<g")
-    if tag.attr(buf,"transform") is .Some(attr) {
-        xml_data.push(32)
-        xml_data.push_bytes(buf[attr.name_start..attr.value_end+1])
-    }
-    xml_data.push(62)
-}
-
-priv fn svg_layer(buf: [u8], plan: SvgClips, from: u64, to: u64) -> Vec<u8> {
+// A split may fall inside a transformed group. Reopen its ancestor tags and
+// close any unfinished groups so every slice is a well-formed SVG document.
+priv fn svg_section(buf: [u8], plan: SvgClips, from: u64, to: u64,
+                    open: [xml.Token], close: [xml.Token]) -> Vec<u8> {
     let data: Vec<u8> = []
     data.push_bytes(buf[0..plan.start])
     for p in plan.defs {
         if p.tag.start < from || p.end > to { data.push_bytes(buf[p.tag.start..p.end]) }
     }
+    for tag in open {
+        // A nested SVG establishes its own viewport. The reference loader
+        // applies group transforms but ignores transform on this element.
+        if tag.named(buf,"svg") && tag.attr(buf,"transform") is .Some(a) {
+            data.push_bytes(buf[tag.start..a.name_start])
+            data.push_bytes(buf[a.value_end+1..tag.end])
+        } else { data.push_bytes(buf[tag.start..tag.end]) }
+    }
     data.push_bytes(buf[from..to])
+    for i in 0..close.len() {
+        data.push_bytes(b"</")
+        data.push_bytes(close[close.len()-i-1].qualified(buf))
+        data.push(62)
+    }
     data.push_bytes(buf[plan.end..buf.len()])
     move data
 }
 
-// Render each top-level user-space clip in the same device viewport as
-// the paint it covers. A clip affects neither the backdrop nor later draws.
-priv fn svg_layers(bytes: [u8], plan: SvgClips, vp: svg.Viewport, mut target: svg.Canvas) fails { InvalidSvg } {
-    let buf = bytes[plan.bom..bytes.len()]
-    let count = vp.width*vp.height
-    let n = plan.layers.len()
-    if n > 64 || n*count > 33554432 || n*buf.len() > 67108864 { fail InvalidSvg {} }
+priv fn svg_canvas(vp: svg.Viewport) -> svg.Canvas fails { InvalidSvg } {
     let .Ok(layer) = try svg.canvas_try_new(vp.width,vp.height) else { fail InvalidSvg {} }
-    let .Ok(mask) = try svg.canvas_try_new(vp.width,vp.height) else { fail InvalidSvg {} }
-    let ctx = svg.svg_context_new()
-    let pos = plan.start
-    for p in plan.layers {
-        let .Some(attr) = p.tag.attr(buf,"clip-path") else { continue }
-        let key = std.text.trim(attr.value(buf))
+    move layer
+}
+
+priv fn svg_over(mut target: svg.Canvas, src: svg.Canvas) {
+    for i in 0..src.width*src.height {
+        let at = i*4
+        if src.pixels[at+3] == 0 { continue }
+        let pixel = std.bytes.load_u32_be(src.pixels,at)
+        let dst = std.bytes.load_u32_be(target.pixels,at)
+        std.bytes.store_u32_be_slice(mut target.pixels,at,composite(pixel,dst,.SourceOver))
+    }
+}
+
+priv fn svg_paint_section(data: [u8], vp: svg.Viewport, paint_servers: bool,
+                          mut target: svg.Canvas, mut ctx: svg.Context) fails { InvalidSvg } {
+    if paint_servers {
+        let paint = svg_canvas(vp)?
+        if (try gradient_paths(data,vp,mut paint)) is .Ok(_) {
+            svg_over(mut target,paint)
+            return
+        }
+    }
+    svg.render_svg_into(data,vp,0,false,mut target,mut ctx)
+}
+
+priv fn svg_mask_layer(buf: [u8], plan: SvgClips, m: SvgPart, vp: svg.Viewport, paint_servers: bool,
+                       mut layer: svg.Canvas, mut ctx: svg.Context) fails { InvalidSvg } {
+    let clip = m.tag.named(buf,"clipPath")
+    let alpha = clip || effect_value(buf,m.tag,"mask-type") == "alpha"
+    let bbox = effect_value(buf,m.tag,if clip { "clipPathUnits" } else { "maskContentUnits" }) == "objectBoundingBox"
+    let bounds = svg_ink_bounds(layer)
+    if bounds.left >= bounds.right || bounds.top >= bounds.bottom { return }
+    let extent = if clip { bounds } else { effect_region(buf,m.tag,"maskUnits",vp,bounds) }
+    let local = vp
+    if bbox {
+        local.root_tf = svg.tf_mul(svg.tf_translate(bounds.left,bounds.top),
+                                    svg.tf_scale(bounds.right-bounds.left,bounds.bottom-bounds.top))
+        local.ref_w = 1.0
+        local.ref_h = 1.0
+    }
+    let data: Vec<u8> = []
+    data.push_bytes(b"<svg>")
+    for p in plan.defs { data.push_bytes(buf[p.tag.start..p.end]) }
+    data.push_bytes(b"<g")
+    let attrs = m.tag.attrs(buf)
+    loop {
+        let .Some(attr) = attrs.next(buf) else { break }
+        if std.bytes.eq(attr.qualified(buf),"id") { continue }
+        data.push(32)
+        data.push_bytes(buf[attr.name_start..attr.value_end+1])
+    }
+    data.push(62)
+    data.push_bytes(buf[m.tag.end..m.inner_end])
+    data.push_bytes(b"</g></svg>")
+    let mask = svg_canvas(vp)?
+    svg_paint_section(data,local,paint_servers,mut mask,mut ctx)?
+    for i in 0..vp.width*vp.height {
+        let at = i*4
+        if layer.pixels[at+3] == 0 { continue }
+        let x = (i%vp.width).to_f64()
+        let y = (i/vp.width).to_f64()
+        if x < extent.left || x >= extent.right || y < extent.top || y >= extent.bottom {
+            std.bytes.store_u32_be_slice(mut layer.pixels,at,0)
+            continue
+        }
+        // Premultiplied channels already contain mask opacity.
+        let a = if alpha { mask.pixels[at+3].to_u32() } else {
+            (2126*mask.pixels[at].to_u32()+7152*mask.pixels[at+1].to_u32()+
+             722*mask.pixels[at+2].to_u32()+5000)/10000
+        }
+        let pixel = std.bytes.load_u32_be(layer.pixels,at)
+        std.bytes.store_u32_be_slice(mut layer.pixels,at,scale_pixel(pixel,a))
+    }
+}
+
+priv fn svg_effects(buf: [u8], plan: SvgClips, item: SvgLayer, vp: svg.Viewport, paint_servers: bool,
+                    mut layer: svg.Canvas, mut ctx: svg.Context, mut budget: SvgBudget) fails { InvalidSvg } {
+    for key in ["filter","clip-path","mask"] {
+        let ref = effect_ref(buf,item.part.tag,key)
+        if ref.is_empty() { continue }
         for m in plan.masks {
+            if !m.tag.named(buf,if key == "clip-path" { "clipPath" } else { key }) { continue }
             let .Some(id) = m.tag.attr(buf,"id") else { continue }
-            if key != "url(#${id.value(buf)})" { continue }
-            if m.tag.attr(buf,"clipPathUnits") is .Some(unit) {
-                if unit.value(buf) == "objectBoundingBox" { break }
-            }
-            if pos < p.tag.start {
-                let prior = svg_layer(buf,plan,pos,p.tag.start)
-                svg.render_svg_into(prior,vp,0,false,mut target,mut ctx)
-            }
-            let data = svg_layer(buf,plan,p.tag.start,p.end)
-            svg.render_svg_into(data,vp,0,true,mut layer,mut ctx)
-            let clip: Vec<u8> = []
-            clip.push_bytes(b"<svg>")
-            svg_mask_tag(mut clip,buf,p.tag)
-            svg_mask_tag(mut clip,buf,m.tag)
-            clip.push_bytes(buf[m.tag.end..m.inner_end])
-            clip.push_bytes(b"</g></g></svg>")
-            svg.render_svg_into(clip,vp,0,true,mut mask,mut ctx)
-            for i in 0..count {
-                let at = i*4
-                let a = mask.pixels[at+3].to_u32()
-                if a == 0 || layer.pixels[at+3] == 0 { continue }
-                let src = std.bytes.load_u32_be(layer.pixels,at)
-                let dst = std.bytes.load_u32_be(target.pixels,at)
-                std.bytes.store_u32_be_slice(mut target.pixels,at,masked_composite(src,dst,.SourceOver,a))
-            }
-            pos = p.end
+            if ref != id.value(buf) { continue }
+            if key == "filter" { svg_filter(buf,m,vp,mut layer,mut budget.filters)? }
+            else { svg_mask_layer(buf,plan,m,vp,paint_servers,mut layer,mut ctx)? }
             break
         }
     }
-    if pos < plan.end {
-        let tail = svg_layer(buf,plan,pos,plan.end)
-        svg.render_svg_into(tail,vp,0,false,mut target,mut ctx)
+}
+
+// Walk backwards to select direct children, then paint in document order.
+// Each effect sees only its own contents, including any nested layers.
+priv fn svg_range(buf: [u8], plan: SvgClips, upto: u64, vp: svg.Viewport, root: [f64;2], paint_servers: bool,
+                  mut target: svg.Canvas, mut ctx: svg.Context, mut budget: SvgBudget) fails { InvalidSvg } {
+    let outer = upto == plan.layers.len()
+    let nested_svg = !outer && plan.layers[upto].part.tag.named(buf,"svg")
+    let from = if outer { plan.start } else if nested_svg { plan.layers[upto].part.tag.end } else { plan.layers[upto].part.tag.start }
+    let to = if outer { plan.end } else if nested_svg { plan.layers[upto].part.inner_end } else { plan.layers[upto].part.end }
+    let children: Vec<u64> = []
+    let limit = to
+    for k in 0..upto {
+        let index = upto-1-k
+        let part = plan.layers[index].part
+        if part.tag.start < from || part.end > limit { continue }
+        children.push(index)
+        limit = part.tag.start
     }
+    let pos = from
+    let parents: Vec<xml.Token> = if outer { [] } else { plan.layers[upto].parents.clone() }
+    if nested_svg { parents.push(plan.layers[upto].part.tag) }
+    let open = parents.clone()
+    while !children.is_empty() {
+        let .Ok(i) = try children.pop() else { break }
+        let item = plan.layers[i]
+        if pos < item.part.tag.start {
+            let prior = svg_section(buf,plan,pos,item.part.tag.start,open,item.parents)
+            svg_paint_section(prior,vp,paint_servers,mut target,mut ctx)?
+        }
+        pos = item.part.end
+        open = item.parents.clone()
+        let tag = item.part.tag
+        let transform = svg_layer_transform(buf,plan,item)
+        let local = vp
+        local.root_tf = svg.tf_mul(vp.root_tf,transform)
+        if !local.root_tf.is_finite() { fail InvalidSvg {} }
+        let layer = svg_canvas(vp)?
+        if tag.named(buf,"image") {
+            // Image percentages resolve against the document viewBox before
+            // the nested viewport maps and clips the image.
+            let image_vp = local
+            image_vp.ref_w = root[0]
+            image_vp.ref_h = root[1]
+            svg_image_layer(buf,item,image_vp,mut layer,mut budget)?
+        } else if tag.named(buf,"svg") {
+            let window = svg_window(buf,tag,vp,vp.ref_w,vp.ref_h)
+            if window.w <= 0.0 || window.h <= 0.0 { continue }
+            let doc = svg_root(tag,buf,.System)
+            if doc.view.w == 0.0 || doc.view.h == 0.0 { continue }
+            let (fit,ref_w,ref_h) = svg_fit(doc,window.w,window.h)
+            let nested = svg.tf_mul(svg.tf_translate(window.x,window.y),fit)
+            let .Some(inverse) = transform.invert() else { continue }
+            let inner = local
+            inner.ref_w = ref_w
+            inner.ref_h = ref_h
+            // Section rendering replays all explicit ancestor transforms.
+            // Cancel that suffix after inserting the child viewport mapping.
+            inner.root_tf = svg.tf_mul(local.root_tf,svg.tf_mul(nested,inverse))
+            if !inner.root_tf.is_finite() { fail InvalidSvg {} }
+            svg_range(buf,plan,i,inner,root,paint_servers,mut layer,mut ctx,mut budget)?
+            if effect_value(buf,tag,"overflow") != "visible" { svg_view_clip(local,window,mut layer) }
+        } else {
+            svg_range(buf,plan,i,vp,root,paint_servers,mut layer,mut ctx,mut budget)?
+        }
+        svg_effects(buf,plan,item,local,paint_servers,mut layer,mut ctx,mut budget)?
+        svg_over(mut target,layer)
+    }
+    if pos < to {
+        let tail = svg_section(buf,plan,pos,to,open,parents)
+        svg_paint_section(tail,vp,paint_servers,mut target,mut ctx)?
+    }
+}
+
+priv fn svg_layers(bytes: [u8], plan: SvgClips, vp: svg.Viewport, paint_servers: bool,
+                   mut target: svg.Canvas, mut budget: SvgBudget) fails { InvalidSvg } {
+    let buf = bytes[plan.bom..bytes.len()]
+    let n = plan.layers.len()
+    if n > 64 || n*vp.width*vp.height > 33554432 || n*buf.len() > 67108864 { fail InvalidSvg {} }
+    let ctx = svg.svg_context_new()
+    svg_range(buf,plan,n,vp,[vp.ref_w,vp.ref_h],paint_servers,mut target,mut ctx,mut budget)?
 }

@@ -1,0 +1,17 @@
+namespace bediz
+
+// Each frame carries its own palette. The logical screen still needs a
+// background color for readers that implement restore-to-background disposal.
+pub fn gif_header(width: u16, height: u16, repeat: Option<u16> = .Some(0)) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(38)
+    out.push_bytes(b"GIF89a")
+    out.push_u16_le(width)
+    out.push_u16_le(height)
+    out.push_bytes(b"\x80\x00\x00\x00\x00\x00\x00\x00\x00")
+    if repeat is .Some(count) {
+        out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+        out.push_u16_le(count)
+        out.push(0)
+    }
+    move out
+}

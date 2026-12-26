@@ -84,7 +84,7 @@ priv fn ellipse_clip(c: Canvas, path: Path) -> Option<Mask> {
 pub fn Canvas.clip_path(mut c: Canvas, path: Path, rule: FillRule) {
     let mask = Mask { bytes: [] }
     let matrix = c.state.matrix
-    if !grid_ellipse(mut c,path,matrix,.UnclippedMask,true,mut mask) { mask = ellipse_clip(c,path) ?? Mask { bytes: [] } }
+    if c.state.antialias && !grid_ellipse(mut c,path,matrix,.UnclippedMask,true,mut mask) { mask = ellipse_clip(c,path) ?? Mask { bytes: [] } }
     if mask.bytes.len() == 0 {
         let m = c.state.matrix
         raster(mut c, path, rule, m, .UnclippedMask, mut mask)
@@ -107,12 +107,12 @@ pub fn Canvas.clip_path(mut c: Canvas, path: Path, rule: FillRule) {
 }
 
 priv fn direct(c: Canvas, clear: bool) -> bool {
-    c.masks.len() == 0 && (clear || (c.state.op == .SourceOver && c.state.alpha == 255 && !casts_shadow(c) && c.state.filters.len() == 0))
+    c.half.len() == 0 && c.masks.len() == 0 && (clear || (c.state.op == .SourceOver && c.state.alpha == 255 && !casts_shadow(c) && c.state.filters.len() == 0))
 }
 
 priv fn cacheable_fill(c: Canvas) -> bool {
     let r = c.state.clip
-    direct(c,false) && c.planes.len() == 0 && r.left == 0.0 && r.top == 0.0 &&
+    c.state.antialias && direct(c,false) && c.planes.len() == 0 && r.left == 0.0 && r.top == 0.0 &&
         r.right == c.surface.width.to_f64() && r.bottom == c.surface.height.to_f64()
 }
 
@@ -249,13 +249,18 @@ priv enum SourceKind { Pixels, Glyphs, Image, Solid(u32), Gradient, Clear }
 
 priv fn composite_path(mut c: Canvas, path: Path, rule: FillRule, paint: Paint, clear: bool) {
     let kind = if clear { SourceKind.Clear } else if paint.shader is .Solid(color) { SourceKind.Solid(color) } else { SourceKind.Gradient }
-    composite_source(mut c, path, rule, kind, { u, v, alpha, x, y =>
+    composite_shaders(mut c, path, rule, kind, { u, v, alpha, x, y =>
         premul(sample(paint, u, v, x, y), alpha)
-    })
+    },{ u,v => .Some(gradient_half(paint,u,v)) })
 }
 
 priv fn composite_source(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind,
                          shade: (f64, f64, u32, u64, u64) -> u32) {
+    composite_shaders(mut c,path,rule,kind,shade,{ _,_ => .None })
+}
+
+priv fn composite_shaders(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind,
+                         shade: (f64, f64, u32, u64, u64) -> u32, floating: (f64,f64) -> Option<[f32;4]>) {
     let m = c.state.matrix
     let det = determinant(m)
     if det == 0.0 { return }
@@ -282,7 +287,7 @@ priv fn composite_source(mut c: Canvas, path: Path, rule: FillRule, kind: Source
             return
         }
         cast_shadow(mut c, path, rule, kind, shade)
-        if kind is .Solid(color) && c.state.op == .SourceOver && c.state.alpha == 255 && c.masks.len() == 0 {
+        if c.half.len() == 0 && kind is .Solid(color) && c.state.op == .SourceOver && c.state.alpha == 255 && c.masks.len() == 0 {
             let unused = Mask { bytes: [] }
             raster(mut c, path, rule, m, .Surface { color, clear: false }, mut unused)
             return
@@ -292,15 +297,16 @@ priv fn composite_source(mut c: Canvas, path: Path, rule: FillRule, kind: Source
     if !c.browser_coverage || !grid_polygon(mut c,path,0,rule,true,mut shape) || shape.bytes.len() == 0 {
         raster(mut c, path, rule, m, if wide { .UnclippedMask } else { .ClippedMask }, mut shape)
     }
-    composite_mask(mut c,path,kind,shape,shade)
+    composite_mask(mut c,path,kind,shape,shade,floating)
 }
 
 priv fn composite_mask(mut c: Canvas, path: Path, kind: SourceKind, shape: Mask,
-                       shade: (f64, f64, u32, u64, u64) -> u32) {
+                       shade: (f64, f64, u32, u64, u64) -> u32, floating: (f64,f64) -> Option<[f32;4]>) {
     let m = c.state.matrix
     let det = determinant(m)
     let clear = kind is .Clear || c.state.op == .Clear
     let wide = !clear && unbounded(c.state.op)
+    if c.half.len() != 0 && !clear && c.state.op == .SourceOver && c.state.alpha == 0 { return }
     let clip_area = Mask { bytes: [] }
     if wide {
         // Capture rectangular and rotated clips independently of source bounds.
@@ -324,6 +330,30 @@ priv fn composite_mask(mut c: Canvas, path: Path, kind: SourceKind, shape: Mask,
             if wide { clip = scale_byte(clip, coverage(clip_area, x, y)) }
             if clip == 0 { continue }
             let i = y*c.surface.width.to_u64()+x
+            if c.half.len() != 0 {
+                if clear {
+                    let blank = if c.opaque { [0.0f32,0.0f32,0.0f32,1.0f32] } else { [0.0f32;4] }
+                    composite_half(mut c.half[i],blank,.Copy,1.0f32,unit(clip)*unit(a))
+                    continue
+                }
+                let src = if a == 0 { [0.0f32;4] } else if kind is .Solid(color) {
+                    associate(normalized_rgba(color))
+                } else {
+                    let px = x.to_f64()+0.5-m.e
+                    let py = y.to_f64()+0.5-m.f
+                    let u = (m.d*px-m.c*py)/det
+                    let v = (m.a*py-m.b*px)/det
+                    floating(u,v) ?? normalized_rgba(shade(u,v,255,x,y))
+                }
+                // Image draws carry the byte opacity used by the sampler.
+                let opacity = if kind is .Image { unit(c.state.alpha) } else { c.state.opacity }
+                if c.opaque && c.state.op == .Copy {
+                    for k in 0..3u64 { src[k] *= opacity*unit(a) }
+                    src[3] = 1.0f32
+                    composite_half(mut c.half[i],src,.Copy,1.0f32,unit(clip))
+                } else { composite_half(mut c.half[i],src,c.state.op,opacity*unit(a),unit(clip)) }
+                continue
+            }
             if a == 255 && clip == 255 && kind is .Solid(color) && float_mode(c.state.op) {
                 while next < x1 && coverage(shape,next,y) == 255 &&
                     (n == 0 || coverage(c.masks[n-1],next,y) == 255) { next += 1 }

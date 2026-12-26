@@ -3,7 +3,7 @@ namespace bediz
 // A host-supplied A8 run has already been positioned in device space.
 pub fn Canvas.accepts_glyph_mask(c: Canvas) -> bool {
     let m = c.state.matrix
-    m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 &&
+    c.state.antialias && m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 &&
         c.planes.len() == 0 && c.state.filters.len() == 0 && !casts_shadow(c) &&
         c.state.clip.left == 0.0 && c.state.clip.top == 0.0 &&
         c.state.clip.right == c.surface.width.to_f64() && c.state.clip.bottom == c.surface.height.to_f64()
@@ -16,7 +16,7 @@ pub fn Canvas.fill_glyph_mask(mut c: Canvas, move bytes: Vec<u8>, x0: u64, y0: u
     let mask = Mask { x0,y0,x1,y1,bytes: move bytes }
     let bounds = Path.new()
     bounds.rect(ink[0],ink[1],ink[2]-ink[0],ink[3]-ink[1])
-    composite_mask(mut c,bounds,.Glyphs,mask,{ _,_,a,_,_ => premul(color,a) })
+    composite_mask(mut c,bounds,.Glyphs,mask,{ _,_,a,_,_ => premul(color,a) },{ _,_ => .Some(associate(normalized_rgba(color))) })
 }
 
 // Synthetic weight is an outline operation. Sample four times horizontally

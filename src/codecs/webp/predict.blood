@@ -1,0 +1,140 @@
+namespace bediz
+
+// One edge per macroblock column, plus the edge of the preceding block.
+// Y occupies the first 16 samples, followed by 8 U and 8 V samples.
+priv struct Vp8Edge {
+    pixels: [i32;32] = [0;32]
+    nonzero: [u32;9] = [0;9]
+}
+
+priv struct Vp8Predict {
+    dc: i32
+    mode: u32 = 0
+    top: [i32;16] = [0;16]
+    left: [i32;16] = [0;16]
+}
+
+@overflow(wrap)
+priv fn vp8_neighbors(top: Vp8Edge, left: Vp8Edge, x: u32, y: u32, start: u32, size: u32) -> Vp8Predict {
+    let p = Vp8Predict { dc: 128 }
+    let sum = 0i32
+    for i in 0..size {
+        if y != 0 {
+            p.top[i] = top.pixels[start+i]
+            sum += p.top[i]
+        }
+        if x != 0 {
+            p.left[i] = left.pixels[start+i]
+            sum += p.left[i]
+        }
+    }
+    if x != 0 || y != 0 {
+        let count = if x == 0 || y == 0 { size.to_i32() } else { 2*size.to_i32() }
+        p.dc = (sum+count/2)/count
+    }
+    p
+}
+
+// Estimate mode cost at the centers of four-pixel groups. Both chroma
+// planes share one prediction mode.
+@inline
+@overflow(wrap)
+priv fn vp8_cost(src: [i32], n: u32, p: Vp8Predict) -> (i32,i32,i32) {
+    let dc = 0i32
+    let vertical = 0i32
+    let horizontal = 0i32
+    for y in 0..n/2 {
+        let row = 2*y+1
+        for x in 0..n/2 {
+            let col = 2*x+1
+            let v = src[row*n+col]
+            dc += (v-p.dc).abs()
+            vertical += (v-p.top[col]).abs()
+            horizontal += (v-p.left[row]).abs()
+        }
+    }
+    (dc,vertical,horizontal)
+}
+
+priv fn vp8_mode(dc: i32, vertical: i32, horizontal: i32, x: u32, y: u32) -> u32 {
+    if y != 0 && vertical < dc && (x == 0 || vertical <= horizontal) { 1 }
+    else if x != 0 && horizontal < dc { 2 }
+    else { 0 }
+}
+
+@inline(always)
+priv fn vp8_pred(p: Vp8Predict, x: u32, y: u32) -> i32 {
+    if p.mode == 1 { p.top[x] } else if p.mode == 2 { p.left[y] } else { p.dc }
+}
+
+@overflow(wrap)
+priv fn vp8_plane(mut writer: Vp8Writer, src: [i32], p: Vp8Predict, start: u32,
+    q: Vp8Quant, y2: Vp8Quant, mut top: Vp8Edge, mut left: Vp8Edge) {
+    let luma = start == 0
+    let side = if luma { 4u32 } else { 2u32 }
+    let n = side*4
+    let blocks = [[0i32;16];16]
+    let ends = [0u32;16]
+    let dc = [0i32;16]
+    for by in 0..side {
+        for bx in 0..side {
+            let k = by*side+bx
+            let samples = [0i32;16]
+            let x = 4*bx
+            let y = 4*by
+            let ref = std.simd.i32x4.splat(src[y*n+x]-vp8_pred(p,x,y))
+            let pred = if p.mode == 1 { std.simd.i32x4.load_slice(p.top,x.to_u64()) }
+                else { std.simd.i32x4.splat(p.dc) }
+            let diff = std.simd.i32x4.splat(0)
+            for j in 0..4u32 {
+                let row = std.simd.i32x4.load_slice(src,((y+j)*n+x).to_u64())
+                let v = row-if p.mode == 2 { std.simd.i32x4.splat(p.left[y+j]) } else { pred }
+                std.simd.i32x4.store_slice(v,mut samples,(4*j).to_u64())
+                diff |= v ^ ref
+            }
+            let same = (diff != 0i32).bitmask() == 0
+            let t = [0i32;16]
+            if same { t[0] = samples[0]*8 } else { t = vp8_dct(samples) }
+            if luma { dc[k] = t[0] }
+            if !same || !luma {
+                let b = vp8_quantize(t,q,if luma { 1u32 } else { 0u32 })
+                blocks[k] = b.coeff
+                ends[k] = b.end
+            }
+        }
+    }
+    if luma {
+        let y = vp8_quantize(vp8_walsh(dc,false),y2,0)
+        let nz = vp8_block(mut writer,1,top.nonzero[8]+left.nonzero[8],y.coeff,y.end)
+        top.nonzero[8] = nz
+        left.nonzero[8] = nz
+        let coeff = y.coeff
+        coeff[0] *= y2.dc
+        for i in 1..16u32 { coeff[i] *= y2.ac }
+        dc = vp8_walsh(coeff,true)
+    }
+    for by in 0..side {
+        for bx in 0..side {
+            let k = by*side+bx
+            let b = blocks[k]
+            let a = start/4+bx
+            let l = start/4+by
+            let ctx = top.nonzero[a]+left.nonzero[l]
+            let nz = vp8_block(mut writer,if luma { 0u32 } else { 2u32 },ctx,b,ends[k])
+            top.nonzero[a] = nz
+            left.nonzero[l] = nz
+            if writer.sample || (bx+1 < side && by+1 < side) { continue }
+            let residual = vp8_reconstruct(b,ends[k],if luma { dc[k] } else { b[0]*q.dc },q.ac)
+            for i in 0..4u32 {
+                if by+1 == side {
+                    let x = bx*4+i
+                    top.pixels[start+x] = std.num.clamp(vp8_pred(p,x,n-1)+residual[12+i],0,255)
+                }
+                if bx+1 == side {
+                    let y = by*4+i
+                    left.pixels[start+y] = std.num.clamp(vp8_pred(p,n-1,y)+residual[4*i+3],0,255)
+                }
+            }
+        }
+    }
+}

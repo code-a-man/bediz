@@ -37,6 +37,34 @@ test "PNG filter bit masks constrain every row and preserve pixels" {
         }
         let decoded = Surface.decode(png)?
         for i in 0..184u64 { assert decoded.pixels[i] == c.surface.pixels[i] }
+        let large = decode_large_png(png, image.Caps.default())?
+        assert std.bytes.eq(large.pixels,image.decode(png,image.Caps.default())?.pixels)
+    }
+}
+
+test "large PNG decoding validates split IDAT, row tags, checksums and end of file" {
+    let caps = image.Caps.default()
+    for tag in [0u8,5u8] {
+        let data = std.compress.deflate.deflate_zlib([tag,25,50,75,100])
+        let png: Vec<u8> = []
+        png_header(mut png,1,1,false)
+        for i in 0..2u64 {
+            let at = png.len()
+            png.push_u32_be(0)
+            png.push_bytes(b"IDAT")
+            if i == 0 { png.push_bytes(data.view_of()[0..2]) }
+            else { png.push_bytes(data.view_of()[2..data.len()]) }
+            png_end_chunk(mut png,at,i == 1)
+        }
+        if tag == 5 {
+            assert (try decode_large_png(png,caps)).is_err()
+            continue
+        }
+        let decoded = decode_large_png(png,caps)?
+        assert std.bytes.eq(decoded.pixels,[25,50,75,100])
+        assert (try decode_large_png(png.view_of()[0..png.len()-12],caps)).is_err()
+        png[43] ^= 1
+        assert (try decode_large_png(png,caps)).is_err()
     }
 }
 
@@ -134,7 +162,7 @@ test "PNG adaptive filtering agrees with scalar residuals across flat spans and 
         let pitch = width.to_u64()*4+1
         let bytes = c.data()
         for mask in [48u8,56,112,120,176,184,240,248] {
-            png_rows(mut enc,c.surface,mask)
+            png_rows(mut enc,c.surface,mask,false,0,c.surface.height.to_u64())
             for y in 0..7u64 {
                 let at = y*(pitch-1)
                 let row = bytes.view_of()[at..at+pitch-1]

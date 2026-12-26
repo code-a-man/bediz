@@ -1,0 +1,251 @@
+namespace bediz
+
+priv fn svg_filter_matrix(buf: [u8], tag: xml.Token) -> Option<[f32;20]> {
+    let kind = effect_value(buf,tag,"type")
+    let values = effect_value(buf,tag,"values")
+    let m = [0.0f32;20]
+    let i = 0u64
+    if kind == "luminanceToAlpha" {
+        m[15] = 0.2125
+        m[16] = 0.7154
+        m[17] = 0.0721
+    } else if kind == "saturate" || kind == "hueRotate" {
+        let .Some(n) = svg_number(values,mut i,false) else { return .None }
+        if i != values.len() { return .None }
+        let rgb = color_matrix(if kind == "saturate" { .Saturate(n) } else { .HueRotate(n) })
+        for k in 0..9u64 { m[k/3*5+k%3] = rgb[k] }
+        m[18] = 1.0
+    } else if kind == "" || kind == "matrix" {
+        for k in 0..20u64 {
+            let .Some(n) = svg_number(values,mut i,false) else { return .None }
+            m[k] = n.to_f32()
+            let end = i
+            svg_spaces(values,mut i)
+            if k < 19 {
+                if svg_byte(values,i) == ',' { i += 1; svg_spaces(values,mut i) }
+                else if end == i { return .None }
+            }
+        }
+        if i != values.len() { return .None }
+    } else { return .None }
+    .Some(m)
+}
+
+// SVG matrices operate on unassociated channels, in linear RGB by default.
+// A constant in the last column may paint even fully transparent pixels.
+priv fn svg_matrix_pixels(m: [f32;20], linear: bool, extent: Rect, mut layer: svg.Canvas) {
+    for y in 0..layer.height {
+        for x in 0..layer.width {
+            let at = (y*layer.width+x)*4
+            if x.to_f64() < extent.left || x.to_f64() >= extent.right ||
+               y.to_f64() < extent.top || y.to_f64() >= extent.bottom {
+                std.bytes.store_u32_be_slice(mut layer.pixels,at,0)
+                continue
+            }
+            let a = layer.pixels[at+3].to_f32()
+            if a == 0.0 && m[19] <= 0.0 { continue }
+            let rgb = [0.0f32;3]
+            if a > 0.0 {
+                for k in 0..3u64 {
+                    let c = layer.pixels[at+k].to_f32()/a
+                    rgb[k] = if linear { linear_channel(c) } else { c }
+                }
+            }
+            let out = [0.0f32;4]
+            for k in 0..4u64 {
+                let j = k*5
+                let v = m[j]*rgb[0]+m[j+1]*rgb[1]+m[j+2]*rgb[2]+m[j+3]*(a/255.0)+m[j+4]
+                out[k] = std.num.clamp(v,0.0f32,1.0f32)
+            }
+            for k in 0..3u64 {
+                layer.pixels[at+k] = if linear { encoded_channel(out[k],out[3]).to_u8() }
+                    else { (out[k]*out[3]*255.0).round_ties_even().to_u8() }
+            }
+            layer.pixels[at+3] = (out[3]*255.0).round_ties_even().to_u8()
+        }
+    }
+}
+
+priv fn svg_offset(dx: f64, dy: f64, extent: Rect, mut layer: svg.Canvas) {
+    let w = layer.width.to_f64()
+    let h = layer.height.to_f64()
+    let x0 = std.num.max(extent.left,std.num.max(0.0,dx))
+    let y0 = std.num.max(extent.top,std.num.max(0.0,dy))
+    let x1 = std.num.min(extent.right,std.num.min(w,w+dx))
+    let y1 = std.num.min(extent.bottom,std.num.min(h,h+dy))
+    if x0 >= x1 || y0 >= y1 { svg.canvas_clear(mut layer,0); return }
+    let shifted = Vec.filled<u8>(layer.pixels.len(),0)
+    for y in y0.to_u64()..y1.to_u64() {
+        let src = (y.to_f64()-dy).to_u64()*layer.width+(x0-dx).to_u64()
+        shifted.copy_from_slice((y*layer.width+x0.to_u64())*4,layer.pixels,src*4,(x1-x0).to_u64()*4)
+    }
+    layer.pixels = move shifted
+}
+
+@derive(Copy)
+priv struct FilterInput { slot: u64, alpha: bool = false }
+
+priv struct FilterStep {
+    tag: xml.Token
+    inputs: Vec<FilterInput> = []
+    functions: Vec<xml.Token> = []
+}
+
+// Slot zero holds the original layer. All other references must point to
+// earlier results, even if a later primitive reuses the same result name.
+priv fn filter_input(buf: [u8], steps: [FilterStep], name: str) -> FilterInput {
+    if name == "SourceGraphic" || name == "SourceAlpha" {
+        return FilterInput { slot: 0, alpha: name == "SourceAlpha" }
+    }
+    if !name.is_empty() {
+        for j in 0..steps.len() {
+            let i = steps.len()-j
+            if effect_value(buf,steps[i-1].tag,"result") == name { return FilterInput { slot: i } }
+        }
+    }
+    FilterInput { slot: steps.len() }
+}
+
+priv fn filter_steps(mut scan: xml.Scanner) -> Vec<FilterStep> fails { InvalidSvg } {
+    let steps: Vec<FilterStep> = []
+    let depth = 0u64
+    let active = false
+    loop {
+        let .Ok(step) = try scan.next() else { fail InvalidSvg {} }
+        let .Token { token } = step else { break }
+        if token.kind is .EndTag { depth -= 1; continue }
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+        let level = depth
+        if token.kind is .StartTag { depth += 1 }
+        let input = scan.buffer()
+        if level == 1 {
+            let binary = token.named(input,"feBlend") || token.named(input,"feComposite")
+            let merge = token.named(input,"feMerge")
+            let generate = token.named(input,"feFlood") || token.named(input,"feTurbulence")
+            active = binary || merge || generate || token.named(input,"feComponentTransfer") ||
+                token.named(input,"feMorphology") || token.named(input,"feGaussianBlur") ||
+                token.named(input,"feOffset") || token.named(input,"feColorMatrix")
+            if !active { continue }
+            if steps.len() >= 64 { fail InvalidSvg {} }
+            let op = FilterStep { tag: token }
+            if !merge && !generate {
+                op.inputs.push(filter_input(input,steps,effect_value(input,token,"in")))
+                if binary { op.inputs.push(filter_input(input,steps,effect_value(input,token,"in2"))) }
+            }
+            steps.push(move op)
+        } else if level == 2 && active {
+            let i = steps.len()-1
+            if steps[i].tag.named(input,"feMerge") && token.named(input,"feMergeNode") {
+                if steps[i].inputs.len() >= 64 { fail InvalidSvg {} }
+                let src = filter_input(input,steps[0..i],effect_value(input,token,"in"))
+                steps[i].inputs.push(src)
+            } else if steps[i].tag.named(input,"feComponentTransfer") {
+                if steps[i].functions.len() >= 64 { fail InvalidSvg {} }
+                steps[i].functions.push(token)
+            }
+        }
+    }
+    move steps
+}
+
+priv fn svg_filter(buf: [u8], definition: SvgPart, vp: svg.Viewport, mut layer: svg.Canvas,
+                   mut budget: u64) fails { InvalidSvg } {
+    let scan = xml.Scanner.new()
+    scan.push(buf[definition.tag.start..definition.end])
+    scan.finish()
+    let steps = filter_steps(mut scan)?
+    if steps.is_empty() { return }
+    let input = scan.buffer()
+    let bounds = svg_ink_bounds(layer)
+    if bounds.right <= bounds.left || bounds.bottom <= bounds.top { return }
+    let extent = effect_region(buf,definition.tag,"filterUnits",vp,bounds)
+    let bbox = effect_value(buf,definition.tag,"primitiveUnits") == "objectBoundingBox"
+    let t = if bbox { svg.tf_scale(bounds.right-bounds.left,bounds.bottom-bounds.top) } else { vp.root_tf }
+    let space = effect_value(buf,definition.tag,"color-interpolation-filters")
+
+    // Keep only reachable surfaces. A single-input chain can reuse the same
+    // buffer throughout, and forks release each result after its final use.
+    let uses = [0u64;65]
+    uses[steps.len()] = 1
+    for j in 0..steps.len() {
+        let i = steps.len()-j
+        if uses[i] != 0 {
+            for src in steps[i-1].inputs { uses[src.slot] += 1 }
+        }
+    }
+    let saved: Vec<Vec<u8>> = []
+    for _ in 0..steps.len()+1 { saved.push([]) }
+    let work = vp.width*vp.height
+    let live = 0u64
+    if uses[0] > 0 {
+        std.mem.swap(mut saved[0],mut layer.pixels)
+        live = work
+    }
+    for i in 0..steps.len() {
+        if uses[i+1] == 0 { continue }
+        let tag = steps[i].tag
+        let cost = work*std.num.max(1u64,steps[i].inputs.len())
+        if cost > budget { fail InvalidSvg {} }
+        budget -= cost
+        let mode = effect_value(input,tag,"color-interpolation-filters")
+        let linear = (if mode.is_empty() { space } else { mode }) != "sRGB"
+        if steps[i].inputs.is_empty() {
+            if layer.pixels.is_empty() { layer.pixels = Vec.filled<u8>(work*4,0) }
+            else { svg.canvas_clear(mut layer,0) }
+        }
+        for k in 0..steps[i].inputs.len() {
+            let src = steps[i].inputs[k]
+            uses[src.slot] -= 1
+            if k == 0 {
+                if uses[src.slot] == 0 { std.mem.swap(mut layer.pixels,mut saved[src.slot]) }
+                else { layer.pixels = saved[src.slot].clone() }
+                if src.alpha {
+                    for j in 0..work {
+                        for c in 0..3u64 { layer.pixels[j*4+c] = 0 }
+                    }
+                }
+            } else {
+                filter_combine(input,tag,saved[src.slot],src.alpha,linear,mut layer)
+            }
+            if uses[src.slot] == 0 { saved[src.slot] = []; live -= work }
+        }
+        if tag.named(input,"feOffset") {
+            let dx = effect_length(input,tag,"dx",if bbox { 1.0 } else { vp.ref_w },0.0)
+            let dy = effect_length(input,tag,"dy",if bbox { 1.0 } else { vp.ref_h },0.0)
+            svg_offset((t.a*dx+t.c*dy).round(),(t.b*dx+t.d*dy).round(),extent,mut layer)
+        } else if tag.named(input,"feColorMatrix") {
+            if svg_filter_matrix(input,tag) is .Some(m) { svg_matrix_pixels(m,linear,extent,mut layer) }
+        } else if tag.named(input,"feGaussianBlur") {
+            let (x,y) = svg_deviation(effect_value(input,tag,"stdDeviation"))
+            svg_blur(x*(t.a*t.a+t.b*t.b).sqrt(),y*(t.c*t.c+t.d*t.d).sqrt(),linear,extent,mut layer,mut budget)?
+        } else if tag.named(input,"feFlood") {
+            let color = shape_color(effect_value(input,tag,"flood-color")) ?? 255u32
+            let opacity = effect_length(input,tag,"flood-opacity",1.0,1.0)
+            let pixel = premul(color,weight(opacity))
+            for j in 0..work { std.bytes.store_u32_be_slice(mut layer.pixels,j*4,pixel) }
+        } else if tag.named(input,"feComponentTransfer") {
+            filter_transfer(input,steps[i].functions,linear,mut layer)?
+        } else if tag.named(input,"feMorphology") {
+            let (x,y) = svg_deviation(effect_value(input,tag,"radius"))
+            let rx = std.num.min(vp.width.to_f64(),x*(t.a*t.a+t.b*t.b).sqrt()).round().to_u64()
+            let ry = std.num.min(vp.height.to_f64(),y*(t.c*t.c+t.d*t.d).sqrt()).round().to_u64()
+            filter_morphology(rx,ry,effect_value(input,tag,"operator") == "dilate",mut layer,mut budget)?
+        } else if tag.named(input,"feTurbulence") {
+            filter_noise(input,tag,t,linear,mut layer,mut budget)?
+        }
+        if extent.left > 0.0 || extent.right < vp.width.to_f64() || extent.top > 0.0 || extent.bottom < vp.height.to_f64() {
+            for j in 0..work {
+                let x = (j%vp.width).to_f64()
+                let y = (j/vp.width).to_f64()
+                if x < extent.left || x >= extent.right || y < extent.top || y >= extent.bottom {
+                    std.bytes.store_u32_be_slice(mut layer.pixels,j*4,0)
+                }
+            }
+        }
+        if i+1 < steps.len() {
+            if live > 33554432 { fail InvalidSvg {} }
+            std.mem.swap(mut saved[i+1],mut layer.pixels)
+            live += work
+        }
+    }
+}

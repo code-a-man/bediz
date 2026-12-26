@@ -30,7 +30,7 @@ pub fn GlyphCache.new(move font: Font, mask_bytes: u64) -> GlyphCache {
 pub fn GlyphCache.measure_text(cache: GlyphCache, text: str, size: f64) -> f64 fails { FontError } {
     let scale = size/cache.font.units.to_f64()
     let pen = canvas_pen(cache.font, text, scale)?
-    for code in text.chars() { let _ = canvas_glyph(mut pen, cache.font, code, scale)? }
+    while next_glyph(mut pen,cache.font,text,scale)?.is_some() {}
     pen_width(pen, cache.font, size)
 }
 
@@ -125,7 +125,7 @@ priv fn blit_mask(mut s: Surface, mask: Mask, color: u32) {
 priv fn masked_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: f64, size: f64, color: u32) -> bool fails { FontError } {
     let m = c.state.matrix
     let clip = c.state.clip
-    if cache.budget == 0 || !direct(c, false) || c.planes.len() != 0 ||
+    if !c.state.antialias || cache.budget == 0 || !direct(c, false) || c.planes.len() != 0 ||
         m.a != 1.0 || m.d != 1.0 || m.b != 0.0 || m.c != 0.0 || m.e != 0.0 || m.f != 0.0 ||
         clip.left != 0.0 || clip.top != 0.0 || clip.right != c.surface.width.to_f64() || clip.bottom != c.surface.height.to_f64() {
         return false
@@ -137,8 +137,8 @@ priv fn masked_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: 
     let tie = false
     let boundary = false
     let pinned = 0u64
-    for code in text.chars() {
-        let .Some((id, origin)) = canvas_glyph(mut pen, cache.font, code, scale)? else { continue }
+    loop {
+        let .Some((id, origin)) = next_glyph(mut pen,cache.font,text,scale)? else { break }
         if cache.font.cff.table.end == 0 {
             let range = glyph_range(cache.font,id)?
             if range.start == range.end { continue }
@@ -263,8 +263,9 @@ pub struct FontSynthesis { italic: bool, bold: bool }
 // TrueType and CFF have opposite exterior winding. Reflect the latter
 // while making the stroke so the added ink has matching winding.
 pub fn GlyphCache.styled_outline(cache: GlyphCache, text: str, x: f64, y: f64, size: f64,
-                                style: FontSynthesis) -> Path fails { FontError } {
-    let path = cache.text_outline(text,x,y,size)?
+                                style: FontSynthesis, layout: TextLayout = TextLayout {}) -> Path fails { FontError } {
+    let path = if layout.glyphs.len() == 0 { cache.text_outline(text,x,y,size)? }
+        else { layout_path(cache.font,layout,x,y,size)? }
     if style.italic { path.transform(Matrix { c: -0.25, e: y*0.25 }) }
     if style.bold {
         let reverse = cache.font.cff.table.end != 0

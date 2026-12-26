@@ -1,0 +1,158 @@
+namespace bediz
+
+// A canvas has exactly one backing store. Keep the working colors
+// premultiplied, rounding once to binary16 at the end of each write.
+priv fn pack_half(p: [f32;4]) -> [f16;4] {
+    [p[0].to_f16(),p[1].to_f16(),p[2].to_f16(),p[3].to_f16()]
+}
+
+priv fn widen_half(p: [f16;4]) -> [f32;4] {
+    [p[0].to_f32(),p[1].to_f32(),p[2].to_f32(),p[3].to_f32()]
+}
+
+priv fn normalized_rgba(p: u32) -> [f32;4] {
+    [unit(p>>24),unit((p>>16)&255),unit((p>>8)&255),unit(p&255)]
+}
+
+priv fn associate(p: [f32;4]) -> [f32;4] {
+    [p[0]*p[3],p[1]*p[3],p[2]*p[3],p[3]]
+}
+
+priv fn unassociate(p: [f32;4]) -> [f32;4] {
+    if p[3] == 0.0 { return [0.0f32;4] }
+    let f = 1.0f32/p[3]
+    [p[0]*f,p[1]*f,p[2]*f,p[3]]
+}
+
+priv fn byte_channel(v: f32) -> u32 {
+    if !(v > 0.0) { return 0 }
+    if v >= 1.0 { return 255 }
+    (v*255.0f32).round_ties_even().to_u32()
+}
+
+priv fn byte_rgba(p: [f32;4]) -> u32 {
+    (byte_channel(p[0])<<24)|(byte_channel(p[1])<<16)|(byte_channel(p[2])<<8)|byte_channel(p[3])
+}
+
+// Extended RGB is valid in Float16. Byte filters unpremultiply into packed
+// lanes, so a channel above alpha would overflow into the adjacent lane.
+priv fn associated_bytes(p: [f32;4]) -> u32 {
+    let bounded = p
+    for i in 0..3u64 { bounded[i] = std.num.min(p[i],p[3]) }
+    byte_rgba(bounded)
+}
+
+// Float color transfers preserve values outside the destination gamut.
+priv fn map_float(p: [f32;4], source: ColorSpace) -> [f32;4] {
+    let m = gamut_matrix(source)
+    let rgb = [0.0f32;3]
+    for i in 0..3u64 {
+        let linear = linear_channel(p[i].abs())
+        rgb[i] = if p[i] < 0.0 { -linear } else { linear }
+    }
+    let out = p
+    for i in 0..3u64 {
+        let j = i*3
+        let x = std.f32.fma(m[j],rgb[0],std.f32.fma(m[j+1],rgb[1],m[j+2]*rgb[2]))
+        let v = x.abs()
+        let encoded = if v < 0.0031308 { v*12.92f32 }
+            else { transfer_pow(v*1.1372833251953125f32,0.4166666567f32)-0.05496978759765625f32 }
+        out[i] = if x < 0.0 { -encoded } else { encoded }
+    }
+    out
+}
+
+// Convert once at the codec boundary. Byte codecs can consume straight
+// channels directly, avoiding an extra premultiply/unpremultiply round trip.
+priv fn float_surface(c: Canvas, straight: bool) -> Surface {
+    let pixels = Vec.with_capacity<u32>(c.half.len())
+    for pixel in c.half {
+        let p = widen_half(pixel)
+        if straight && !c.opaque { p = unassociate(p) }
+        pixels.push(if !straight && !c.opaque { associated_bytes(p) } else { byte_rgba(p) })
+    }
+    Surface { width:c.surface.width,height:c.surface.height,pixels:move pixels }
+}
+
+pub fn Canvas.finish_float16(mut c: Canvas, straight: bool) {
+    if c.half.len() == 0 { return }
+    c.surface = float_surface(c,straight)
+    c.half = []
+    if straight { c.opaque = true }
+}
+
+pub fn Canvas.read_float16(c: Canvas, x: i32, y: i32, width: i32, height: i32,
+                           channel_size: u64, stored: bool, convert: Option<ColorSpace> = .None)
+                           -> Vec<u8> fails { ImageDataError } {
+    let w = width.to_i64().abs().to_u32()
+    let h = height.to_i64().abs().to_u32()
+    if c.half.len() == 0 || w == 0 || h == 0 || !(channel_size == 1 || channel_size == 2 || channel_size == 4) {
+        fail ImageDataError.InvalidState
+    }
+    let x2 = x.to_i64()+width.to_i64()
+    let y2 = y.to_i64()+height.to_i64()
+    if x2 < std.i32.MIN.to_i64() || x2 > std.i32.MAX.to_i64() ||
+       y2 < std.i32.MIN.to_i64() || y2 > std.i32.MAX.to_i64() { fail ImageDataError.Range }
+    let ox = std.num.min(x.to_i64(),x2)
+    let oy = std.num.min(y.to_i64(),y2)
+    let out = Vec.filled<u8>(data_length(w,h)?*channel_size,0)
+    let left = std.num.max(0i64,ox)
+    let right = std.num.min(c.surface.width.to_i64(),ox+w.to_i64())
+    if left >= right { return move out }
+    for j in std.num.max(0i64,oy)..std.num.min(c.surface.height.to_i64(),oy+h.to_i64()) {
+        let at = ((j-oy).to_u64()*w.to_u64()+(left-ox).to_u64())*4*channel_size
+        for i in left..right {
+            let p = widen_half(c.half[j.to_u64()*c.surface.width.to_u64()+i.to_u64()])
+            if !stored && !c.opaque { p = unassociate(p) }
+            if convert is .Some(source) { p = map_float(p,source) }
+            if channel_size == 1 {
+                std.bytes.store_u32_be_slice(mut out,at,byte_rgba(p))
+                at += 4
+            } else {
+                for v in p {
+                    if channel_size == 2 { std.bytes.store_u16_le_slice(mut out,at,v.to_f16().to_bits()) }
+                    else { std.bytes.store_u32_le_slice(mut out,at,v.to_bits()) }
+                    at += channel_size
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn Canvas.put_float16(mut c: Canvas, bytes: [u8], w: u32, h: u32, dx: i32, dy: i32,
+                          x: i32, y: i32, width: i32, height: i32, stored: bool, convert: Option<ColorSpace> = .None)
+                          fails { ImageDataError } {
+    let channels = data_length(w,h)?
+    if channels == 0 || c.half.len() == 0 || bytes.len()%channels != 0 { fail ImageDataError.InvalidState }
+    let size = bytes.len()/channels
+    if size != 1 && size != 2 && size != 4 { fail ImageDataError.InvalidState }
+    let area = width.to_i64()*height.to_i64()
+    if area < std.i32.MIN.to_i64() || area > std.i32.MAX.to_i64() { return }
+    let x2 = x.to_i64()+width.to_i64()
+    let y2 = y.to_i64()+height.to_i64()
+    let left = std.num.max(std.num.max(0i64,-dx.to_i64()),std.num.min(x.to_i64(),x2))
+    let top = std.num.max(std.num.max(0i64,-dy.to_i64()),std.num.min(y.to_i64(),y2))
+    let right = std.num.min(std.num.min(w.to_i64(),c.surface.width.to_i64()-dx.to_i64()),std.num.max(x.to_i64(),x2))
+    let bottom = std.num.min(std.num.min(h.to_i64(),c.surface.height.to_i64()-dy.to_i64()),std.num.max(y.to_i64(),y2))
+    if left >= right || top >= bottom { return }
+    for row in top..bottom {
+        let from = (row.to_u64()*w.to_u64()+left.to_u64())*4*size
+        let to = (row+dy.to_i64()).to_u64()*c.surface.width.to_u64()+(left+dx.to_i64()).to_u64()
+        for j in 0..(right-left).to_u64() {
+            let p = [0.0f32;4]
+            for i in 0..4u64 {
+                p[i] = if size == 1 { unit(bytes[from].to_u32()) }
+                    else if size == 2 { std.f16.from_bits(std.bytes.load_u16_le(bytes,from)).to_f32() }
+                    else { std.f32.from_bits(std.bytes.load_u32_le(bytes,from)) }
+                from += size
+            }
+            // The pixel transfer rounds each source channel to the target
+            // representation before premultiplication or a gamut change.
+            if size != 2 { p = widen_half(pack_half(p)) }
+            if convert is .Some(source) { p = map_float(p,source) }
+            if !stored && !c.opaque { p = associate(p) }
+            c.half[to+j] = pack_half(p)
+        }
+    }
+}

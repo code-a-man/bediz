@@ -1,0 +1,115 @@
+namespace bediz
+
+// WebP stores both the RIFF and frame lengths before any pixel data.
+// Count coefficients one row at a time, then replay the deterministic
+// coder on demand. The mode partition is limited to 19 bits by VP8.
+priv struct Vp8Stream {
+    src: image.Image
+    rows: Vp8Rows
+    tokens: Vp8Writer
+    modes: Vec<u8>
+    alpha: Option<LosslessStream>
+    alpha_at: u64
+    y: u32 = 0
+    pad: bool
+}
+
+priv fn vp8_stream(move src: image.Image, quality: u32) -> (Vp8Stream,Vec<u8>) fails { image.Error } {
+    let header = Vp8Writer { data:[] }
+    let tokens = Vp8Writer { data:[] }
+    let rows = vp8_begin(src,quality.to_f64(),mut header,mut tokens)
+    let size = 10u64
+    for y in 0..(src.h+15)/16 {
+        vp8_row(mut rows,src,y,mut header,mut tokens)
+        size += tokens.data.len()
+        tokens.data.clear()
+    }
+    vp8_finish(mut header)
+    vp8_finish(mut tokens)
+    if header.data.len() >= 524288 { fail image.Error.Unsupported }
+    size += header.data.len()+tokens.data.len()
+    let pad = size & 1
+    let alpha = if rows.alpha { src.pixels.len()/4+1 } else { 0u64 }
+    let alpha_header: Vec<u8> = []
+    let compressed: Option<LosslessStream> = .None
+    if rows.alpha {
+        let (plan,bytes) = lossless_stream(src,true)
+        if plan.size+1 < alpha {
+            alpha = plan.size+1
+            compressed = .Some(move plan)
+            alpha_header = move bytes
+        }
+    }
+    let extra = if rows.alpha { 26+alpha+(alpha&1) } else { 0u64 }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    out.push_u32_le((size+pad+extra+12).to_u32())
+    out.push_bytes(b"WEBP")
+    if rows.alpha {
+        out.push_bytes(b"VP8X")
+        out.push_u32_le(10)
+        out.push_u32_le(16)
+        out.push_u24_le(src.w-1)
+        out.push_u24_le(src.h-1)
+        out.push_bytes(b"ALPH")
+        out.push_u32_le(alpha.to_u32())
+        out.push_byte(if compressed.is_some() { 1u8 } else { 0u8 })
+        out.push_bytes(alpha_header)
+    }
+    let modes = std.bytes.Bytes.new()
+    modes.push_bytes(b"VP8 ")
+    modes.push_u32_le(size.to_u32())
+    modes.push_u24_le((header.data.len().to_u32() << 5) | 16)
+    modes.push_bytes([0x9du8,0x01,0x2a])
+    modes.push_u16_le(src.w.to_u16())
+    modes.push_u16_le(src.h.to_u16())
+    modes.push_bytes(header.data)
+    let writer = Vp8Writer { data:[], probs:tokens.probs }
+    let start = if rows.alpha && !compressed.is_some() { 0u64 } else { src.pixels.len()/4 }
+    for edge in mut rows.top { edge = Vp8Edge {} }
+    let stream = Vp8Stream { src:move src,rows:move rows,tokens:move writer,
+        modes:std.bytes.Bytes.into_vec(move modes),alpha:move compressed,alpha_at:start,pad:pad != 0 }
+    (move stream,std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn vp8_next(mut state: Vp8Stream) -> Vec<u8> {
+    let n = state.src.pixels.len()/4
+    if std.mem.replace(mut state.alpha,.None) is .Some(plan) {
+        let data = lossless_next(state.src,mut plan)
+        if data.len() != 0 {
+            state.alpha = .Some(move plan)
+            return move data
+        }
+    }
+    if state.alpha_at < n {
+        let end = std.num.min(n,state.alpha_at+65536)
+        let out = Vec.with_capacity_u8(end-state.alpha_at+1)
+        for i in state.alpha_at..end { out.push(state.src.pixels[i*4+3]) }
+        state.alpha_at = end
+        if end == n && n%2 == 0 { out.push(0) }
+        return move out
+    }
+    if state.modes.len() > 0 { return std.mem.replace(mut state.modes,[]) }
+    let height = (state.src.h+15)/16
+    let discard = Vp8Writer { data:[], sample:true }
+    while state.y < height {
+        vp8_row(mut state.rows,state.src,state.y,mut discard,mut state.tokens)
+        state.y += 1
+        if state.y == height {
+            vp8_finish(mut state.tokens)
+            if state.pad { state.tokens.data.push(0) }
+            return std.mem.replace(mut state.tokens.data,[])
+        }
+        if state.tokens.data.len() < 65536 { continue }
+        // Future arithmetic-coder carries can still modify the last
+        // non-FF byte and any following FF bytes. Retain only that suffix.
+        let end = state.tokens.data.len()-1
+        while end > 0 && state.tokens.data[end] == 255 { end -= 1 }
+        if end == 0 { continue }
+        let out = state.tokens.data.slice(0,end)
+        let suffix = state.tokens.data.slice(end,state.tokens.data.len())
+        state.tokens.data = move suffix
+        return move out
+    }
+    []
+}

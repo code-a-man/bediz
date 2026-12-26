@@ -1,0 +1,141 @@
+namespace bediz
+
+priv struct Vp8Block {
+    coeff: [i32;16] = [0;16]
+    end: u32 = 0
+}
+
+// Two separable passes. Keep three fractional bits after the first pass
+// so that constant blocks have exactly 8 * residual in their DC term.
+@inline
+@overflow(wrap)
+priv fn vp8_dct(src: [i32;16]) -> [i32;16] {
+    let t = [0i32;16]
+    for i in 0..4u32 {
+        let at = 4*i
+        let a = src[at]+src[at+3]
+        let b = src[at+1]+src[at+2]
+        let c = src[at+1]-src[at+2]
+        let d = src[at]-src[at+3]
+        t[at] = (a+b)*8
+        t[at+1] = (d*5352+c*2217+256) >> 9
+        t[at+2] = (a-b)*8
+        t[at+3] = (d*2217-c*5352+256) >> 9
+    }
+    let out = [0i32;16]
+    for i in 0..4u32 {
+        let a = t[i]+t[i+12]
+        let b = t[i+4]+t[i+8]
+        let c = t[i+4]-t[i+8]
+        let d = t[i]-t[i+12]
+        out[i] = (a+b+8) >> 4
+        out[i+4] = (d*5352+c*2217+32768) >> 16
+        out[i+8] = (a-b+8) >> 4
+        out[i+12] = (d*2217-c*5352+32768) >> 16
+    }
+    out
+}
+
+// The same Walsh-Hadamard transform is used in both directions with
+// different normalization. Its input is the 16 DC coefficients of luma.
+@overflow(wrap)
+priv fn vp8_walsh(src: [i32;16], inverse: bool) -> [i32;16] {
+    let t = [0i32;16]
+    for i in 0..4u32 {
+        let a = src[i]+src[i+12]
+        let b = src[i+4]+src[i+8]
+        let c = src[i+4]-src[i+8]
+        let d = src[i]-src[i+12]
+        t[i] = a+b
+        t[i+4] = d+c
+        t[i+8] = a-b
+        t[i+12] = d-c
+    }
+    let shift = if inverse { 3i32 } else { 1i32 }
+    let bias = if inverse { 3i32 } else { 1i32 }
+    let out = [0i32;16]
+    for i in 0..4u32 {
+        let at = i*4
+        let a = t[at]+t[at+3]+bias
+        let b = t[at+1]+t[at+2]
+        let c = t[at+1]-t[at+2]
+        let d = t[at]-t[at+3]+bias
+        out[at] = (a+b) >> shift
+        out[at+1] = (d+c) >> shift
+        out[at+2] = (a-b) >> shift
+        out[at+3] = (d-c) >> shift
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Vp8Quant {
+    dc: i32
+    ac: i32
+    inv_dc: i32
+    inv_ac: i32
+}
+
+priv fn vp8_quant(dc: i32, ac: i32) -> Vp8Quant {
+    Vp8Quant { dc, ac, inv_dc: 1048576/dc, inv_ac: 1048576/ac }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8_quantize(src: [i32;16], q: Vp8Quant, first: u32) -> Vp8Block {
+    let out = Vp8Block {}
+    let dc = if first == 0 { q.inv_dc } else { 0i32 }
+    let ac = std.simd.i32x4.splat(q.inv_ac)
+    let inv = std.simd.i32x4.from_array([dc,q.inv_ac,q.inv_ac,q.inv_ac])
+    let zero = std.simd.i32x4.splat(0)
+    let nonzero = zero
+    for row in 0..4u64 {
+        let v = std.simd.i32x4.load_slice(src,4*row)
+        let mag = std.simd.i32x4.max(v,zero-v)
+        let scale = if row == 0 { inv } else { ac }
+        let level = (mag*scale+std.simd.i32x4.splat(458752)) >> std.simd.i32x4.splat(20)
+        let signed = std.simd.i32x4.select(v < zero,zero-level,level)
+        std.simd.i32x4.store_slice(signed,mut out.coeff,4*row)
+        nonzero |= level
+    }
+    if (nonzero != 0i32).bitmask() != 0 {
+        let end = 16u32
+        while end != 0 && out.coeff[VP8_ZIG[end-1]] == 0 { end -= 1 }
+        out.end = end
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn vp8_inverse(a: i32, b: i32, c: i32, d: i32) -> (i32,i32,i32,i32) {
+    let y = ((b*35468) >> 16)-d-((d*20091) >> 16)
+    let z = b+((b*20091) >> 16)+((d*35468) >> 16)
+    (a+c+z,a-c+y,a-c-y,a+c-z)
+}
+
+// Reconstruct only blocks on the bottom and right edges. The following
+// macroblocks must predict from exactly the samples a decoder will see.
+@overflow(wrap)
+priv fn vp8_reconstruct(coeff: [i32;16], end: u32, dc: i32, ac: i32) -> [i32;16] {
+    if end <= 1 { return [(dc+4) >> 3;16] }
+    let t = [0i32;16]
+    for i in 0..4u32 {
+        let x = if i == 0 { dc } else { coeff[i]*ac }
+        let (a,b,c,d) = vp8_inverse(x,coeff[i+4]*ac,coeff[i+8]*ac,coeff[i+12]*ac)
+        t[i] = a
+        t[i+4] = b
+        t[i+8] = c
+        t[i+12] = d
+    }
+    let out = [0i32;16]
+    for i in 0..4u32 {
+        let j = i*4
+        let (a,b,c,d) = vp8_inverse(t[j]+4,t[j+1],t[j+2],t[j+3])
+        out[j] = a >> 3
+        out[j+1] = b >> 3
+        out[j+2] = c >> 3
+        out[j+3] = d >> 3
+    }
+    out
+}

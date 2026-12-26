@@ -1,0 +1,43 @@
+namespace playground
+
+test "ribbon PNG preserves the selected background" {
+    let dst = Vec.filled<u8>(2097152, 0)
+    for transparent in [0u32, 1] {
+        let size = ribbon_png(40, 100.0, 1.5, 0xff3021, transparent, mut dst)
+        assert size > 0
+        let image = bediz.Surface.decode(dst[0..size.to_u64()])?
+        assert image.width() == 960 && image.height() == 280
+        assert image.pixel(0, 0) == (if transparent == 0 { 0x080808ffu32 } else { 0u32 })
+        assert image.pixel(0, 40) != image.pixel(0, 0)
+    }
+}
+
+test "ribbon rejects invalid parameters and short buffers without writing" {
+    let dst = Vec.filled<u8>(8, 42)
+    assert ribbon_png(1, 100.0, 1.5, 0xff3021, 0, mut dst) == 0
+    assert ribbon_png(3, 100.0, 1.5, 0xff3021, 0, mut dst) == 0
+    for byte in dst { assert byte == 42 }
+}
+
+test "playground renders each scene at the selected resolution" {
+    let dst = Vec.filled<u8>(5*1024*1024, 0)
+    for scene in 0..4u32 {
+        let size = playground_png(scene, 2, 30, 90.0, 1.5, 0xff3021, 1, mut dst)
+        assert size > 0
+        let image = bediz.Surface.decode(dst[0..size.to_u64()])?
+        assert image.width() == 1920 && image.height() == 560
+        assert image.pixel(0, 0) == 0
+        let painted = false
+        for y in 0..560i64 {
+            if image.pixel(960, y) != 0 { painted = true; break }
+        }
+        assert painted
+    }
+}
+
+test "playground rejects unknown scenes and unsupported scales" {
+    let dst = Vec.filled<u8>(2097152, 0)
+    assert playground_png(4, 1, 40, 100.0, 1.5, 0xff3021, 0, mut dst) == 0
+    assert playground_png(0, 0, 40, 100.0, 1.5, 0xff3021, 0, mut dst) == 0
+    assert playground_png(0, 5, 40, 100.0, 1.5, 0xff3021, 0, mut dst) == 0
+}

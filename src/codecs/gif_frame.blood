@@ -1,0 +1,140 @@
+namespace bediz
+
+// The transparent override addresses the sorted local palette. Keep alpha in
+// the sort key so identical opaque and transparent RGB values stay distinct.
+priv fn gif_palette(rgba: [u8], reduced: [u32], mut indices: [u8]) -> Vec<u32> {
+    let positions = Map.new<u32,u8>()
+    let colors: Vec<u32> = []
+    let hidden: Option<u32> = .None
+    for i in 0..indices.len() {
+        let p = std.bytes.load_u32_be(rgba,i*4)
+        if p & 255 == 0 {
+            if hidden is .Some(first) { p = first } else { hidden = .Some(p) }
+        } else if reduced.len() > 0 { p = reduced[bin_index(p)] }
+        else { p |= 255 }
+        if positions.lookup(p) is .Some(index) {
+            indices[i] = index
+        } else {
+            if colors.len() == 256 { return [] }
+            let index = colors.len().to_u8()
+            positions.insert(p,index)
+            colors.push(p)
+            indices[i] = index
+        }
+    }
+    colors.sort()
+    let remap = [0u8;256]
+    for i in 0..colors.len() {
+        if positions.lookup(colors[i]) is .Some(index) { remap[index.to_u64()] = i.to_u8() }
+    }
+    for index in mut indices { index = remap[index.to_u64()] }
+    colors
+}
+
+// GIF packs variable-width codes low bits first into 255-byte sub-blocks.
+// Reserve each length byte in place so the compressed stream needs one pass.
+priv struct GifCodes {
+    bytes: Vec<u8>, block: u64, bits: u32 = 0, used: u32 = 0
+}
+
+@inline
+priv fn gif_code(mut codes: GifCodes, value: u32, width: u32) {
+    codes.bits |= value << codes.used
+    codes.used += width
+    while codes.used >= 8 {
+        codes.bytes.push(codes.bits.to_u8())
+        codes.bits >>= 8
+        codes.used -= 8
+        if codes.bytes.len()-codes.block == 256 {
+            codes.bytes[codes.block] = 255
+            codes.block = codes.bytes.len()
+            codes.bytes.push(0)
+        }
+    }
+}
+
+priv fn gif_compress(move output: Vec<u8>, indices: [u8], first: u32) -> Vec<u8> {
+    let block = output.len()
+    output.push(0)
+    let codes = GifCodes { bytes: move output, block }
+    let clear = 1u32 << first
+    let next = clear+2
+    let width = first+1
+    gif_code(mut codes,clear,width)
+    // A phrase is identified by a 12-bit prefix and an 8-bit suffix.
+    // The remaining 12 bits store its nonzero code.
+    let phrases = Vec.filled<u32>(8192,0)
+    let prefix = indices[0].to_u32()
+    for i in 1..indices.len() {
+        let key = (prefix << 8) | indices[i].to_u32()
+        let slot = ((key.to_u64()*0x9e3779b1u64) >> 19) & 8191
+        while phrases[slot] != 0 && phrases[slot] >> 12 != key { slot = (slot+1) & 8191 }
+        if phrases[slot] != 0 {
+            prefix = phrases[slot] & 4095
+            continue
+        }
+        gif_code(mut codes,prefix,width)
+        // The reader learns a phrase one code after the encoder.
+        if next == 1u32 << width && width < 12 { width += 1 }
+        if next == 4096 {
+            gif_code(mut codes,clear,width)
+            for value in mut phrases { value = 0 }
+            next = clear+2
+            width = first+1
+        } else {
+            phrases[slot] = (key << 12) | next
+            next += 1
+        }
+        prefix = indices[i].to_u32()
+    }
+    gif_code(mut codes,prefix,width)
+    if next == 1u32 << width && width < 12 { width += 1 }
+    gif_code(mut codes,clear+1,width)
+    if codes.used > 0 { gif_code(mut codes,0,8-codes.used) }
+    let count = codes.bytes.len()-codes.block-1
+    if count > 0 {
+        codes.bytes[codes.block] = count.to_u8()
+        codes.bytes.push(0)
+    }
+    move codes.bytes
+}
+
+// Return one self-contained block for a GIF89a animation. Delay is in
+// centiseconds, disposal uses GIF wire values and -1 selects automatic alpha.
+pub fn gif_frame(rgba: [u8], w: u32, h: u32, quality: u32, delay: u32, disposal: u32,
+                 transparent: i64, left: u32, top: u32) -> Vec<u8> fails { image.Error } {
+    let count = w.to_u64()*h.to_u64()
+    if w > 65535 || h > 65535 || count > image.DEFAULT_MAX_PIXELS { fail image.Error.PixelLimit { w,h } }
+    if rgba.len() != count*4 || left > 65535 || top > 65535 ||
+        delay > 65535 || disposal < 1 || disposal > 3 || transparent < -1 || transparent > 255 ||
+        quality < 1 || quality > 30 { fail image.Error.Malformed }
+    let indices = Vec.filled<u8>(count,0)
+    let colors = gif_palette(rgba,[],mut indices.view_of_mut())
+    if count > 0 && colors.len() == 0 {
+        let reduced = gif_reduction(rgba,quality)
+        colors = gif_palette(rgba,reduced,mut indices.view_of_mut())
+    }
+    let bits = 1u32
+    while (1u64 << bits) < colors.len() { bits += 1 }
+    let alpha = if transparent >= 0 { transparent } else {
+        for i in 0..colors.len() { if colors[i] & 255 == 0 { break i.to_i64() } } else { -1i64 }
+    }
+    let out = Vec.with_capacity_u8(std.num.min(count,1048576u64)+800)
+    out.push_bytes(b"\x21\xf9\x04")
+    out.push(((disposal << 2) | (if alpha >= 0 { 1u32 } else { 0u32 })).to_u8())
+    out.push_u16_le(delay.to_u16())
+    out.push(if alpha >= 0 { alpha.to_u8() } else { 0u8 })
+    out.push_bytes(b"\x00\x2c")
+    for value in [left,top,w,h] { out.push_u16_le(value.to_u16()) }
+    out.push((0x80 | (bits-1)).to_u8())
+    for p in colors {
+        out.push((p >> 24).to_u8())
+        out.push((p >> 16).to_u8())
+        out.push((p >> 8).to_u8())
+    }
+    out.resize_u8(18+3*(1u64 << bits),0)
+    let first = std.num.max(2u32,bits)
+    out.push(first.to_u8())
+    if count == 0 { out.push_bytes(b"\x01\x2c\x00"); return out }
+    gif_compress(move out,indices,first)
+}

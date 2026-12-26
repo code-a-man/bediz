@@ -26,6 +26,9 @@ pub struct Font {
     priv instance_ink: Table
     priv coords: Vec<f64> = []
     priv name: Table
+    priv features: Vec<u8> = []
+    priv kerning: bool = true
+    priv common_ligatures: bool = true
     priv spacing: TextSpacing = TextSpacing {}
     priv cmap: Table
     priv cff: Cff
@@ -132,6 +135,7 @@ priv fn font_tables(move bytes: Vec<u8>, measuring: bool = false) -> Font fails 
     let cmap = Table {}
     let loca = Table {}
     let compact = Table {}
+    let cff2 = false
     let glyf = Table {}
     let legacy = Table {}
     let morx = Table {}
@@ -162,7 +166,11 @@ priv fn font_tables(move bytes: Vec<u8>, measuring: bool = false) -> Font fails 
         if tag == 0x6d6f7278 { morx = t }
         if tag == 0x6b65726e { legacy = t }
         if tag == 0x47504f53 { gpos = t }
-        if tag == 0x43464620 { compact = t }
+        if tag == 0x43464620 || tag == 0x43464632 {
+            if compact.end != 0 { fail FontError.Malformed }
+            compact = t
+            cff2 = tag == 0x43464632
+        }
         if tag == 0x676c7966 { glyf = t }
     }
     let units = word(b[head.start..head.end], 18)?
@@ -202,7 +210,8 @@ priv fn font_tables(move bytes: Vec<u8>, measuring: bool = false) -> Font fails 
     let long_offsets = long == 1
     let cff = if version == 0x4f54544f {
         if compact.end == 0 { fail FontError.Unsupported }
-        cff_info(b[compact.start..compact.end],compact,n,units)?
+        let start = if instance.end != 0 { instance.start+4*n } else { 0u64 }
+        cff_info(b[compact.start..compact.end],compact,n,units,cff2,b[start..instance.end])?
     } else {
         if glyf.end == 0 || loc.len() < (n+1)*(if long_offsets { 4u64 } else { 2u64 }) { fail FontError.Malformed }
         Cff { locals: [] }
@@ -359,8 +368,8 @@ priv fn glyph_range(f: Font, id: u64) -> Table fails { FontError } {
 priv fn advance(f: Font, id: u64) -> f64 {
     if f.instance.end != 0 {
         let width = std.bytes.load_u32_be(f.bytes.view_of(),f.instance.start+4*id).to_f64()/65536.0
-        // Fontations rounds variable advances in design units before scaling.
-        return if std.os.target() is .Linux { width.round() } else { width }
+        // HVAR advances and Fontations widths round in design units before scaling.
+        return if f.cff.version2 || std.os.target() is .Linux { width.round() } else { width }
     }
     let i = std.num.min(id, f.metrics-1)
     std.bytes.load_u16_be(f.bytes.view_of(), f.hmtx.start+i*4).to_f64()

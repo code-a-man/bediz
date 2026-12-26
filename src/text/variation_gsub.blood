@@ -1,0 +1,119 @@
+namespace bediz
+
+// Preserve required substitutions in the cmap path. Keep every output needed
+// by ordinary or letter-spaced rendering of the same recorded text.
+priv fn variable_substitutions(f: Font, gsub: [u8], text: str, features: [u8], mut keep: Vec<u8>) -> Vec<u8> fails { FontError } {
+    if gsub.len() == 0 { return [] }
+    let lookups = feature_lookups(gsub,0x7276726e)?
+    let map: Vec<u8> = []
+    if lookups.len() != 0 {
+        let changed = Vec.filled<u8>(f.glyphs,0)
+        for id in 0..f.glyphs {
+            let glyph = id
+            if keep[id] != 0 {
+                glyph = required_glyph(gsub,lookups.view_of(),id,f.glyphs)?
+                changed[glyph] = 1
+            }
+            map.push_u16_be(glyph.to_u16())
+        }
+        keep = move changed
+    }
+    if text.len() != 0 {
+        // A glyph produced by a ligature or contextual lookup often has no
+        // Unicode mapping. Preserve its varied advance and outline as well.
+        if text.len() > 1048576 { fail FontError.Limit }
+        let ids = Vec.with_capacity<u64>(text.len())
+        for code in text.chars() {
+            let id = f.glyph_id(code)?
+            ids.push(if map.len() == 0 { id } else { word(map,2*id)? })
+        }
+        let compose = for c in text.chars() { if c >= 0x300 { break true } } else { false }
+        for spaced in [false,true] {
+            let active = selected_lookups(gsub,features,spaced,compose)?
+            if active.len() == 0 { continue }
+            let run = ids.clone()
+            let _ = apply_lookups(gsub,f.glyphs,active.view_of(),mut run)?
+            for id in run { if id != std.u64.MAX { keep[id] = 1 } }
+        }
+        let joined = joining_run(f,text)?
+        for id in joined { keep[id] = 1 }
+    }
+    move map
+}
+
+// GSUB 1.1 selects the first matching FeatureVariations record. Materialize
+// its replacement feature list once so replay and measurement use the same
+// lookup indices. Empty output means the original GSUB can be used directly.
+priv fn variation_gsub(b: [u8], coords: [f64]) -> Vec<u8> fails { FontError } {
+    if b.len() == 0 || dword(b,0)? != 0x00010001 { return [] }
+    let base = dword(b,10)?
+    if base == 0 || dword(b,base)? != 0x00010000 { return [] }
+    let count = dword(b,base+4)?
+    if count > 4096 { fail FontError.Limit }
+    for i in 0..count {
+        let r = base+8+8*i
+        let set = base+dword(b,r)?
+        let matches = true
+        if set != base {
+            let n = word(b,set)?
+            if n > 64 { fail FontError.Limit }
+            for j in 0..n {
+                let at = set+dword(b,set+2+4*j)?
+                if word(b,at)? != 1 { matches = false; break }
+                let axis = word(b,at+2)?
+                if axis >= coords.len() { fail FontError.Malformed }
+                if coords[axis] < axis_value(b,at+4)? || coords[axis] > axis_value(b,at+6)? {
+                    matches = false
+                    break
+                }
+            }
+        }
+        if !matches { continue }
+        let subs = base+dword(b,r+4)?
+        if dword(b,subs)? != 0x00010000 { return [] }
+        return replace_gsub_features(b,subs)?
+    }
+    []
+}
+
+priv fn replace_gsub_features(b: [u8], subs: u64) -> Vec<u8> fails { FontError } {
+    let list = word(b,6)?
+    let count = word(b,list)?
+    let scripts = word(b,4)?
+    let lookups = word(b,8)?
+    let total = word(b,subs+4)?
+    if total == 0 { return [] }
+    if total > count || list+2+count*6 > b.len() { fail FontError.Malformed }
+    if b.len() > 16777216 || count > 6553 { fail FontError.Limit }
+    // Feature records use 16-bit relative offsets. Their replacements can
+    // reside much farther away in the original 32-bit variations section.
+    let records = Vec.filled<u64>(count,0)
+    for i in 0..total {
+        let rec = subs+6+6*i
+        let index = word(b,rec)?
+        if index >= count || records[index] != 0 { fail FontError.Malformed }
+        records[index] = subs+dword(b,rec+2)?
+    }
+    let out: Vec<u8> = []
+    out.push_u32_be(0x00010000)
+    out.push_u16_be(0)
+    out.push_u16_be(10)
+    out.push_u16_be(0)
+    out.push_bytes(b[list..list+2+6*count])
+    for i in 0..count {
+        let at = if records[i] == 0 { list+word(b,list+6+6*i)? } else { records[i] }
+        let end = at+4+2*word(b,at+2)?
+        if end > b.len() { fail FontError.Malformed }
+        if out.len() > 65535 { fail FontError.Limit }
+        let offset = out.len()-10
+        std.bytes.store_u16_be_slice(mut out,16+6*i,offset.to_u16())
+        out.push_u16_be(0)
+        out.push_bytes(b[at+2..end])
+    }
+    let shift = out.len()
+    if shift+std.num.max(scripts,lookups) > 65535 { fail FontError.Limit }
+    if scripts != 0 { std.bytes.store_u16_be_slice(mut out,4,(shift+scripts).to_u16()) }
+    std.bytes.store_u16_be_slice(mut out,8,(shift+lookups).to_u16())
+    out.push_bytes(b)
+    out
+}

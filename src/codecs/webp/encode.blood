@@ -1,0 +1,57 @@
+namespace bediz
+
+// WebP's ALPH chunk stores a headerless VP8L stream. The decoder uses
+// only its green channel. Fall back to raw bytes when they are smaller.
+priv fn webp_alpha(mut out: std.bytes.Bytes, move src: image.Image) fails { image.Error } {
+    out.push_bytes(b"VP8X")
+    out.push_u32_le(10)
+    out.push_u32_le(16)
+    out.push_u24_le(src.w-1)
+    out.push_u24_le(src.h-1)
+    out.push_bytes(b"ALPH")
+    let n = src.pixels.len()/4
+    for i in 0..n {
+        let at = i*4
+        let a = src.pixels[at+3]
+        std.bytes.store_u32_le(mut src.pixels.items,at,0xff000000 | (a.to_u32() << 8))
+    }
+    let stream = image.webp_encode(src)?
+    let size = std.bytes.load_u32_le(stream,16).to_u64()-5
+    if size < n {
+        out.push_u32_le(size.to_u32()+1)
+        out.push_byte(1)
+        out.push_bytes(stream.view_of()[25..25+size])
+    } else {
+        out.push_u32_le(n.to_u32()+1)
+        out.push_byte(0)
+        for i in 0..n { out.push_byte(src.pixels[i*4+1]) }
+    }
+    if out.len() & 1 != 0 { out.push_byte(0) }
+}
+
+priv fn webp_lossy(move src: image.Image, quality: f64) -> Vec<u8> fails { image.Error } {
+    let w = src.w
+    let h = src.h
+    if w > 16383 || h > 16383 { fail image.Error.PixelLimit { w,h } }
+    let header = Vp8Writer { data: [] }
+    let tokens = Vp8Writer { data: Vec.with_capacity<u8>(src.pixels.len()/16+128) }
+    let alpha = vp8_frame(src,quality,mut header,mut tokens)
+    if header.data.len() >= 524288 { fail image.Error.Unsupported }
+    let frame = header.data.len()+tokens.data.len()+10
+    let out = std.bytes.Bytes.with_capacity(frame+64)
+    out.push_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+    if alpha { webp_alpha(mut out,move src)? }
+    out.push_bytes(b"VP8 ")
+    out.push_u32_le(frame.to_u32())
+    out.push_u24_le((header.data.len().to_u32() << 5) | 16)
+    out.push_bytes([0x9du8,0x01,0x2a])
+    out.push_u16_le(w.to_u16())
+    out.push_u16_le(h.to_u16())
+    out.push_bytes(header.data)
+    out.push_bytes(tokens.data)
+    if frame & 1 != 0 { out.push_byte(0) }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let length = (bytes.len()-8).to_u32()
+    std.bytes.store_u32_le(mut bytes.items,4,length)
+    bytes
+}

@@ -1,0 +1,149 @@
+namespace bediz
+
+priv fn filter_mode(name: str) -> Composite {
+    match name {
+        "in" => .SourceIn, "out" => .SourceOut, "atop" => .SourceAtop,
+        "xor" => .Xor, "lighter" => .Lighter, "multiply" => .Multiply,
+        "screen" => .Screen, "darken" => .Darken, "lighten" => .Lighten,
+        "overlay" => .Overlay, "color-dodge" => .ColorDodge, "color-burn" => .ColorBurn,
+        "hard-light" => .HardLight, "soft-light" => .SoftLight, "difference" => .Difference,
+        "exclusion" => .Exclusion, "hue" => .Hue, "saturation" => .Saturation,
+        "color" => .Color, "luminosity" => .Luminosity, _ => .SourceOver
+    }
+}
+
+// Arithmetic composites apply to premultiplied channels. Evaluate alpha
+// first so the remaining channels cannot exceed the resulting coverage.
+priv fn filter_arithmetic(a: u32, b: u32, k: [f64;4]) -> u32 {
+    let out = 0u32
+    let limit = 255u32
+    for shift in [0u32,8,16,24] {
+        let x = ((a>>shift)&255).to_f64()/255.0
+        let y = ((b>>shift)&255).to_f64()/255.0
+        let channel = std.num.min(limit,weight(k[0]*x*y+k[1]*x+k[2]*y+k[3]))
+        if shift == 0 { limit = channel }
+        out |= channel<<shift
+    }
+    out
+}
+
+priv fn filter_combine(buf: [u8], tag: xml.Token, second: [u8], alpha: bool, linear: bool, mut layer: svg.Canvas) {
+    let merge = tag.named(buf,"feMerge")
+    let name = effect_value(buf,tag,if tag.named(buf,"feBlend") { "mode" } else { "operator" })
+    let mode = if merge { Composite.DestinationOver } else { filter_mode(name) }
+    let arithmetic = name == "arithmetic"
+    let k = [0.0f64;4]
+    if arithmetic {
+        for j in 0..4u64 { k[j] = effect_length(buf,tag,["k1","k2","k3","k4"][j],1.0,0.0) }
+    }
+    for i in 0..layer.width*layer.height {
+        let a = std.bytes.load_u32_be(layer.pixels,i*4)
+        let b = std.bytes.load_u32_be(second,i*4)
+        if alpha { b &= 255 }
+        if linear { a = svg_blur_color(a,true); b = svg_blur_color(b,true) }
+        let p = if arithmetic { filter_arithmetic(a,b,k) } else { composite(a,b,mode) }
+        std.bytes.store_u32_be_slice(mut layer.pixels,i*4,if linear { svg_blur_color(p,false) } else { p })
+    }
+}
+
+// feComponentTransfer maps unassociated channel values independently.
+priv fn filter_curve(buf: [u8], tag: xml.Token) -> [u8;256] fails { InvalidSvg } {
+    let kind = effect_value(buf,tag,"type")
+    let table: Vec<f64> = []
+    if kind == "discrete" || kind == "table" {
+        let values = effect_value(buf,tag,"tableValues")
+        let i = 0u64
+        svg_spaces(values,mut i)
+        while i < values.len() {
+            if table.len() >= 4096 { fail InvalidSvg {} }
+            let .Some(n) = svg_number(values,mut i,false) else { break }
+            table.push(n)
+            svg_spaces(values,mut i)
+            if svg_byte(values,i) == ',' { i += 1; svg_spaces(values,mut i) }
+        }
+    }
+    let slope = effect_length(buf,tag,"slope",1.0,1.0)
+    let intercept = effect_length(buf,tag,"intercept",1.0,0.0)
+    let amplitude = effect_length(buf,tag,"amplitude",1.0,1.0)
+    let exponent = effect_length(buf,tag,"exponent",1.0,1.0)
+    let offset = effect_length(buf,tag,"offset",1.0,0.0)
+    let curve = [0u8;256]
+    for j in 0..256u64 {
+        let x = j.to_f64()/255.0
+        let v = if kind == "linear" { slope*x+intercept }
+            else if kind == "gamma" { amplitude*x.pow(exponent)+offset }
+            else if table.is_empty() { x }
+            else if kind == "discrete" { table[std.num.min(table.len()-1,j*table.len()/255)] }
+            else {
+                let pos = x*(table.len()-1).to_f64()
+                let a = pos.to_u64()
+                let b = std.num.min(a+1,table.len()-1)
+                table[a]+(table[b]-table[a])*(pos-a.to_f64())
+            }
+        curve[j] = weight(v).to_u8()
+    }
+    curve
+}
+
+priv fn filter_transfer(buf: [u8], functions: [xml.Token], linear: bool, mut layer: svg.Canvas) fails { InvalidSvg } {
+    let curves = [[0u8;256];4]
+    for i in 0..4u64 {
+        for k in 0..256u64 { curves[i][k] = k.to_u8() }
+        for tag in functions {
+            if tag.named(buf,["feFuncR","feFuncG","feFuncB","feFuncA"][i]) {
+                curves[i] = filter_curve(buf,tag)?
+            }
+        }
+    }
+    for i in 0..layer.width*layer.height {
+        let pixel = std.bytes.load_u32_be(layer.pixels,i*4)
+        let src = straight(if linear { svg_blur_color(pixel,true) } else { pixel })
+        let out = 0u32
+        for j in 0..4u64 {
+            let shift = 24u32-j.to_u32()*8
+            out |= curves[j][((src>>shift)&255).to_u64()].to_u32()<<shift
+        }
+        let p = premul(out,255)
+        std.bytes.store_u32_be_slice(mut layer.pixels,i*4,if linear { svg_blur_color(p,false) } else { p })
+    }
+}
+
+// A sliding minimum or maximum in each axis. The monotone queue keeps
+// work proportional to image area even for very large radii.
+priv fn filter_extrema(src: [u8], mut dst: [u8], w: u64, h: u64, radius: u64, dilate: bool) {
+    let queue = Vec.filled<u64>(w,0)
+    for y in 0..h {
+        for c in 0..4u64 {
+            let start = y*w*4+c
+            let head = 0u64
+            let tail = 0u64
+            let next = 0u64
+            for x in 0..w {
+                while head < tail && queue[head]+radius < x { head += 1 }
+                while next < w && next <= x+radius {
+                    let v = src[start+next*4]
+                    while tail > head {
+                        let last = src[start+queue[tail-1]*4]
+                        if (dilate && last > v) || (!dilate && last < v) { break }
+                        tail -= 1
+                    }
+                    queue[tail] = next
+                    tail += 1
+                    next += 1
+                }
+                dst[(x*h+y)*4+c] = if !dilate && (x < radius || x+radius >= w) { 0u8 }
+                    else { src[start+queue[head]*4] }
+            }
+        }
+    }
+}
+
+priv fn filter_morphology(rx: u64, ry: u64, dilate: bool, mut layer: svg.Canvas, mut budget: u64) fails { InvalidSvg } {
+    if rx == 0 && ry == 0 { return }
+    let work = layer.width*layer.height
+    if work > budget { fail InvalidSvg {} }
+    budget -= work
+    let tmp = Vec.filled<u8>(layer.pixels.len(),0)
+    filter_extrema(layer.pixels,mut tmp,layer.width,layer.height,rx,dilate)
+    filter_extrema(tmp,mut layer.pixels,layer.height,layer.width,ry,dilate)
+}

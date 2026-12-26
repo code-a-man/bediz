@@ -92,25 +92,74 @@ priv fn type2_draw(mut p: Path, mut pen: Type2Pen, op: u8, a: [f64]) fails { Fon
 }
 
 priv fn cff_glyph(b: [u8], c: Cff, id: u64, x: f64, y: f64, scale: f64, mut p: Path) fails { FontError } {
+    if c.version2 {
+        let stack = [0.0f64;513]
+        type2_program(b,c,id,x,y,scale,mut p,mut stack)?
+    } else {
+        let stack = [0.0f64;48]
+        type2_program(b,c,id,x,y,scale,mut p,mut stack)?
+    }
+}
+
+priv fn type2_program(b: [u8], c: Cff, id: u64, x: f64, y: f64, scale: f64,
+                      mut p: Path, mut args: [f64]) fails { FontError } {
     let code = cff_item(b,c.chars,id)?
     let local = cff_local(b,c,id)?
     let pen = Type2Pen { left: x, baseline: y, scale }
-    let args = [0.0f64;48]
+    let vsindex = local.vsindex
+    let selectable = true
     let calls = [Table {};10]
     let depth = 0u64
     let n = 0u64
     let hints = 0u64
-    let width = true
+    let width = !c.version2
     let open = false
     // The stack depth alone cannot bound a chain of repeated calls.
     for step in 0..65536u64 {
-        if code.start >= code.end { fail FontError.Malformed }
+        if code.start >= code.end {
+            // CFF2 omits endchar and return. A subroutine shares the stack
+            // with its caller and can leave operands for the caller to use.
+            if !c.version2 { fail FontError.Malformed }
+            if depth == 0 {
+                if n != 0 { fail FontError.Malformed }
+                if open { p.close() }
+                return
+            }
+            depth -= 1
+            code = calls[depth]
+            continue
+        }
         let op = b[code.start]
         code.start += 1
         if op == 28 || op >= 32 {
-            if n >= 48 { fail FontError.Limit }
+            if n >= args.len() { fail FontError.Limit }
             args[n] = cff_number(b[..code.end],mut code.start,op)?
             n += 1
+            continue
+        }
+        if c.version2 && op == 15 {
+            if n != 1 || !selectable { fail FontError.Malformed }
+            vsindex = cff_uint(args[0])?
+            if vsindex >= c.weights.len() { fail FontError.Malformed }
+            selectable = false
+            n = 0
+            continue
+        }
+        if c.version2 && op == 16 {
+            if n == 0 || vsindex >= c.weights.len() { fail FontError.Malformed }
+            selectable = false
+            let count = cff_uint(args[n-1])?
+            let weights = c.weights[vsindex].view_of()
+            let size = 1+count*(1+weights.len())
+            if count == 0 || size > n { fail FontError.Malformed }
+            // Blend only the suffix. Earlier operands stay on the stack.
+            n -= size
+            for i in 0..count {
+                let at = n+count+i*weights.len()
+                for j in 0..weights.len() { args[n+i] += args[at+j]*weights[j] }
+                if !args[n+i].is_finite() { fail FontError.Malformed }
+            }
+            n += count
             continue
         }
         if op == 10 || op == 29 {
@@ -155,7 +204,19 @@ priv fn cff_glyph(b: [u8], c: Cff, id: u64, x: f64, y: f64, scale: f64, mut p: P
         } else {
             if !open { fail FontError.Malformed }
             if op == 12 {
-                if code.start >= code.end { fail FontError.Malformed }
+                if code.start >= code.end {
+            // CFF2 omits endchar and return. A subroutine shares the stack
+            // with its caller and can leave operands for the caller to use.
+            if !c.version2 { fail FontError.Malformed }
+            if depth == 0 {
+                if n != 0 { fail FontError.Malformed }
+                if open { p.close() }
+                return
+            }
+            depth -= 1
+            code = calls[depth]
+            continue
+        }
                 type2_flex(mut p,mut pen,b[code.start],args[..n])?
                 code.start += 1
             } else { type2_draw(mut p,mut pen,op,args[..n])? }

@@ -1,0 +1,130 @@
+namespace bediz
+
+// GSUB 5.3 and 6.3. Backtrack coverages are nearest first, then input
+// and lookahead coverages are stored in logical order.
+priv fn context_at(b: [u8], sub: u64, chained: bool, glyphs: u64, mut ids: Vec<u64>,
+                   i: u64, mut work: GsubWork, action: GsubLookup = GsubLookup {}) -> bool fails { FontError } {
+    let format = word(b,sub)?
+    if format == 1 || format == 2 {
+        return context_rules(b,sub,chained,format == 2,glyphs,mut ids,i,mut work,action)?
+    }
+    if format != 3 { return false }
+    let back = if chained { word(b,sub+2)? } else { 0u64 }
+    if back > i { return false }
+    let start = if chained { sub+4+2*back } else { sub+2 }
+    let count = word(b,start)?
+    if count == 0 { fail FontError.Malformed }
+    let inputs = start+(if chained { 2u64 } else { 4u64 })
+    let last = inputs+count*2
+    let ahead = if chained { word(b,last)? } else { 0u64 }
+    if i+count+ahead > ids.len() { return false }
+    work.cost += back+count+ahead
+    if work.cost > 4000000 { fail FontError.Limit }
+    for n in 0..back+count+ahead {
+        let at = if n < back { sub+4+2*n } else if n < back+count { inputs+2*(n-back) }
+            else { last+2+2*(n-back-count) }
+        let id = ids[if n < back { i-n-1 } else { i+(n-back) }]
+        if id == std.u64.MAX || range_value(b,sub+word(b,at)?,id,true)? == std.u64.MAX { return false }
+    }
+    let actions = if chained { word(b,last+2+2*ahead)? } else { word(b,start+2)? }
+    let records = if chained { last+4+2*ahead } else { last }
+    context_actions(b,records,actions,count,glyphs,mut ids,i,mut work,action)?
+}
+
+// GSUB 5.1/6.1 match literal glyphs, 5.2/6.2 match glyph classes.
+// Coverage and the selected rule set already matched the first input.
+priv fn context_rules(b: [u8], sub: u64, chained: bool, classes: bool, glyphs: u64, mut ids: Vec<u64>,
+                      i: u64, mut work: GsubWork, action: GsubLookup) -> bool fails { FontError } {
+    let index = range_value(b,sub+word(b,sub+2)?,ids[i],true)?
+    if index == std.u64.MAX { return false }
+    let sets = sub+4
+    let input_class = 0u64
+    if classes {
+        sets += if chained { 6u64 } else { 2u64 }
+        input_class = sub+word(b,sub+(if chained { 6u64 } else { 4u64 }))?
+        index = range_value(b,input_class,ids[i],false)?
+    }
+    if index >= word(b,sets)? { return false }
+    let offset = word(b,sets+2+2*index)?
+    if offset == 0 { return false }
+    let set = sub+offset
+    for j in 0..word(b,set)? {
+        let rule = set+word(b,set+2+j*2)?
+        let back = if chained { word(b,rule)? } else { 0u64 }
+        let start = if chained { rule+2+2*back } else { rule }
+        let count = word(b,start)?
+        if count == 0 { fail FontError.Malformed }
+        let inputs = start+(if chained { 2u64 } else { 4u64 })
+        let last = inputs+2*(count-1)
+        let ahead = if chained { word(b,last)? } else { 0u64 }
+        work.cost += back+count+ahead
+        if work.cost > 4000000 { fail FontError.Limit }
+        if i < back || i+count+ahead > ids.len() { continue }
+        let matched = for n in 0..back+count+ahead {
+            if n == back { continue }
+            let before = n < back
+            let after = n >= back+count
+            let at = if before { rule+2+2*n } else if after { last+2+2*(n-back-count) }
+                else { inputs+2*(n-back-1) }
+            let id = ids[if before { i-n-1 } else { i+(n-back) }]
+            if id == std.u64.MAX { break false }
+            if classes {
+                let class = if before { sub+word(b,sub+4)? } else if after { sub+word(b,sub+8)? } else { input_class }
+                id = range_value(b,class,id,false)?
+            }
+            if id != word(b,at)? { break false }
+        } else { true }
+        if !matched { continue }
+        let actions = if chained { word(b,last+2+2*ahead)? } else { word(b,start+2)? }
+        let records = if chained { last+4+2*ahead } else { last }
+        return context_actions(b,records,actions,count,glyphs,mut ids,i,mut work,action)?
+    }
+    false
+}
+
+priv fn context_actions(b: [u8], records: u64, actions: u64, count: u64, glyphs: u64, mut ids: Vec<u64>,
+                        i: u64, mut work: GsubWork, action: GsubLookup) -> bool fails { FontError } {
+    work.cost += actions
+    if work.cost > 4000000 { fail FontError.Limit }
+    let original = ids.len()
+    for j in 0..actions {
+        let rec = records+4*j
+        let index = word(b,rec)?
+        if index >= count+(ids.len()-original) { fail FontError.Malformed }
+        let slot = i+index
+        if ids[slot] == std.u64.MAX { continue }
+        let lookup = lookup_offset(b,word(b,8)?,word(b,rec+2)?)?
+        let kind = word(b,lookup)?
+        let size = word(b,lookup+4)?
+        work.cost += size
+        if work.cost > 4000000 { fail FontError.Limit }
+        let child = GsubLookup { at: lookup, alternate: action.alternate, depth: action.depth+1 }
+        lookup_at(b,child,kind,size,glyphs,mut ids,slot,mut work)?
+    }
+    true
+}
+
+// GSUB 8 uses one input coverage and a substitution per covered glyph.
+priv fn reverse_at(b: [u8], sub: u64, glyphs: u64, mut ids: Vec<u64>, i: u64, mut work: GsubWork)
+    -> bool fails { FontError } {
+    if word(b,sub)? != 1 { return false }
+    let index = range_value(b,sub+word(b,sub+2)?,ids[i],true)?
+    if index == std.u64.MAX { return false }
+    let back = word(b,sub+4)?
+    let next = sub+6+2*back
+    let ahead = word(b,next)?
+    if i < back || i+ahead >= ids.len() { return false }
+    work.cost += back+ahead
+    if work.cost > 4000000 { fail FontError.Limit }
+    for j in 0..back+ahead {
+        let at = if j < back { sub+6+2*j } else { next+2+2*(j-back) }
+        let id = ids[if j < back { i-1-j } else { i+1+(j-back) }]
+        if id == std.u64.MAX || range_value(b,sub+word(b,at)?,id,true)? == std.u64.MAX { return false }
+    }
+    let list = next+2+2*ahead
+    if index >= word(b,list)? { fail FontError.Malformed }
+    let id = word(b,list+2+2*index)?
+    if id >= glyphs { fail FontError.Malformed }
+    ids[i] = id
+    true
+}

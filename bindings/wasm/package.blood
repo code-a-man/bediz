@@ -1,0 +1,5 @@
+Package {
+    name: "playground"
+    deps: [Dep { name: "bediz" }]
+    ffi: Ffi { symbols: ["bediz_ribbon_png", "bediz_playground_png"] }
+}

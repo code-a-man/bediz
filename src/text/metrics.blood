@@ -62,9 +62,16 @@ pub fn measure_spaced_text_bytes(move bytes: Vec<u8>, text: str, size: f64, alig
 // The host owns the optional bounds cache and pairs it with one immutable face.
 pub fn measure_with_cache(move bytes: Vec<u8>, text: str, size: f64, align: TextAlign, baseline: TextBaseline,
                           spacing: TextSpacing, fractional: bool, mut cache: Vec<u8>) -> TextMetrics fails { FontError } {
+    measure_with_features(move bytes,text,size,align,baseline,spacing,fractional,mut cache,[])?
+}
+
+pub fn measure_with_features(move bytes: Vec<u8>, text: str, size: f64, align: TextAlign, baseline: TextBaseline,
+                             spacing: TextSpacing, fractional: bool, mut cache: Vec<u8>, move features: Vec<u8>,
+                             layout: TextLayout = TextLayout {}) -> TextMetrics fails { FontError } {
     let f = font_tables(move bytes,true)?
     f.set_spacing(spacing)
-    run_metrics(f,text,size,align,baseline,fractional,mut cache)?
+    set_font_features(mut f,move features)?
+    run_metrics(f,text,size,align,baseline,fractional,mut cache,layout)?
 }
 
 // Return bounds in unscaled font coordinates, y increasing upwards.
@@ -122,9 +129,10 @@ pub fn Font.text_metrics(f: Font, text: str, size: f64, align: TextAlign, baseli
 }
 
 priv fn run_metrics(f: Font, text: str, size: f64, align: TextAlign, baseline: TextBaseline,
-                    fractional: bool, mut cache: Vec<u8>) -> TextMetrics fails { FontError } {
+                    fractional: bool, mut cache: Vec<u8>, layout: TextLayout = TextLayout {}) -> TextMetrics fails { FontError } {
     let scale = size/f.units.to_f64()
-    let pen = canvas_pen(f, text, scale)?
+    let positioned = layout.glyphs.len() != 0
+    let pen = if positioned { Pen {} } else { canvas_pen(f, text, scale)? }
     let synth = f.spacing.grid_fit && (f.spacing.bold || f.spacing.italic)
     let grid: Option<VerticalGrid> = if f.spacing.grid_fit && !synth && f.cff.table.end == 0 { .Some(vertical_grid(f,scale)?) } else { .None }
     let ink = false
@@ -132,8 +140,20 @@ priv fn run_metrics(f: Font, text: str, size: f64, align: TextAlign, baseline: T
     let right = 0.0
     let top = 0.0
     let bottom = 0.0
-    for code in text.chars() {
-        let .Some((id, origin)) = canvas_glyph(mut pen, f, code, scale)? else { continue }
+    let cursor = 0u64
+    loop {
+        let glyph = if positioned {
+            if cursor >= layout.glyphs.len() { break }
+            let g = layout.glyphs[cursor]
+            cursor += 1
+            if g.id >= f.glyphs { fail FontError.Malformed }
+            g
+        } else {
+            let .Some((index, x)) = next_glyph(mut pen,f,text,scale)? else { break }
+            PositionedGlyph { id: index, x, y: 0.0 }
+        }
+        let id = glyph.id
+        let origin = glyph.x
         let .Some(box) = cached_bounds(f,id,mut cache)? else {
             if !ink { left = origin; right = origin }
             continue
@@ -160,17 +180,20 @@ priv fn run_metrics(f: Font, text: str, size: f64, align: TextAlign, baseline: T
             y0 = fit_vertical(g,box[1]); y1 = fit_vertical(g,box[3])
         } else if !fractional {
             x0 = x0.floor(); x1 = x1.ceil()
-            y0 = y0.round(); y1 = y1.round()
+            if f.cff.version2 { y0 = y0.floor(); y1 = y1.ceil() }
+            else { y0 = y0.round(); y1 = y1.round() }
         }
         x0 += origin
         x1 += origin
+        y0 -= glyph.y
+        y1 -= glyph.y
         if !ink || x0 < left { left = x0 }
         if !ink || x1 > right { right = x1 }
         if !ink || y0 < bottom { bottom = y0 }
         if !ink || y1 > top { top = y1 }
         ink = true
     }
-    let width = pen_width(pen, f, size)
+    let width = if positioned { layout.width } else { pen_width(pen, f, size) }
     let x = anchor(width, align)
     let line = line_metrics(f, size, baseline)
     let y = line.offset
@@ -187,8 +210,9 @@ priv fn run_metrics(f: Font, text: str, size: f64, align: TextAlign, baseline: T
 pub struct TextPlacement { x: f64, y: f64, scale_x: f64 }
 
 pub fn GlyphCache.place_text(cache: GlyphCache, text: str, size: f64, x: f64, y: f64,
-                            align: TextAlign, baseline: TextBaseline, limit: f64) -> TextPlacement fails { FontError } {
-    let width = if align == .Left && limit == 0.0 { 0.0 } else { cache.measure_text(text, size)? }
+                            align: TextAlign, baseline: TextBaseline, limit: f64, layout: TextLayout = TextLayout {}) -> TextPlacement fails { FontError } {
+    let width = if layout.glyphs.len() != 0 { layout.width }
+        else if align == .Left && limit == 0.0 { 0.0 } else { cache.measure_text(text, size)? }
     let factor = if limit > 0.0 && width > limit { limit/width } else { 1.0 }
     let offset = if baseline == .Alphabetic { 0.0 } else { line_metrics(cache.font, size, baseline).offset }
     TextPlacement { x: x-anchor(width*factor, align), y: y+offset, scale_x: factor }
@@ -228,7 +252,7 @@ priv const METRIC_VERSION: u32 = 0x42444d31
 
 pub fn Font.metric_snapshot(f: Font) -> Vec<u8> fails { FontError } {
     if f.cff.table.end != 0 { return [] }
-    font_snapshot(f,[])?
+    font_snapshot(f,[],[],[])?
 }
 
 // Preserve glyph ids so cmap, advance widths and GPOS stay unchanged.
@@ -264,10 +288,10 @@ pub fn Font.page_snapshot(f: Font, pages: [u32]) -> Vec<u8> fails { FontError } 
         if page > 0x10ff { fail FontError.Malformed }
         for i in 0..256u32 { keep_outline(f,f.glyph_id(page*256+i)?,0,mut keep)? }
     }
-    font_snapshot(f,keep.view_of())?
+    font_snapshot(f,keep.view_of(),[],[])?
 }
 
-priv fn font_snapshot(f: Font, keep: [u8]) -> Vec<u8> fails { FontError } {
+priv fn font_snapshot(f: Font, keep: [u8], gsub: [u8], substitutions: [u8]) -> Vec<u8> fails { FontError } {
     let b = f.bytes.view_of()
     let count = word(b,4)?
     let drawing = keep.len() != 0
@@ -276,35 +300,35 @@ priv fn font_snapshot(f: Font, keep: [u8]) -> Vec<u8> fails { FontError } {
     let header = 12+16*count
     if header+14*f.glyphs+4 >= limit { return [] }
     let out = Vec.with_capacity_u8(header+14*f.glyphs+4)
-    out.push_u32_be(if drawing { 0x10000u32 } else { METRIC_VERSION })
+    let cff2 = f.cff.version2
+    out.push_u32_be(if cff2 { 0x4f54544fu32 } else if drawing { 0x10000u32 } else { METRIC_VERSION })
     out.push_bytes(b[4..header])
     let loc = 0u64
     let gly = 0u64
     let advances = 0u64
     let boxes = 0u64
-    let alternates: Vec<u8> = []
+    let hvar = Table {}
+    if substitutions.len() != 0 {
+        if count == 65535 { fail FontError.Limit }
+        std.bytes.store_u16_be_slice(mut out,4,(count+1).to_u16())
+        out.resize_u8(header+16,0)
+        out.push_bytes(substitutions)
+        web_record(mut out,count,0x42445342,header+16)?
+    }
     for i in 0..count {
         let at = 12+16*i
         let tag = dword(b,at)?
         std.bytes.store_u32_be_slice(mut out,at+8,0)
         std.bytes.store_u32_be_slice(mut out,at+12,0)
-        if varied && tag == 0x47535542 {
+        if cff2 && tag == 0x48564152 {
             let start = dword(b,at+8)?
-            let gsub = b[start..start+dword(b,at+12)?]
-            let lookups = required_lookups(gsub,f.coords.view_of())?
-            if lookups.len() == 0 { continue }
-            // Preserve the substituted IDs for positioning and outline lookup.
-            let map = out.len()
-            alternates = Vec.filled<u8>(f.glyphs,0)
-            for id in 0..f.glyphs {
-                let glyph = id
-                if keep[id] != 0 {
-                    glyph = required_glyph(gsub,lookups.view_of(),id,f.glyphs)?
-                    alternates[glyph] = 1
-                }
-                out.push_u16_be(glyph.to_u16())
-            }
-            web_record(mut out,i,0x42445342,map)?
+            hvar = Table { start, end: start+dword(b,at+12)? }
+        }
+        if varied && tag == 0x47535542 {
+            if out.len()+gsub.len() > limit { return [] }
+            let start = out.len()
+            out.push_bytes(gsub)
+            web_record(mut out,i,tag,start)?
             continue
         }
         // Keep fractional instance bounds alongside the integral glyf data.
@@ -327,7 +351,7 @@ priv fn font_snapshot(f: Font, keep: [u8]) -> Vec<u8> fails { FontError } {
         if tag == 0x47504f53 && f.kern.len() == 0 { continue }
         if tag == 0x6b65726e && f.pairs.len() == 0 { continue }
         if tag != 0x68656164 && tag != 0x6d617870 && tag != 0x4f532f32 && tag != 0x68686561 &&
-            tag != 0x686d7478 && tag != 0x636d6170 && tag != 0x47504f53 && tag != 0x6b65726e && !(tag == 0x6d6f7278 && f.ligatures.len() > 0) && !(varied && tag == 0x47444546) { continue }
+            !(cff2 && tag == 0x43464632) && tag != 0x686d7478 && tag != 0x636d6170 && !(tag == 0x47535542 && !drawing) && tag != 0x47504f53 && tag != 0x6b65726e && !(tag == 0x6d6f7278 && f.ligatures.len() > 0) && !(varied && tag == 0x47444546) { continue }
         let start = dword(b,at+8)?
         let size = dword(b,at+12)?
         let dst = out.len()
@@ -335,10 +359,24 @@ priv fn font_snapshot(f: Font, keep: [u8]) -> Vec<u8> fails { FontError } {
         std.bytes.store_u32_be_slice(mut out,at+8,dst.to_u32())
         std.bytes.store_u32_be_slice(mut out,at+12,size.to_u32())
         out.push_bytes(b[start..start+size])
-        if varied && tag == 0x68656164 {
+        if varied && !cff2 && tag == 0x68656164 {
             if size < 52 { fail FontError.Malformed }
             std.bytes.store_u16_be_slice(mut out,dst+50,1)
         }
+    }
+    if cff2 {
+        // Keep the original cubic programs. At replay the normalized
+        // coordinates in BDAV drive blend operators without quantization.
+        let work = 0u64
+        if advances == 0 { fail FontError.Malformed }
+        for id in 0..f.glyphs {
+            if keep[id] == 0 { continue }
+            let loc = out.view_of()[advances+4*f.glyphs..advances+4*f.glyphs+2*f.coords.len()]
+            let width = advance(f,id)+hvar_delta(b[hvar.start..hvar.end],id,loc,mut work)?
+            if width < 0.0 || width > 65535.0 { fail FontError.Limit }
+            std.bytes.store_u32_be_slice(mut out,advances+id*4,(width*65536.0).round().to_u32())
+        }
+        return move out
     }
     let pos = out.len()
     let step = if varied || f.long_offsets { 4u64 } else { 2u64 }
@@ -347,7 +385,7 @@ priv fn font_snapshot(f: Font, keep: [u8]) -> Vec<u8> fails { FontError } {
     let work = 0u64
     for id in 0..f.glyphs {
         if varied {
-            if (if alternates.len() != 0 { alternates[id] } else { keep[id] }) != 0 {
+            if keep[id] != 0 {
                 let width = instance_glyph(f,id,boxes+id*16,mut out,mut work)?
                 if width < 0.0 || width > 65535.0 || out.len() > limit { fail FontError.Limit }
                 std.bytes.store_u32_be_slice(mut out,advances+id*4,(width*65536.0).round().to_u32())

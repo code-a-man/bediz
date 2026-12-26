@@ -298,7 +298,7 @@ priv fn cast_shadow(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind,
             let y1 = if wide { h } else { std.num.min(h, std.num.max(inset, shape.y1+extra)-inset) }
             for y in y0..y1 {
                 if x0 >= x1 { continue }
-                if !resample && !clipped && masks == 0 && c.state.op == .SourceOver {
+                if c.half.len() == 0 && !resample && !clipped && masks == 0 && c.state.op == .SourceOver {
                     let src = (y+inset-shape.y0)*(shape.x1-shape.x0)+x0+inset-shape.x0
                     let dst = (top+y)*width+left+x0
                     let n = x1-x0
@@ -321,7 +321,11 @@ priv fn cast_shadow(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind,
                     let clip = if clipped { coverage(clip_area, dx, dy) } else { 255u32 }
                     if masks > 0 { clip = scale_byte(clip, coverage(c.masks[masks-1], dx, dy)) }
                     let i = dy*width+dx
-                    c.surface.pixels[i] = masked_composite(premul(shadow.color, a), c.surface.pixels[i], c.state.op, clip)
+                    if c.half.len() != 0 {
+                        composite_half(mut c.half[i],associate(normalized_rgba(shadow.color)),c.state.op,unit(a),unit(clip))
+                    } else {
+                        c.surface.pixels[i] = masked_composite(premul(shadow.color, a), c.surface.pixels[i], c.state.op, clip)
+                    }
                 }
             }
             left += w

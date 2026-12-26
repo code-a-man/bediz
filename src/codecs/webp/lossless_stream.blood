@@ -1,0 +1,143 @@
+namespace bediz
+
+// VP8L can describe a stream of literals and runs with four canonical channel trees.
+// Counting residuals gives the exact payload size without retaining tokens,
+// pixel indices, or compressed bytes. Use the left predictor on every tile.
+priv struct LosslessStream {
+    alpha_only: bool
+    size: u64
+    green: image.entropy.Codes
+    red: image.entropy.Codes
+    blue: image.entropy.Codes
+    alpha: image.entropy.Codes
+    acc: u64, bits: u64, pad: bool
+    at: u64 = 0
+}
+
+priv fn stream_single(mut writer: image.entropy.Writer, symbol: u32) {
+    writer.put(1,2)
+    if symbol < 2 { writer.put(symbol << 1,2) }
+    else { writer.put(1,1); writer.put(symbol,8) }
+}
+
+priv fn stream_tree(mut writer: image.entropy.Writer, counts: [u32], mut bits: u64) -> image.entropy.Codes {
+    let codes = image.entropy.canonical(counts,15)
+    if codes.single is .Some(symbol) {
+        stream_single(mut writer,symbol)
+        return codes
+    }
+    // A complete four-bit alphabet for lengths 0..15. The three
+    // repeat opcodes in the VP8L code-length order are unused.
+    writer.put(0,1)
+    writer.put(15,4)
+    for i in 0..19 { writer.put(if i < 2 || i == 8 { 0u32 } else { 4u32 },3) }
+    writer.put(0,1)
+    for i in 0..counts.len() {
+        let n = codes.words[i] & 15
+        writer.put(image.entropy.reverse_code(n,4),4)
+        bits += n.to_u64()*counts[i].to_u64()
+    }
+    codes
+}
+
+@inline
+priv fn stream_delta(src: image.Image, at: u64, alpha_only: bool) -> u32 {
+    let stride = src.w.to_u64()*4
+    let a = std.bytes.load_u32_le(src.pixels,at)
+    let b = if at == 0 { 0xff000000u32 }
+            else { std.bytes.load_u32_le(src.pixels,if at%stride == 0 { at-stride } else { at-4 }) }
+    if alpha_only { return ((a >> 24) << 8).wrapping_sub(if at == 0 { 0u32 } else { (b >> 24) << 8 }) & 0xff00 }
+    let rb = ((a & 0x00ff00ff) | 0x01000100)-(b & 0x00ff00ff)
+    let ga = (((a >> 8) & 0x00ff00ff) | 0x01000100)-((b >> 8) & 0x00ff00ff)
+    (rb & 0x00ff00ff) | ((ga & 0x00ff00ff) << 8)
+}
+
+// Length codes 4..23 cover runs of 5..4096, with distance code 1
+// selecting the immediately preceding pixel. Both passes use the same walk.
+priv fn stream_run(src: image.Image, at: u64, p: u32, alpha_only: bool) -> (u32,u32,u32) {
+    if at == 0 || p != stream_delta(src,at-4,alpha_only) { return (0,0,0) }
+    let end = std.num.min(src.pixels.len(),at+4096*4)
+    let next = at+4
+    while next < end && stream_delta(src,next,alpha_only) == p { next += 4 }
+    let count = ((next-at)/4).to_u32()
+    if count < 5 { return (0,0,0) }
+    let bits = 30u32-(count-1).leading_zeros()
+    let code = 258+2*bits+(((count-1) >> bits)&1)
+    (code,bits,count)
+}
+
+priv fn lossless_stream(src: image.Image, alpha_only: bool) -> (LosslessStream,Vec<u8>) {
+    let r = [0u32;256]; let g = [0u32;280]; let b = [0u32;256]; let a = [0u32;256]
+    let size = 0u64
+    let at = 0u64
+    while at < src.pixels.len() {
+        let p = stream_delta(src,at,alpha_only)
+        let (code,bits,n) = stream_run(src,at,p,alpha_only)
+        if n != 0 {
+            g[code] += 1
+            at += 4*n.to_u64()
+            size += bits.to_u64()
+            continue
+        }
+        r[p & 255] += 1
+        g[(p >> 8)&255] += 1
+        b[(p >> 16)&255] += 1
+        a[p >> 24] += 1
+        at += 4
+    }
+    let writer = image.entropy.Writer.new(1024)
+    if !alpha_only {
+        writer.push_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8L\x00\x00\x00\x00\x2f")
+        writer.put(src.w-1,14)
+        writer.put(src.h-1,14)
+        writer.put(1,4)
+    }
+    writer.put(1,3)
+    writer.put(7,3)
+    writer.put(0,1)
+    for symbol in [1u32,0,0,255,0] { stream_single(mut writer,symbol) }
+    writer.put(0,3)
+    let green = stream_tree(mut writer,g,mut size)
+    let red = stream_tree(mut writer,r,mut size)
+    let blue = stream_tree(mut writer,b,mut size)
+    let alpha = stream_tree(mut writer,a,mut size)
+    stream_single(mut writer,1)
+    let (out,acc,bits) = writer.flush_parts()
+    let total = out.len()+(size+bits+7)/8
+    let pad = (total+if alpha_only { 1u64 } else { 0u64 }) & 1
+    if !alpha_only {
+        std.bytes.store_u32_le(mut out.items,4,(total-8+pad).to_u32())
+        std.bytes.store_u32_le(mut out.items,16,(total-20).to_u32())
+    }
+    (LosslessStream { alpha_only,size:total,green,red,blue,alpha,acc,bits,pad:pad != 0 },move out)
+}
+
+priv fn lossless_next(src: image.Image, mut s: LosslessStream) -> Vec<u8> {
+    let writer = image.entropy.Writer.from_parts([],s.acc,s.bits)
+    while s.at < src.pixels.len() {
+        let end = std.num.min(src.pixels.len(),s.at+65536)
+        while s.at < end {
+            let p = stream_delta(src,s.at,s.alpha_only)
+            let (code,bits,n) = stream_run(src,s.at,p,s.alpha_only)
+            if n != 0 {
+                writer.code(s.green.words[code])
+                writer.put(n-1,bits)
+                s.at += 4*n.to_u64()
+                continue
+            }
+            writer.quad(s.green.words[(p >> 8)&255],s.red.words[p & 255],s.blue.words[(p >> 16)&255],s.alpha.words[p >> 24])
+            s.at += 4
+        }
+        if s.at == src.pixels.len() {
+            let out = writer.finish()
+            if s.pad { out.push(0) }
+            return move out
+        }
+        let (bytes,acc,bits) = writer.flush_parts()
+        s.acc = acc
+        s.bits = bits
+        if bytes.len() != 0 { return move bytes }
+        writer = image.entropy.Writer.from_parts([],acc,bits)
+    }
+    []
+}

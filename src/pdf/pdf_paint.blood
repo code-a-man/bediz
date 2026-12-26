@@ -117,7 +117,7 @@ pub fn PdfDocument.define_image(mut doc: PdfDocument, key: u32, src: Surface) ->
 }
 
 pub fn PdfDocument.bitmap(mut doc: PdfDocument, c: Canvas) fails { image.Error } {
-    let id = pdf_image(mut doc,c.surface)?
+    let id = if c.half.len() != 0 { pdf_image(mut doc,c.snapshot())? } else { pdf_image(mut doc,c.surface)? }
     doc.page.objects.push(id)
     let w = pdf_n(doc.page.width)
     let h = pdf_n(doc.page.height)

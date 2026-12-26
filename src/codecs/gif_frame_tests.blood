@@ -1,0 +1,90 @@
+namespace bediz
+
+test "animated GIF writes sorted colors and frame control" {
+    let pixels = [255u8,0,0,0,0,255,0,123]
+    let data = gif_frame(pixels,2,1,10,14,1,-1,1,1)?
+    assert std.bytes.eq(data,b"\x21\xf9\x04\x05\x0e\x00\x01\x00\x2c\x01\x00\x01\x00\x02\x00\x01\x00\x80\x00\xff\x00\xff\x00\x00\x02\x02\x0c\x0a\x00")
+}
+
+test "animated GIF reader recognizes local palettes, empty delays and disposal modes" {
+    let data = gif_header(3,1,.None)
+    let red = [255u8,0,0,255]
+    let green = [0u8,255,0,255]
+    let blue = [0u8,0,255,255]
+    data.push_bytes(gif_frame(red,1,1,10,10,1,-1,0,0)?)
+    data.push_bytes(gif_frame(green,1,1,10,9,3,-1,0,0)?)
+    data.push_bytes(gif_frame(blue,1,1,10,2,2,-1,1,0)?)
+    data.push_bytes(gif_frame([1u8,2,3,0,8,7,6,0,0,255,0,255],3,1,10,0,1,-1,0,0)?)
+    data.push(0x3b)
+    let reader = image.gif_open(data,image.Caps.default())?
+    let .Some(first) = image.gif_next(data,mut reader)? else { fail image.Error.Malformed }
+    assert first.disposal is .Keep && first.delay_ms == 100
+    let .Some(second) = image.gif_next(data,mut reader)? else { fail image.Error.Malformed }
+    assert second.disposal is .Previous && second.delay_ms == 90
+    let .Some(third) = image.gif_next(data,mut reader)? else { fail image.Error.Malformed }
+    assert third.disposal is .Background && third.delay_ms == 20
+    let .Some(last) = image.gif_next(data,mut reader)? else { fail image.Error.Malformed }
+    assert last.disposal is .Keep && last.delay_ms == 0
+    assert image.gif_next(data,mut reader)? is .None
+}
+
+test "animated GIF LZW round trips full palettes through code width changes and resets" {
+    let pixels = Vec.with_capacity_u8(65536*4)
+    let state = 1729u32
+    for _ in 0..65536 {
+        state ^= state << 13
+        state ^= state >> 17
+        state ^= state << 5
+        pixels.push_u32_be((state & 0xff000000) | 255)
+    }
+    let data = gif_header(256,256,.None)
+    data.push_bytes(gif_frame(pixels,256,256,10,1,1,-1,0,0)?)
+    data.push(0x3b)
+    let decoded = image.decode(data,image.Caps.default())?
+    assert decoded.pixels == pixels
+}
+
+test "animated GIF accepts empty frames and validates lengths and control fields" {
+    let empty = gif_frame([],1,0,10,10,1,-1,0,0)?
+    assert std.bytes.eq(empty.view_of()[17..],b"\x80\x00\x00\x00\x00\x00\x00\x02\x01\x2c\x00")
+    let custom = gif_frame([255u8,0,0,255,0,0,0,255],2,1,1,65535,3,1,0,0)?
+    assert std.bytes.eq(custom.view_of()[..8],b"\x21\xf9\x04\x0d\xff\xff\x01\x00")
+    assert (try gif_frame([],1,1,10,0,1,-1,0,0)) is .Err(.Malformed)
+    assert (try gif_frame([],0,0,10,0,4,-1,0,0)) is .Err(.Malformed)
+    assert (try gif_frame([],99999,1,10,0,1,-1,0,0)) is .Err(.PixelLimit { w: _, h: _ })
+}
+
+test "animated GIF quality refines the palette while preserving transparent holes" {
+    let pixels = Vec.with_capacity_u8(32*32*4)
+    let canvas = Canvas.new(32,32)?
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let rgb = (x << 27) | (y << 19) | (((x*y)%32) << 11)
+            let rgba = if x == 0 { rgb } else { rgb | 255 }
+            pixels.push_u32_be(rgba)
+            canvas.put_pixel(x.to_i64(),y.to_i64(),rgba)
+        }
+    }
+    assert canvas.gif()? == canvas.gif(31)?
+    assert canvas.gif(0)? == canvas.gif(1)?
+    let previous = std.i64.MAX
+    for quality in [30u32,20,10,1] {
+        let data = gif_header(32,32,.None)
+        data.push_bytes(gif_frame(pixels,32,32,quality,1,1,-1,0,0)?)
+        data.push(0x3b)
+        let decoded = image.decode(data,image.Caps.default())?
+        let still = image.decode(canvas.gif(quality)?,image.Caps.default())?
+        assert still.pixels == decoded.pixels
+        let error = 0i64
+        for i in 0..1024u64 {
+            let p = std.bytes.load_u32_be(decoded.pixels,4*i)
+            if i%32 == 0 { assert p & 255 == 0 }
+            else {
+                assert p & 255 == 255
+                error += gif_distance(p,std.bytes.load_u32_be(pixels,4*i))
+            }
+        }
+        assert error < previous
+        previous = error
+    }
+}

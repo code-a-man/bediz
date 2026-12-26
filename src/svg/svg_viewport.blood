@@ -1,0 +1,157 @@
+namespace bediz
+
+// The root, a nested SVG and a raster image all use the same aspect rules.
+priv fn svg_fit(doc: SvgImage, w: f64, h: f64) -> (svg.Transform,f64,f64) {
+    let v = doc.view
+    if v.w <= 0.0 || v.h <= 0.0 { return (svg.tf_identity(),w,h) }
+    let sx = w/v.w
+    let sy = h/v.h
+    if !doc.stretch {
+        sx = if doc.slice { std.num.max(sx,sy) } else { std.num.min(sx,sy) }
+        sy = sx
+    }
+    let x = (w-v.w*sx)*doc.align_x-v.x*sx
+    let y = (h-v.h*sy)*doc.align_y-v.y*sy
+    (svg.tf_mul(svg.tf_translate(x,y),svg.tf_scale(sx,sy)),v.w,v.h)
+}
+
+priv fn svg_tag_transform(buf: [u8], tag: xml.Token) -> svg.Transform {
+    let .Some(a) = tag.attr(buf,"transform") else { return svg.tf_identity() }
+    svg.parse_transform(buf,svg.Span { start: a.value_start, end: a.value_end })
+}
+
+priv fn svg_layer_transform(buf: [u8], plan: SvgClips, item: SvgLayer) -> svg.Transform {
+    let t = plan.root
+    for tag in item.parents {
+        if !tag.named(buf,"svg") { t = svg.tf_mul(t,svg_tag_transform(buf,tag)) }
+    }
+    if item.part.tag.named(buf,"svg") { return t }
+    svg.tf_mul(t,svg_tag_transform(buf,item.part.tag))
+}
+
+priv fn svg_window(buf: [u8], tag: xml.Token, vp: svg.Viewport, w: f64, h: f64) -> ImageRect {
+    ImageRect {
+        x: effect_length(buf,tag,"x",vp.ref_w,0.0),
+        y: effect_length(buf,tag,"y",vp.ref_h,0.0),
+        w: if tag.attr(buf,"width").is_some() { effect_length(buf,tag,"width",vp.ref_w,1.0) } else { w },
+        h: if tag.attr(buf,"height").is_some() { effect_length(buf,tag,"height",vp.ref_h,1.0) } else { h }
+    }
+}
+
+priv fn svg_view_clip(vp: svg.Viewport, box: ImageRect, mut layer: svg.Canvas) {
+    let .Some(inv) = vp.root_tf.invert() else { svg.canvas_clear(mut layer,0); return }
+    for y in 0..vp.height {
+        for x in 0..vp.width {
+            let p = inv.apply(x.to_f64()+0.5,y.to_f64()+0.5)
+            if p.x < box.x || p.y < box.y || p.x >= box.x+box.w || p.y >= box.y+box.h {
+                std.bytes.store_u32_be_slice(mut layer.pixels,(y*vp.width+x)*4,0)
+            }
+        }
+    }
+}
+
+priv fn svg_image_href(buf: [u8], tag: xml.Token) -> str {
+    let attrs = tag.attrs(buf)
+    let href = ""
+    loop {
+        let .Some(attr) = attrs.next(buf) else { break }
+        if std.bytes.eq(attr.qualified(buf),"href") { return attr.value(buf).trim() }
+        if std.bytes.eq(attr.qualified(buf),"xlink:href") { href = attr.value(buf).trim() }
+    }
+    href
+}
+
+priv fn svg_unbase64(data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if (try std.enc.base64_decode_vec_with(data,.Standard,.Lenient)) is .Ok(bytes) { return move bytes }
+    let packed = Vec.with_capacity<u8>(data.len())
+    for b in data { if !std.text.is_ascii_space(b) { packed.push(b) } }
+    std.enc.base64_decode_vec_with(packed,.Standard,.Lenient)?
+}
+
+// Decode only inline data. Descendants share both pixel and filter budgets
+// with the outer document. No filesystem or network resolver is involved.
+priv fn svg_inline_image(uri: str, box: ImageRect, mut budget: SvgBudget) -> Option<Surface> fails { InvalidSvg } {
+    let .Ok(comma) = try uri.find(",") else { return .None }
+    if comma > 32 { return .None }
+    let mime = std.text.ascii_lower_str(uri[0..comma].clone())
+    if mime != "data:image/png;base64" && mime != "data:image/jpeg;base64" &&
+       mime != "data:image/webp;base64" && mime != "data:image/gif;base64" &&
+       mime != "data:image/svg+xml;base64" { return .None }
+    let .Ok(bytes) = try svg_unbase64(uri[comma+1..uri.len()]) else { return .None }
+    if mime == "data:image/svg+xml;base64" {
+        if budget.depth >= 4 { return .None }
+        let .Ok(doc) = try SvgImage.parse(bytes) else { return .None }
+        let fw = std.num.clamp(box.w,0.0,32768.0).to_u32()
+        let fh = std.num.clamp(box.h,0.0,32768.0).to_u32()
+        let (w,h) = doc.size(fw,fh)
+        if w == 0 || h == 0 { return .None }
+        let count = w.to_u64()*h.to_u64()
+        if count > budget.pixels || w > 32768 || h > 32768 { fail InvalidSvg {} }
+        budget.pixels -= count
+        budget.depth += 1
+        let raster = svg_raster(bytes,doc,w,h,svg.tf_identity(),w,h,mut budget)?
+        budget.depth -= 1
+        return .Some(svg_surface(raster,false))
+    }
+    if mime == "data:image/png;base64" {
+        if bytes.len() < 24 || !std.bytes.eq(bytes[0..8],[137,80,78,71,13,10,26,10]) { return .None }
+        let count = std.bytes.load_u32_be(bytes,16).to_u64()*std.bytes.load_u32_be(bytes,20).to_u64()
+        if count > budget.pixels { fail InvalidSvg {} }
+        budget.pixels -= count
+        let .Ok(frame) = try Surface.decode(bytes) else { return .None }
+        return .Some(move frame)
+    }
+    let .Ok(frame) = try image.decode(bytes,image.Caps { max_pixels: budget.pixels }) else { return .None }
+    budget.pixels -= frame.w.to_u64()*frame.h.to_u64()
+    if mime == "data:image/jpeg;base64" { orient_jpeg(mut frame,bytes) }
+    .Some(decoded_surface(move frame,.SRGB))
+}
+
+priv fn svg_image_layer(buf: [u8], item: SvgLayer, vp: svg.Viewport, mut layer: svg.Canvas,
+                        mut budget: SvgBudget) fails { InvalidSvg } {
+    let tag = item.part.tag
+    let uri = svg_image_href(buf,tag)
+    let window = svg_window(buf,tag,vp,300.0,150.0)
+    let .Some(image) = svg_inline_image(uri,window,mut budget)? else { return }
+    let w = image.width.to_f64()
+    let h = image.height.to_f64()
+    let box = svg_window(buf,tag,vp,w,h)
+    if tag.attr(buf,"width").is_none() { box.w = box.h*(w/h) }
+    else if tag.attr(buf,"height").is_none() { box.h = box.w*(h/w) }
+    if box.w <= 0.0 || box.h <= 0.0 { return }
+    let doc = svg_root(tag,buf,.System)
+    doc.view = image.bounds()
+    let (fit,_,_) = svg_fit(doc,box.w,box.h)
+    let opacity = 1.0
+    for i in 0..=item.parents.len() {
+        let el = if i < item.parents.len() { item.parents[i] } else { tag }
+        if effect_value(buf,el,"display") == "none" || effect_value(buf,el,"visibility") == "hidden" { return }
+        opacity *= std.num.clamp(effect_length(buf,el,"opacity",1.0,1.0),0.0,1.0)
+    }
+    let .Ok(c) = try Canvas.new(vp.width.to_u32(),vp.height.to_u32()) else { fail InvalidSvg {} }
+    c.set_transform(ramp_matrix(vp.root_tf))
+    c.set_global_alpha(opacity)
+    if doc.slice { c.clip_rect(box.x,box.y,box.w,box.h) }
+    let dst = ImageRect { x: box.x+fit.e, y: box.y+fit.f, w: w*fit.a, h: h*fit.d }
+    // SVG uses subpixel edge coverage even on wide images. Share the thin
+    // canvas sampler so smoothing still uses the same bilinear weights.
+    let p = vp.root_tf.apply(dst.x,dst.y)
+    let q = vp.root_tf.apply(dst.x+dst.w,dst.y+dst.h)
+    let aligned = p.x == p.x.floor() && p.y == p.y.floor() && q.x == q.x.floor() && q.y == q.y.floor()
+    let m = vp.root_tf
+    let sampled = false
+    if !aligned && m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 {
+        let r = clipped(c.state,dst.x,dst.y,dst.w,dst.h)
+        let bounds = Rect { left: 0.5, top: 0.5, right: w-0.5, bottom: h-0.5 }
+        sampled = thin_rows(mut c,image,image.bounds(),dst,r,bounds,.None)
+    }
+    if !sampled { c.draw_sampled_rect(image,image.bounds(),dst,if aligned { .CanvasLow } else { .Low }) }
+    // The scanline sampler computes coverage first. Apply group opacity
+    // to that premultiplied result, as for an isolated SVG layer.
+    let weight = if sampled { c.state.alpha.to_u64()+1 } else { 256u64 }
+    for i in 0..c.surface.pixels.len() {
+        let pixel = c.surface.pixels[i]
+        let out = if weight == 256 { pixel } else { narrow_rgba((wide_rgba(pixel)*weight) >> 8) }
+        std.bytes.store_u32_be_slice(mut layer.pixels,i*4,out)
+    }
+}

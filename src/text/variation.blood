@@ -43,21 +43,33 @@ priv fn coordinates(axes: [FontAxis], values: [f64], avar: [u8]) -> Vec<f64> fai
 
 // Return a private drawing snapshot, keeping original glyph ids for cmap and GPOS.
 pub fn Font.variable_snapshot(mut f: Font, values: [f64], text: str) -> Vec<u8> fails { FontError } {
-    if f.gvar.end == 0 || f.cff.table.end != 0 { fail FontError.Unsupported }
+    f.variable_run(values,text,[])?
+}
+
+pub fn Font.variable_run(mut f: Font, values: [f64], text: str, features: [u8]) -> Vec<u8> fails { FontError } {
+    if !f.cff.version2 && (f.gvar.end == 0 || f.cff.table.end != 0) { fail FontError.Unsupported }
     let axes = f.variation_axes()?
     let coords = coordinates(axes.view_of(),values,f.bytes.view_of()[f.avar.start..f.avar.end])?
-    let b = f.bytes.view_of()[f.gvar.start..f.gvar.end]
-    if b.len() < 20 || word(b,0)? != 1 || word(b,4)? != coords.len() || word(b,12)? != f.glyphs {
-        fail FontError.Malformed
+    if !f.cff.version2 {
+        let b = f.bytes.view_of()[f.gvar.start..f.gvar.end]
+        if b.len() < 20 || word(b,0)? != 1 || word(b,4)? != coords.len() || word(b,12)? != f.glyphs {
+            fail FontError.Malformed
+        }
+        let stride = if (word(b,14)?&1) == 0 { 2u64 } else { 4u64 }
+        if 20+stride*(f.glyphs+1) > b.len() { fail FontError.Malformed }
     }
-    let stride = if (word(b,14)?&1) == 0 { 2u64 } else { 4u64 }
-    if 20+stride*(f.glyphs+1) > b.len() { fail FontError.Malformed }
     f.coords = move coords
+    if features.len()%8 != 0 || features.len() > 2048 { fail FontError.Malformed }
+    let original = f.bytes.view_of()[f.gsub.start..f.gsub.end]
+    let selected = variation_gsub(original,f.coords.view_of())?
+    let gsub = if selected.len() != 0 { selected.view_of() } else { original }
     let keep = Vec.filled<u8>(f.glyphs,0)
     keep[0] = 1
-    for code in [32u32,48,72,120,0x6c34] { keep[f.glyph_id(code)?] = 1 }
+    // Include the reference glyphs for x-height, baseline and grid fitting.
+    for code in [32u32,48,72,111,112,120,0x6c34] { keep[f.glyph_id(code)?] = 1 }
     for code in text.chars() { keep[f.glyph_id(code)?] = 1 }
-    let bytes = font_snapshot(f,keep.view_of())?
+    let map = variable_substitutions(f,gsub,text,features,mut keep)?
+    let bytes = font_snapshot(f,keep.view_of(),gsub,map.view_of())?
     if bytes.len() == 0 { fail FontError.Limit }
     move bytes
 }
@@ -270,102 +282,9 @@ priv fn pair_variation(f: Font, outer: u64, inner: u64) -> f64 fails { FontError
     if f.instance.end == 0 { return 0.0 }
     let b = f.bytes.view_of()[f.gdef.start..f.gdef.end]
     if b.len() < 18 || word(b,2)? < 3 { fail FontError.Malformed }
-    let store = dword(b,14)?
-    if word(b,store)? != 1 || outer >= word(b,store+6)? { fail FontError.Malformed }
-    let regions = store+dword(b,store+2)?
-    let axes = word(b,regions)?
-    let count = word(b,regions+2)?
     let loc = f.bytes.view_of()[f.instance.start+4*f.glyphs..f.instance.end]
-    if axes*2 != loc.len() { fail FontError.Malformed }
-    let row = store+dword(b,store+8+4*outer)?
-    if inner >= word(b,row)? { fail FontError.Malformed }
-    let flags = word(b,row+2)?
-    let wide = flags&32767
-    let n = word(b,row+4)?
-    if n > 4096 || wide > n { fail FontError.Limit }
-    let step = if flags >= 32768 { 2u64 } else { 1u64 }
-    let at = row+6+2*n+inner*step*(n+wide)
-    let sum = 0.0f64
-    for i in 0..n {
-        let size = if i < wide { step*2 } else { step }
-        let d = if size == 4 { dword(b,at)?.to_i64() } else { component_arg(b,at,size == 2,true)? }
-        if d >= 2147483648 { d -= 4294967296 }
-        at += size
-        if d == 0 { continue }
-        let index = word(b,row+6+2*i)?
-        if index >= count { fail FontError.Malformed }
-        let scale = 1.0f64
-        for j in 0..axes {
-            let p = regions+4+6*(index*axes+j)
-            let mid = signed_word(b,p+2)?
-            if mid == 0 { continue }
-            let lo = signed_word(b,p)?
-            let hi = signed_word(b,p+4)?
-            if lo > mid || mid > hi || (lo < 0 && hi > 0) { continue }
-            let v = signed_word(loc,2*j)?
-            if v < lo || v > hi { scale = 0.0; break }
-            if v < mid { scale *= (v-lo).to_f64()/(mid-lo).to_f64() }
-            if v > mid { scale *= (hi-v).to_f64()/(hi-mid).to_f64() }
-        }
-        sum += d.to_f64()*scale
-    }
-    sum
-}
-
-// GSUB 1.1 applies the first matching FeatureVariations record. Only
-// required variation alternates (rvrn) belong in the static instance.
-priv fn required_lookups(b: [u8], coords: [f64]) -> Vec<u64> fails { FontError } {
-    let out: Vec<u64> = []
-    if b.len() == 0 || dword(b,0)? != 0x00010001 { return out }
-    let base = dword(b,10)?
-    if base == 0 || dword(b,base)? != 0x00010000 { return out }
-    let count = dword(b,base+4)?
-    if count > 4096 { fail FontError.Limit }
-    let features = word(b,6)?
-    let lookups = word(b,8)?
-    for i in 0..count {
-        let r = base+8+8*i
-        let set = base+dword(b,r)?
-        let matches = true
-        if set != base {
-            let n = word(b,set)?
-            if n > 64 { fail FontError.Limit }
-            for j in 0..n {
-                let at = set+dword(b,set+2+4*j)?
-                if word(b,at)? != 1 { matches = false; break }
-                let axis = word(b,at+2)?
-                if axis >= coords.len() { fail FontError.Malformed }
-                if coords[axis] < axis_value(b,at+4)? || coords[axis] > axis_value(b,at+6)? {
-                    matches = false
-                    break
-                }
-            }
-        }
-        if !matches { continue }
-        let subs = base+dword(b,r+4)?
-        if dword(b,subs)? != 0x00010000 { break }
-        for j in 0..word(b,subs+4)? {
-            let at = subs+6+j*6
-            let index = word(b,at)?
-            if index >= word(b,features)? { fail FontError.Malformed }
-            if dword(b,features+2+6*index)? != 0x7276726e { continue }
-            let alt = subs+dword(b,at+2)?
-            let n = word(b,alt+2)?
-            if n > 64 { fail FontError.Limit }
-            for k in 0..n {
-                let id = word(b,alt+4+2*k)?
-                if id >= word(b,lookups)? { fail FontError.Malformed }
-                let lookup = lookups+word(b,lookups+2+2*id)?
-                let kind = word(b,lookup)?
-                if kind != 1 && kind != 7 { continue }
-                if word(b,lookup+4)? > 64 { fail FontError.Limit }
-                out.push(lookup)
-            }
-            break
-        }
-        break
-    }
-    out
+    let work = 0u64
+    variation_delta(b,dword(b,14)?,outer,inner,loc,mut work)?
 }
 
 priv fn required_glyph(b: [u8], lookups: [u64], id: u64, glyphs: u64) -> u64 fails { FontError } {

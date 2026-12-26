@@ -1,0 +1,48 @@
+namespace bediz
+
+test "JPEG EXIF rotates every pixel of an odd-width raster after an unrelated APP1" {
+    let c = Canvas.new(3,2)?
+    for i in 0..6u32 {
+        c.put_pixel((i%3).to_i64(),(i/3).to_i64(),i*0x28282800+255)
+    }
+    let jpeg = c.jpeg(100)?
+    let original = Surface.decode(jpeg)?
+    let expected: [[u64;6];8] = [
+        [0,1,2,3,4,5], [2,1,0,5,4,3], [5,4,3,2,1,0], [3,4,5,0,1,2],
+        [0,3,1,4,2,5], [3,0,4,1,5,2], [5,2,4,1,3,0], [2,5,1,4,0,3],
+    ]
+    for mode in 1..=8u64 {
+        let tagged = Vec.with_capacity_u8(jpeg.len()+48)
+        tagged.push_bytes(b"\xff\xd8\xff\xe1\x00\x05XMP")
+        tagged.push_bytes(b"\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a")
+        tagged.push_u32_be(8)
+        tagged.push_u16_be(1)
+        tagged.push_u16_be(0x0112)
+        tagged.push_u16_be(3)
+        tagged.push_u32_be(1)
+        tagged.push_u16_be(mode.to_u16())
+        tagged.push_u16_be(0)
+        tagged.push_u32_be(0)
+        tagged.push_bytes(jpeg.view_of()[2..jpeg.len()])
+        let oriented = Surface.decode(tagged)?
+        assert oriented.width() == (if mode < 5 { 3u32 } else { 2u32 })
+        assert oriented.height() == (if mode < 5 { 2u32 } else { 3u32 })
+        for i in 0..6u64 {
+            assert oriented.pixels[i] == original.pixels[expected[mode-1][i]]
+        }
+    }
+}
+
+test "JPEG orientation ignores truncated directories, wrong field types and invalid counts" {
+    let tiff: Vec<u8> = [73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0]
+    assert exif_orientation(tiff) == 6
+    for end in 0..tiff.len() {
+        assert exif_orientation(tiff.view_of()[0..end]) == 1
+    }
+    for at in [0u64,2,4,8,10,12,14,18] {
+        let saved = tiff[at]
+        tiff[at] = 255
+        assert exif_orientation(tiff) == 1
+        tiff[at] = saved
+    }
+}

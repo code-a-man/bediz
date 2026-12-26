@@ -1,0 +1,133 @@
+namespace bediz
+
+priv fn svg_ink_bounds(layer: svg.Canvas) -> Rect {
+    let x0 = layer.width
+    let y0 = layer.height
+    let x1 = 0u64
+    let y1 = 0u64
+    for y in 0..layer.height {
+        for x in 0..layer.width {
+            if layer.pixels[(y*layer.width+x)*4+3] == 0 { continue }
+            x0 = std.num.min(x0,x)
+            y0 = std.num.min(y0,y)
+            x1 = std.num.max(x1,x+1)
+            y1 = y+1
+        }
+    }
+    Rect { left: x0.to_f64(), top: y0.to_f64(), right: x1.to_f64(), bottom: y1.to_f64() }
+}
+
+priv fn effect_length(buf: [u8], tag: xml.Token, key: str, base: f64, fraction: f64) -> f64 {
+    let value = effect_value(buf,tag,key)
+    let index = 0u64
+    let .Some(n) = svg_number(value,mut index,false) else { return base*fraction }
+    if svg_byte(value,index) == '%' { n*base*0.01 } else { n }
+}
+
+// Filter and mask regions default to a ten percent expansion of the
+// object's bounds. User-space percentages resolve against the viewport.
+priv fn effect_region(buf: [u8], tag: xml.Token, units: str, vp: svg.Viewport, bounds: Rect) -> Rect {
+    let user = effect_value(buf,tag,units) == "userSpaceOnUse"
+    let w = if user { vp.ref_w } else { 1.0 }
+    let h = if user { vp.ref_h } else { 1.0 }
+    let x = effect_length(buf,tag,"x",w,-0.1)
+    let y = effect_length(buf,tag,"y",h,-0.1)
+    let width = effect_length(buf,tag,"width",w,1.2)
+    let height = effect_length(buf,tag,"height",h,1.2)
+    if width <= 0.0 || height <= 0.0 { return Rect { left:0.0, top:0.0, right:0.0, bottom:0.0 } }
+    let tf = if user { vp.root_tf } else {
+        svg.tf_mul(svg.tf_translate(bounds.left,bounds.top),svg.tf_scale(bounds.right-bounds.left,bounds.bottom-bounds.top))
+    }
+    let origin = tf.apply(x,y)
+    let r = Rect { left: origin.x, top: origin.y, right: origin.x, bottom: origin.y }
+    for pt in [tf.apply(x+width,y),tf.apply(x,y+height),tf.apply(x+width,y+height)] {
+        r.left = std.num.min(r.left,pt.x)
+        r.top = std.num.min(r.top,pt.y)
+        r.right = std.num.max(r.right,pt.x)
+        r.bottom = std.num.max(r.bottom,pt.y)
+    }
+    Rect { left:r.left.floor(), top:r.top.floor(), right:r.right.ceil(), bottom:r.bottom.ceil() }
+}
+
+priv fn svg_deviation(value: str) -> (f64,f64) {
+    let i = 0u64
+    svg_spaces(value,mut i)
+    let .Some(sx) = svg_number(value,mut i,false) else { return (0.0,0.0) }
+    if sx < 0.0 { return (0.0,0.0) }
+    svg_spaces(value,mut i)
+    if i == value.len() { return (sx,sx) }
+    if svg_byte(value,i) == ',' { i += 1; svg_spaces(value,mut i) }
+    let .Some(sy) = svg_number(value,mut i,false) else { return (0.0,0.0) }
+    svg_spaces(value,mut i)
+    if i != value.len() || sy < 0.0 { return (0.0,0.0) }
+    (sx,sy)
+}
+
+// Use the same transposing three-box convolution as Canvas filters. A
+// zero deviation on either axis still needs a transpose for the other.
+priv fn svg_convolve(src: [u32], w: u64, h: u64, window: u64, pad: u64) -> Vec<u32> {
+    if pad != 0 { return blur_rgba(src,w,h,window,pad) }
+    let out = Vec.filled<u32>(w*h,0)
+    for j in 0..h {
+        for i in 0..w { out[i*h+j] = src[j*w+i] }
+    }
+    move out
+}
+
+// Transfer curves operate on straight channels. The blur itself averages
+// premultiplied values, including the transparent border around the input.
+priv fn svg_blur_color(pixel: u32, decode: bool) -> u32 {
+    let a = pixel & 255
+    if a == 0 { return 0 }
+    let out = a
+    for shift in [24u32,16,8] {
+        let c = (pixel >> shift) & 255
+        if c == 0 { continue }
+        if c == a { out |= a << shift; continue }
+        let value = c.to_f32()/a.to_f32()
+        let v = if decode { (linear_channel(value)*a.to_f32()).round_ties_even().to_u32() }
+            else { encoded_channel(value,a.to_f32()/255.0f32) }
+        out |= v << shift
+    }
+    out
+}
+
+priv fn svg_blur(sx: f64, sy: f64, linear: bool, extent: Rect, mut layer: svg.Canvas, mut budget: u64) fails { InvalidSvg } {
+    if sx == 0.0 && sy == 0.0 { return }
+    let bounds = svg_ink_bounds(layer)
+    if bounds.right <= bounds.left || bounds.bottom <= bounds.top { return }
+    let (kx,px) = box_kernel(std.num.min(135.0,sx))
+    let (ky,py) = box_kernel(std.num.min(135.0,sy))
+    let w = bounds.right.to_u64()-bounds.left.to_u64()
+    let h = bounds.bottom.to_u64()-bounds.top.to_u64()
+    let stride = w+2*px
+    let work = stride*(h+2*py)
+    if work > 33554432 || work > budget { fail InvalidSvg {} }
+    budget -= work
+    let pixels = Vec.with_capacity<u32>(w*h)
+    for row in bounds.top.to_u64()..bounds.bottom.to_u64() {
+        let start = row*layer.width+bounds.left.to_u64()
+        for col in 0..w {
+            let pixel = std.bytes.load_u32_be(layer.pixels,(start+col)*4)
+            pixels.push(if linear { svg_blur_color(pixel,true) } else { pixel })
+        }
+    }
+    let tmp = svg_convolve(pixels,w,h,kx,px)
+    let blurred = svg_convolve(tmp,h,stride,ky,py)
+    svg.canvas_clear(mut layer,0)
+    let x = bounds.left-px.to_f64()
+    let y = bounds.top-py.to_f64()
+    let left = std.num.max(0.0,std.num.max(extent.left,x))
+    let top = std.num.max(0.0,std.num.max(extent.top,y))
+    let right = std.num.min(layer.width.to_f64(),std.num.min(extent.right,bounds.right+px.to_f64()))
+    let bottom = std.num.min(layer.height.to_f64(),std.num.min(extent.bottom,bounds.bottom+py.to_f64()))
+    if left >= right || top >= bottom { return }
+    for row in top.to_u64()..bottom.to_u64() {
+        let start = (row.to_f64()-y).to_u64()*stride+(left-x).to_u64()
+        let out = row*layer.width+left.to_u64()
+        for i in 0..(right-left).to_u64() {
+            let pixel = blurred[start+i]
+            std.bytes.store_u32_be_slice(mut layer.pixels,(out+i)*4,if linear { svg_blur_color(pixel,false) } else { pixel })
+        }
+    }
+}

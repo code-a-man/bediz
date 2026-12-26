@@ -1,0 +1,18 @@
+namespace playground
+
+@export("bediz_ribbon_png")
+pub fn ribbon_png(curves: u32, bend: f64, width: f64, rgb: u32, transparent: u32, mut dst: [u8]) -> u32 {
+    playground_png(0, 1, curves, bend, width, rgb, transparent, mut dst)
+}
+
+fn ribbon(mut canvas: bediz.Canvas, paint: bediz.Paint, pen: bediz.Stroke, curves: u32, bend: f64) {
+    for i in 0..curves.to_u64() {
+        let t = i.to_f64()/(curves-1).to_f64()
+        let first = 140.0 + (450.0-840.0*t)*bend/100.0
+        let second = 140.0 + (720.0*t-430.0)*bend/100.0
+        let path = bediz.Path.new()
+        path.move_to(0.0, 40.0+200.0*t)
+        path.cubic_to(330.0, first, 630.0, second, 960.0, 220.0-160.0*t)
+        canvas.stroke_paint(path, paint, pen)
+    }
+}

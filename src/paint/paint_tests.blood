@@ -417,3 +417,26 @@ test "conic symmetry preserves per-pixel dither, hard stops and partial blocks" 
         }
     }
 }
+
+test "vector gradient clamps match scalar sampling at repeated stops and overflow" {
+    for kind in 0..4u32 {
+        let g = match kind {
+            0 => Paint.linear(10.5,0.5,26.5,16.5),
+            1 => Paint.radial(32.5,3.5,24.0,32.5,3.5,0.0)?,
+            2 => Paint.conic(0.27,32.5,3.5),
+            _ => Paint.radial(32.5,3.5,0.0,32.5,3.5,1.0e-307)?
+        }
+        g.add_stop(0.25,0xff1122ff)?
+        g.add_stop(0.25,0x998877ff)?
+        g.add_stop(0.75,0xaabbccff)?
+        g.add_stop(0.75,0x010203ff)?
+        g.set_dither(true)
+        let c = Canvas.new(65,7)?
+        c.fill_paint_rect(0.0,0.0,65.0,7.0,g)
+        for y in 0..7u64 {
+            for x in 0..65u64 {
+                assert c.surface.pixels[y*65+x] == sample(g,x.to_f64()+0.5,y.to_f64()+0.5,x,y)
+            }
+        }
+    }
+}

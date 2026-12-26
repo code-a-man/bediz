@@ -1,8 +1,18 @@
 namespace bediz
 
+// Canvas readback rounds normalized float32 channels. Standalone Blood
+// exports retain their integer half-up rounding.
+@derive(Copy, Eq)
+pub enum PngRounding { HalfUp, Canvas }
+
 // libpng row masks: None 8, Sub 16, Up 32, Average 64, Paeth 128.
 @derive(Copy)
-pub struct PngOptions { compression_level: u8 = 6, filters: u8 = 248, display_p3: bool = false }
+pub struct PngOptions {
+    compression_level: u8 = 6
+    filters: u8 = 248
+    display_p3: bool = false
+    rounding: PngRounding = .HalfUp
+}
 
 pub struct PngEncoder {
     priv raw: Vec<u8>
@@ -174,19 +184,22 @@ priv fn emit_row(current: [u8], previous: [u8], y: u64, mask: u8, hint: u8, mut 
     hint
 }
 
-priv fn png_rows(mut enc: PngEncoder, s: Surface, mask: u8, opaque: bool = false) {
-    let target = if opaque { RgbaTarget.Stored } else { RgbaTarget.Png }
+priv fn png_rows(mut enc: PngEncoder, s: Surface, mask: u8, opaque: bool, first: u64, rows: u64, rounding: PngRounding = .HalfUp) {
+    let target = if opaque { RgbaTarget.Stored } else if rounding == .Canvas { RgbaTarget.Canvas } else { RgbaTarget.Png }
     let width = s.width.to_u64()
     let pitch = width*4+1
-    enc.raw.resize_u8(pitch*s.height.to_u64(), 0)
+    enc.raw.resize_u8(pitch*rows, 0)
     if mask != 8 {
         enc.row.resize_u8(pitch+3, 0)
         enc.above.resize_u8(pitch+3, 0)
     }
     let pixels = s.pixels.view_of()
     let hint = 2u8
-    for y in 0..s.height.to_u64() {
-        let src = pixels[width*y..width*(y+1)]
+    if first > 0 && mask != 8 {
+        write_rgba(pixels[width*(first-1)..width*first],mut enc.above.slice_mut(4,pitch+3),target)
+    }
+    for y in 0..rows {
+        let src = pixels[width*(first+y)..width*(first+y+1)]
         let dst = enc.raw.slice_mut(pitch*y, pitch*(y+1))
         if mask == 8 {
             dst[0] = 0
@@ -195,7 +208,7 @@ priv fn png_rows(mut enc: PngEncoder, s: Surface, mask: u8, opaque: bool = false
         }
         let row = enc.row.slice_mut(4,pitch+3)
         write_rgba(src, mut row, target)
-        hint = emit_row(enc.row,enc.above,y,mask,hint,mut dst)
+        hint = emit_row(enc.row,enc.above,first+y,mask,hint,mut dst)
         std.mem.swap(mut enc.row, mut enc.above)
     }
 }
@@ -204,7 +217,8 @@ priv fn png_rows(mut enc: PngEncoder, s: Surface, mask: u8, opaque: bool = false
 // owns its bytes so the encoder can be reused as soon as this call returns.
 pub fn PngEncoder.encode(mut enc: PngEncoder, c: Canvas, options: PngOptions) -> Vec<u8> {
     let mask = if options.filters == 0 || (options.filters & 7) != 0 { 248u8 } else { options.filters }
-    png_rows(mut enc, c.surface, mask, c.opaque)
+    if c.half.len() != 0 { png_rows(mut enc,float_surface(c,true),mask,true,0,c.surface.height.to_u64()) }
+    else { png_rows(mut enc, c.surface, mask, c.opaque,0,c.surface.height.to_u64(),options.rounding) }
     finish_png(mut enc,c.surface.width,c.surface.height,options)
 }
 
@@ -222,8 +236,28 @@ pub fn PngEncoder.opaque_blocks(mut enc: PngEncoder, w: u32, h: u32, options: Pn
 @inline(always)
 pub fn PngEncoder.rgba_blocks(mut enc: PngEncoder, w: u32, h: u32, options: PngOptions,
                               read: (u64,u64) -> [u8;32], opaque_only: bool = false) -> Option<Vec<u8>> {
+    enc.rgba_rows(w,h,options,{ at,mut dst =>
+        let i = 0u64
+        while i < dst.len() {
+            let count = std.num.min(dst.len()-i,32u64)
+            let bytes = read(at+i,count)
+            if count < 32 {
+                for j in 0..count { dst[i+j] = bytes[j] }
+                break
+            }
+            std.simd.u8x32.store(std.simd.u8x32.from_array(bytes),mut dst,i)
+            i += 32
+        }
+    },opaque_only)
+}
+
+// Read each row directly into the encoder workspace. The callback receives
+// a byte offset and must overwrite the entire reused RGBA scanline.
+@inline(always)
+pub fn PngEncoder.rgba_rows(mut enc: PngEncoder, w: u32, h: u32, options: PngOptions,
+                            read: (u64,mut [u8]) -> (), opaque_only: bool = false) -> Option<Vec<u8>> {
     let mask = options.filters
-    if w == 0 || h == 0 || w.to_u64()*h.to_u64() > 32000000 || mask == 0 || (mask&7) != 0 { return .None }
+    if w == 0 || h == 0 || w.to_u64()*h.to_u64() > image.MAX_RASTER_PIXELS || mask == 0 || (mask&7) != 0 { return .None }
     let n = w.to_u64()*4
     enc.raw.resize_u8((n+1)*h.to_u64(),0)
     if mask != 8 {
@@ -231,45 +265,52 @@ pub fn PngEncoder.rgba_blocks(mut enc: PngEncoder, w: u32, h: u32, options: PngO
         enc.above.resize_u8(n+4,0)
     }
     let hint = 2u8
-    let alpha = std.simd.u32x4.splat(0xff000000)
     for y in 0..h.to_u64() {
         let base = y*(n+1)
         let row = if mask == 8 { enc.raw.slice_mut(base+1,base+n+1) } else { enc.row.slice_mut(4,n+4) }
-        let i = 0u64
-        while i < n {
-            let count = std.num.min(n-i,32u64)
-            let bytes = read(y*n+i,count)
-            if count < 32 {
-                for j in 0..count/4 {
-                    let pixel = std.bytes.load_u32_be(bytes,j*4)
-                    if opaque_only && pixel&255 != 255 { return .None }
-                    std.bytes.store_u32_be_slice(mut row,i+j*4,straight(premul(pixel,255)))
-                }
-                break
-            }
-            let v = std.simd.u32x4.load(bytes,0) & std.simd.u32x4.load(bytes,16)
-            if ((v & alpha) != alpha).bitmask() == 0 {
-                std.simd.u8x32.store(std.simd.u8x32.from_array(bytes),mut row,i)
-            } else {
-                if opaque_only { return .None }
-                let pixels = [0u32;8]
-                read_rgba8(bytes,0,mut pixels,0)
-                let (a,b) = rgba8(pixels,0,.Png)
-                store_rgba(a,mut row,i)
-                store_rgba(b,mut row,i+16)
-            }
-            i += 32
+        read(y*n,mut row)
+        if mask == 8 {
+            if !normalize_png_row(mut enc.raw.slice_mut(base+1,base+n+1),opaque_only,options.rounding) { return .None }
+            enc.raw[base] = 0
+            continue
         }
-        if mask == 8 { enc.raw[base] = 0; continue }
+        if !normalize_png_row(mut enc.row.slice_mut(4,n+4),opaque_only,options.rounding) { return .None }
         hint = emit_row(enc.row,enc.above,y,mask,hint,mut enc.raw.slice_mut(base,base+n+1))
         std.mem.swap(mut enc.row,mut enc.above)
     }
     .Some(finish_png(mut enc,w,h,options))
 }
 
-priv fn finish_png(mut enc: PngEncoder,w: u32,h: u32,options: PngOptions) -> Vec<u8> {
-    let level = if options.compression_level <= 9 { options.compression_level } else { 6u8 }
-    let out = Vec.with_capacity_u8(std.num.min(enc.raw.len()+128, 65536))
+priv fn normalize_png_row(mut row: [u8], opaque_only: bool, rounding: PngRounding) -> bool {
+    let target = if rounding == .Canvas { RgbaTarget.Canvas } else { RgbaTarget.Png }
+    let n = row.len()
+    let alpha = std.simd.u32x4.splat(0xff000000)
+    let i = 0u64
+    while i+32 <= n {
+        let v = std.simd.u32x4.load(row,i) & std.simd.u32x4.load(row,i+16)
+        if ((v & alpha) != alpha).bitmask() != 0 {
+            if opaque_only { return false }
+            let pixels = [0u32;8]
+            read_rgba8(row,i,mut pixels,0)
+            let (a,b) = rgba8(pixels,0,target)
+            store_rgba(a,mut row,i)
+            store_rgba(b,mut row,i+16)
+        }
+        i += 32
+    }
+    while i < n {
+        if row[i+3] != 255 {
+            if opaque_only { return false }
+            let pixel = std.bytes.load_u32_be(row,i)
+            let p = premul(pixel,255)
+            std.bytes.store_u32_be_slice(mut row,i,if rounding == .Canvas { readback(p) } else { straight(p) })
+        }
+        i += 4
+    }
+    true
+}
+
+priv fn png_header(mut out: Vec<u8>, w: u32, h: u32, p3: bool) {
     out.push_bytes(b"\x89PNG\r\n\x1a\n")
     out.push_u32_be(13)
     out.push_bytes(b"IHDR")
@@ -278,16 +319,32 @@ priv fn finish_png(mut enc: PngEncoder,w: u32,h: u32,options: PngOptions) -> Vec
     out.push_bytes([8,6,0,0,0])
     let header_crc = std.hash.crc32(out.view_of()[12..29])
     out.push_u32_be(header_crc)
-    if options.display_p3 { write_p3_profile(mut out) }
-    let at = out.len()
-    out.push_u32_be(0)
-    out.push_bytes(b"IDAT")
-    let n = std.compress.deflate.deflate_zlib_level_with_scratch_into(enc.raw, level, mut enc.scratch, mut out)
+    if p3 { write_p3_profile(mut out) }
+}
+
+priv fn png_end_chunk(mut out: Vec<u8>, at: u64, last: bool) {
+    let n = out.len()-at-8
     let dst = out.view_of_mut()
     std.bytes.store_u32_le_slice(mut dst, at, n.to_u32().swap_bytes())
     let crc = std.hash.crc32(out.view_of()[at+4..out.len()])
     out.push_u32_be(crc)
-    out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    if last { out.push_bytes(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82") }
+}
+
+priv fn finish_png(mut enc: PngEncoder,w: u32,h: u32,options: PngOptions) -> Vec<u8> {
+    let level = if options.compression_level <= 9 { options.compression_level } else { 6u8 }
+    let out = Vec.with_capacity_u8(std.num.min(enc.raw.len()+128, 65536))
+    png_header(mut out,w,h,options.display_p3)
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_bytes(b"IDAT")
+    if level == 6 && sparse_residuals(enc.raw,w.to_u64()*4+1) {
+        let compressed = png_deflate(enc.raw,move out)
+        out = move compressed
+    } else {
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(enc.raw,level,mut enc.scratch,mut out)
+    }
+    png_end_chunk(mut out,at,true)
     if enc.raw.cap()+enc.row.cap()+enc.above.cap() > 8388608 {
         // A long-lived encoder should also release the compression workspace.
         enc = PngEncoder.new()

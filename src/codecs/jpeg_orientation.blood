@@ -1,0 +1,87 @@
+namespace bediz
+
+priv fn exif_short(tiff: [u8], at: u64, little: bool) -> u16 {
+    if little { std.bytes.load_u16_le(tiff,at) } else { std.bytes.load_u16_be(tiff,at) }
+}
+
+priv fn exif_long(tiff: [u8], at: u64, little: bool) -> u32 {
+    if little { std.bytes.load_u32_le(tiff,at) } else { std.bytes.load_u32_be(tiff,at) }
+}
+
+// Only the main image directory applies. Offsets are relative to this
+// TIFF header and must stay inside the enclosing APP1 segment.
+priv fn exif_orientation(tiff: [u8]) -> u16 {
+    if tiff.len() < 8 { return 1 }
+    let order = std.bytes.load_u32_be(tiff,0)
+    let little = order == 0x49492a00
+    if !little && order != 0x4d4d002a { return 1 }
+    let dir = exif_long(tiff,4,little).to_u64()
+    if dir < 8 || dir+2 > tiff.len() { return 1 }
+    let count = exif_short(tiff,dir,little).to_u64()
+    if dir+2+count*12 > tiff.len() { return 1 }
+    for i in 0..count {
+        let at = dir+2+i*12
+        if exif_short(tiff,at,little) == 0x0112 && exif_short(tiff,at+2,little) == 3 &&
+            exif_long(tiff,at+4,little) == 1 {
+            let value = exif_short(tiff,at+8,little)
+            if value >= 1 && value <= 8 { return value }
+        }
+    }
+    1
+}
+
+priv fn jpeg_orientation(bytes: [u8]) -> u16 {
+    let at = 2u64
+    while at < bytes.len() && bytes[at] == 0xff {
+        while at < bytes.len() && bytes[at] == 0xff { at += 1 }
+        if at+3 > bytes.len() { break }
+        let marker = bytes[at]
+        if marker == 0xda || marker == 0xd9 { break }
+        at += 1
+        if marker == 1 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        let len = std.bytes.load_u16_be(bytes,at).to_u64()
+        if len < 2 || at+len > bytes.len() { break }
+        if marker == 0xe1 && len >= 8 && std.bytes.eq(bytes[at+2..at+8],b"Exif\x00\x00") {
+            return exif_orientation(bytes[at+8..at+len])
+        }
+        at += len
+    }
+    1
+}
+
+priv fn orient_jpeg(mut frame: image.Image, bytes: [u8]) {
+    let mode = jpeg_orientation(bytes)
+    if mode == 1 { return }
+    let w = frame.w.to_u64()
+    let h = frame.h.to_u64()
+    if mode <= 4 {
+        // Mirrors and a half turn swap disjoint pairs in place.
+        let pixels = frame.pixels.view_of_mut()
+        for y in 0..h {
+            let row = if mode == 2 { y } else { h-1-y }
+            for x in 0..w {
+                let col = if mode == 4 { x } else { w-1-x }
+                let a = (y*w+x)*4
+                let b = (row*w+col)*4
+                if a >= b { break }
+                let first = std.bytes.load_u32_le(pixels,a)
+                let second = std.bytes.load_u32_le(pixels,b)
+                std.bytes.store_u32_le_slice(mut pixels,a,second)
+                std.bytes.store_u32_le_slice(mut pixels,b,first)
+            }
+        }
+        return
+    }
+    // The transposed image has h pixels in each of its w rows.
+    let out = Vec.with_capacity_u8(frame.pixels.len())
+    for row in 0..w {
+        let x = if mode >= 7 { w-1-row } else { row }
+        for col in 0..h {
+            let y = if mode == 6 || mode == 7 { h-1-col } else { col }
+            out.push_u32_le(std.bytes.load_u32_le(frame.pixels,(y*w+x)*4))
+        }
+    }
+    frame.w = h.to_u32()
+    frame.h = w.to_u32()
+    frame.pixels = move out
+}

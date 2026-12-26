@@ -21,23 +21,43 @@ priv fn horizontal_pair(row: [u32], x: u64) -> u64 {
     p+q*2+wide_rgba(row[x+2])
 }
 
-// Four independent 2x2 averages. Sum each pair of byte channels in
-// 16-bit lanes before dividing so a pair of odd sums cannot lose a bit.
+// Accumulate each vertical box or 1:2:1 tent in 16-bit lanes. Divide
+// only after the horizontal pass so odd sums retain their low bit.
 @inline(always)
 @overflow(wrap)
-priv fn half_blocks(a: [u32], b: [u32], mut output: [u32]) -> u64 {
+priv fn half_columns(a: [u32], b: [u32], c: [u32], x: u64) -> (simd<u32,8>,simd<u32,8>) {
     let mask = std.simd.u32x8.splat(0x00ff00ff)
     let shift = std.simd.u32x8.splat(8)
+    let top = std.simd.u32x8.load_slice(a,x)
+    let middle = std.simd.u32x8.load_slice(b,x)
+    let rb = ((top >> shift) & mask)+((middle >> shift) & mask)
+    let ga = (top & mask)+(middle & mask)
+    if c.len() != 0 {
+        let bottom = std.simd.u32x8.load_slice(c,x)
+        rb += ((middle >> shift) & mask)+((bottom >> shift) & mask)
+        ga += (middle & mask)+(bottom & mask)
+    }
+    (rb,ga)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn half_blocks(a: [u32], b: [u32], c: [u32], shift: u32, mut output: [u32]) -> u64 {
     let i = 0u64
     while i+4 <= output.len() {
-        let top = std.simd.u32x8.load_slice(a,i*2)
-        let bottom = std.simd.u32x8.load_slice(b,i*2)
-        let rb = std.simd.u32x8.to_array(((top >> shift) & mask)+((bottom >> shift) & mask))
-        let ga = std.simd.u32x8.to_array((top & mask)+(bottom & mask))
+        let (r,g) = half_columns(a,b,c,i*2)
+        if a.len()%2 != 0 {
+            // Two boxes offset by one column give the horizontal tent.
+            let (r1,g1) = half_columns(a,b,c,i*2+1)
+            r += r1
+            g += g1
+        }
+        let rb = std.simd.u32x8.to_array(r)
+        let ga = std.simd.u32x8.to_array(g)
         let pairs = [0u32;4]
         for j in 0..4u64 {
-            let high = ((rb[2*j]+rb[2*j+1]) >> 2) & 0x00ff00ff
-            let low = ((ga[2*j]+ga[2*j+1]) >> 2) & 0x00ff00ff
+            let high = ((rb[2*j]+rb[2*j+1]) >> shift) & 0x00ff00ff
+            let low = ((ga[2*j]+ga[2*j+1]) >> shift) & 0x00ff00ff
             pairs[j] = (high << 8) | low
         }
         std.simd.u32x4.store_slice(std.simd.u32x4.from_array(pairs),mut output,i)
@@ -55,12 +75,13 @@ priv fn halve_row(input: [u32], w: u64, mut output: [u32]) {
     let odd = input.len() == 3*w
     let shift = if w > 1 && w%2 != 0 { 3u32 } else { 2u32 }
     if odd { shift += 1 }
-    let start = if !odd && w%2 == 0 { half_blocks(top,bottom,mut output) } else { 0u64 }
+    let third = input[std.num.min(2*w,input.len())..input.len()]
+    let start = half_blocks(top,bottom,third,shift,mut output)
     for i in start..output.len() {
         let a = horizontal_pair(top,i*2)
         let b = horizontal_pair(bottom,i*2)
         let sum = a+b
-        if odd { sum += b+horizontal_pair(input[2*w..3*w],i*2) }
+        if odd { sum += b+horizontal_pair(third,i*2) }
         output[i] = narrow_rgba(sum >> shift)
     }
 }
@@ -115,22 +136,31 @@ priv fn linear_image(src: Surface, w: u32, h: u32, decode: bool) -> Surface fail
     move result
 }
 
-// Convert just the two or three rows contributing to an output row.
-// Odd heights share the last row of one tent with the next.
-priv fn first_level(d: ImageData, x: u32, y: u32, w: u32, h: u32) -> Surface fails { image.Error } {
-    let mip = Surface.new(std.num.max(w/2,1u32),std.num.max(h/2,1u32))?
-    let input = d.data.view_of()
+// At the first mip level only the contributing rows need conversion.
+// At level zero the crop is the result, so write directly into its pixels.
+@inline(always)
+priv fn first_level(stride: u64, x: u32, y: u32, w: u32, h: u32, halve: bool,
+                    read: (u64,mut [u32]) -> ()) -> Surface fails { image.Error } {
+    let mw = if halve { std.num.max(w/2,1u32) } else { w }
+    let mh = if halve { std.num.max(h/2,1u32) } else { h }
+    let mip = Surface.new(mw,mh)?
     let width = w.to_u64()
-    let pitch = mip.width.to_u64()
-    let rows = if h == 1 { 1u64 } else { 2+h.to_u64()%2 }
-    let storage = Vec.filled<u32>(rows*width, 0)
-    let tmp = storage.view_of_mut()
-    for j in 0..mip.height.to_u64() {
+    let pitch = mw.to_u64()
+    let rows = if !halve || h == 1 { 1u64 } else { 2+h.to_u64()%2 }
+    let storage = Vec.filled<u32>(if halve { rows*width } else { 0u64 }, 0)
+    for j in 0..mh.to_u64() {
+        let start = if halve { j*2 } else { j }
         for r in 0..rows {
-            let at = ((j*2+r+y.to_u64())*d.w.to_u64()+x.to_u64())*4
-            read_rgba(input[at..at+width*4],mut tmp[r*width..(r+1)*width])
+            if rows == 3 && r == 0 && j > 0 {
+                storage.copy_within(0,2*width,width)
+                continue
+            }
+            let at = ((start+r+y.to_u64())*stride+x.to_u64())*4
+            let dst = if halve { storage.slice_mut(r*width,(r+1)*width) }
+                else { mip.pixels.slice_mut(j*pitch,(j+1)*pitch) }
+            read(at,mut dst)
         }
-        halve_row(tmp,width,mut mip.pixels.slice_mut(j*pitch,(j+1)*pitch))
+        if halve { halve_row(storage.view_of(),width,mut mip.pixels.slice_mut(j*pitch,(j+1)*pitch)) }
     }
     move mip
 }
@@ -149,9 +179,33 @@ pub fn ImageData.canvas_reduced(d: ImageData, x: u32, y: u32, w: u32, h: u32, le
 
 priv fn reduce_bitmap(d: ImageData, x: u32, y: u32, w: u32, h: u32, levels: u32,
                          width: u32, height: u32, canvas: bool) -> Vec<u8> fails { ImageDataError, image.Error } {
-    if levels == 0 || levels > 32 || w == 0 || h == 0 || w > d.w || h > d.h ||
-        x > d.w-w || y > d.h-h || width > w || height > h ||
-        d.data.len() != data_length(d.w,d.h)? { fail ImageDataError.Range }
+    if d.data.len() != data_length(d.w,d.h)? { fail ImageDataError.Range }
+    let input = d.data.view_of()
+    reduce_rows(d.w,d.h,x,y,w,h,levels,width,height,canvas,{ at,mut dst =>
+        read_rgba(input[at..at+w.to_u64()*4],mut dst)
+    })?
+}
+
+// The callback receives a byte offset in the source and must overwrite
+// the entire reused RGBA scanline, including the last pixel of the crop.
+@inline(always)
+pub fn ImageData.canvas_reduced_rows(sw: u32, sh: u32, x: u32, y: u32, w: u32, h: u32, levels: u32,
+                         width: u32, height: u32, read: (u64,mut [u8]) -> ()) -> Vec<u8> fails { ImageDataError, image.Error } {
+    let _ = data_length(sw,sh)?
+    if w > sw || sh == 0 { fail ImageDataError.Range }
+    let row = Vec.filled<u8>(w.to_u64()*4,0)
+    reduce_rows(sw,sh,x,y,w,h,levels,width,height,true,{ at,mut dst =>
+        read(at,mut row)
+        read_rgba(row,mut dst)
+    })?
+}
+
+@inline(always)
+priv fn reduce_rows(sw: u32, sh: u32, x: u32, y: u32, w: u32, h: u32, levels: u32,
+                    width: u32, height: u32, canvas: bool, read: (u64,mut [u32]) -> ()) -> Vec<u8> fails { ImageDataError, image.Error } {
+    if levels == 0 || levels > 32 || w == 0 || h == 0 || w > sw || h > sh ||
+        x > sw-w || y > sh-h || width > w || height > h { fail ImageDataError.Range }
+    let stride = sw.to_u64()
     let depth = levels
     if canvas {
         // Rounded decode sizes can shorten one axis by much less than the
@@ -161,15 +215,7 @@ priv fn reduce_bitmap(d: ImageData, x: u32, y: u32, w: u32, h: u32, levels: u32,
         depth = 0
         while depth < levels && area/4 >= target && area >= 4 { area /= 4; depth += 1 }
     } else if (w.to_u64() >> depth) < width.to_u64() && (h.to_u64() >> depth) < height.to_u64() { depth -= 1 }
-    let mip = if depth == 0 {
-        let crop = Surface.new(w,h)?
-        let row = w.to_u64()
-        for j in 0..h.to_u64() {
-            let at = ((j+y.to_u64())*d.w.to_u64()+x.to_u64())*4
-            read_rgba(d.data.view_of()[at..at+row*4],mut crop.pixels.slice_mut(j*row,(j+1)*row))
-        }
-        move crop
-    } else { first_level(d, x, y, w, h)? }
+    let mip = first_level(stride,x,y,w,h,depth > 0,{ offset,mut pixels => read(offset,mut pixels) })?
     if depth > 1 {
         let smaller = mip_image(mip, depth-1)
         mip = move smaller

@@ -1,0 +1,166 @@
+namespace bediz
+
+// A stream retains its rendered pixels and the state needed across pulls.
+// Each pull encodes one band, even if the consumer pauses for a long time.
+priv enum WebpRows { Lossy(Vp8Stream), Lossless { src: image.Image, rows: LosslessStream } }
+
+pub struct ImageStream {
+    priv webp: Option<WebpRows> = .None
+    priv surface: Surface
+    priv format: str
+    priv quality: u32
+    priv opaque: bool
+    priv p3: bool
+    priv png_rounding: PngRounding
+    priv y: u64 = 0
+    priv header: bool = false
+    priv acc: u64 = 0
+    priv bits: u64 = 0
+    priv adler: u32 = 1
+}
+
+pub fn Canvas.stream(move c: Canvas, format: str, quality: u32, p3: bool, png_rounding: PngRounding = .HalfUp) -> ImageStream fails { image.Error } {
+    c.finish_float16(true)
+    if format != "png" && format != "jpeg" && format != "webp" { fail image.Error.Unsupported }
+    if format == "webp" && (quality > 100 || c.surface.width > 16383 || c.surface.height > 16383) { fail image.Error.Malformed }
+    if format == "jpeg" && (quality == 0 || quality > 100 || c.surface.width > 65500 || c.surface.height > 65500) {
+        fail image.Error.Malformed
+    }
+    ImageStream { format:format.clone(), quality, opaque:c.opaque, p3, png_rounding, surface:move c.surface }
+}
+
+// Combine each band's Adler-32 without walking the filtered pixels twice.
+priv fn adler_append(previous: u32, data: [u8]) -> u32 {
+    let part = std.compress.deflate.adler32(data)
+    let a = ((previous & 65535).to_u64()+65520)%65521
+    let b = (previous >> 16).to_u64()+(part >> 16).to_u64()+a*(data.len()%65521)
+    ((b%65521).to_u32() << 16) | ((a+(part & 65535).to_u64())%65521).to_u32()
+}
+
+priv fn png_band(mut s: ImageStream) -> Vec<u8> {
+    let w = s.surface.width
+    let h = s.surface.height
+    let out: Vec<u8> = []
+    if !s.header {
+        s.header = true
+        png_header(mut out,w,h,s.p3)
+        return move out
+    }
+    let enc = PngEncoder.new()
+    let rows = std.num.min(h.to_u64()-s.y,std.num.max(1u64,65536/w.to_u64()))
+    png_rows(mut enc,s.surface,248,s.opaque,s.y,rows,s.png_rounding)
+    let first = s.y == 0
+    s.y += rows
+    let last = s.y == h.to_u64()
+    if first && last {
+        // A single band uses the same compression choices as encodeSync.
+        let data = finish_png(mut enc,w,h,PngOptions {})
+        return data.slice(33,data.len())
+    }
+    out.push_u32_be(0)
+    out.push_bytes(b"IDAT")
+    if first { out.push_bytes([0x78u8,0x9c]) }
+    let writer = image.entropy.Writer.from_parts(move out,s.acc,s.bits)
+    png_blocks(enc.raw,mut writer,last)
+    s.adler = adler_append(s.adler,enc.raw)
+    if last {
+        out = writer.finish()
+        out.push_u32_be(s.adler)
+    } else {
+        let (bytes,acc,used) = writer.flush_parts()
+        out = move bytes
+        s.acc = acc
+        s.bits = used
+    }
+    png_end_chunk(mut out,0,last)
+    move out
+}
+
+// A JPEG restart marker resets the DC predictors between independently
+// encoded MCU rows. Keep one frame header and a single scan.
+priv fn jpeg_band(mut s: ImageStream) -> Vec<u8> fails { image.Error } {
+    let w = s.surface.width.to_u64()
+    let h = s.surface.height.to_u64()
+    let mcu = if s.quality == 100 { 8u64 } else { 16u64 }
+    let rows = std.num.max(1u64,65536/(w*mcu))*mcu
+    let count = std.num.min(rows,h-s.y)
+    let src = s.surface.pixels.view_of()[w*s.y..w*(s.y+count)]
+    let pixels = packed_rgba(src,255)
+    if s.opaque {
+        for i in 0..src.len() {
+            std.bytes.store_u32_be_slice(mut pixels.view_of_mut(),i*4,premul(src[i],255)|255)
+        }
+    }
+    let frame = image.Image { w:w.to_u32(), h:count.to_u32(), pixels:move pixels }
+    let data = if s.quality == 100 { image.jpeg_encode(frame,s.quality)? }
+               else { image.jpeg_encode_420(frame,s.quality)? }
+    let first = s.y == 0
+    let index = s.y/rows
+    s.y += count
+    if first && count == h { return move data }
+    let last = s.y == h
+    let out = Vec.with_capacity_u8(data.len()+6)
+    let at = 2u64
+    while at+4 <= data.len() {
+        let marker = data[at+1]
+        let n = 2+std.bytes.load_u16_be(data,at+2).to_u64()
+        if n < 4 || at+n > data.len()-2 { fail image.Error.Malformed }
+        if marker == 0xc0 && n >= 7 {
+            data[at+5] = (h >> 8).to_u8()
+            data[at+6] = h.to_u8()
+        }
+        if marker == 0xda {
+            if first {
+                out.push_bytes(data.view_of()[0..at])
+                out.push_bytes([0xffu8,0xdd,0,4])
+                out.push_u16_be((((w+mcu-1)/mcu)*(rows/mcu)).to_u16())
+                out.push_bytes(data.view_of()[at..at+n])
+            }
+            out.push_bytes(data.view_of()[at+n..data.len()-2])
+            if last { out.push_u16_be(0xffd9) } else { out.push_u16_be(0xffd0+(index%8).to_u16()) }
+            return move out
+        }
+        at += n
+    }
+    fail image.Error.Malformed
+}
+
+priv fn webp_band(mut s: ImageStream) -> Vec<u8> fails { image.Error } {
+    let state = std.mem.replace(mut s.webp,.None)
+    if move state is .Some(rows) {
+        match move rows {
+            .Lossy(v) => {
+                let out = vp8_next(mut v)
+                s.webp = .Some(.Lossy(move v))
+                return move out
+            },
+            .Lossless { src,rows } => {
+                let out = lossless_next(src,mut rows)
+                s.webp = .Some(.Lossless { src:move src,rows:move rows })
+                return move out
+            },
+        }
+    }
+    let src = rgba(s.surface,false,s.opaque)
+    s.surface.pixels = []
+    if src.pixels.len() <= 262144 {
+        s.y = s.surface.height.to_u64()
+        if s.quality == 100 { return image.webp_encode(src)? }
+        return webp_lossy(move src,s.quality.to_f64())?
+    }
+    if s.quality == 100 {
+        let (rows,out) = lossless_stream(src,false)
+        s.webp = .Some(.Lossless { src:move src,rows:move rows })
+        return move out
+    }
+    let (rows,out) = vp8_stream(move src,s.quality)?
+    s.webp = .Some(.Lossy(move rows))
+    move out
+}
+
+pub fn ImageStream.next(mut s: ImageStream) -> Vec<u8> fails { image.Error } {
+    if s.y == s.surface.height.to_u64() { return [] }
+    if s.format == "png" { return png_band(mut s) }
+    if s.format == "webp" { return webp_band(mut s)? }
+    jpeg_band(mut s)?
+}

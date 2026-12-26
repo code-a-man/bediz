@@ -1,0 +1,113 @@
+namespace bediz
+
+test "sparse PNG selection skips blank, periodic, dense and small inputs" {
+    let data = Vec.filled<u8>(65536,0)
+    assert !sparse_residuals(data,1025)
+    for i in 0..1024u64 { data[i*64] = 255 }
+    assert !sparse_residuals(data,1025)
+    for i in 0..1024u64 { data[i*64] = (i%256).to_u8() }
+    assert sparse_residuals(data,1025)
+    assert !sparse_residuals(data.view_of()[0..65535],1025)
+    for i in 1025..data.len() { data[i] = data[i%1025] }
+    assert !sparse_residuals(data,1025)
+    for i in 0..data.len() { data[i] = (i%256).to_u8() }
+    assert !sparse_residuals(data,1025)
+}
+
+test "PNG length and distance slots cover every RFC 1951 value" {
+    for length in 3..259u32 {
+        let slot = png_length_slot(length)
+        let base = std.compress.deflate.LENGTH_BASE[slot].to_u32()
+        assert length >= base && length-base < (1u32 << std.compress.deflate.LENGTH_EXTRA[slot].to_u32())
+    }
+    assert png_length_slot(258) == 28
+    for distance in 1..32769u32 {
+        let slot = png_distance_slot(distance)
+        let base = std.compress.deflate.DIST_BASE[slot].to_u32()
+        assert distance >= base && distance-base < (1u32 << std.compress.deflate.DIST_EXTRA[slot].to_u32())
+    }
+}
+
+test "sparse DEFLATE round trips unaligned runs, literal blocks and history across blocks" {
+    // Unique four-byte windows force a full literal block. Repeat it
+    // exactly one history window later to exercise distance 32768.
+    let raw = Vec.with_capacity_u8(70000)
+    for i in 0..8192u32 {
+        raw.push_u32_be(0x80004000 | ((i >> 8) << 16) | (i & 255))
+    }
+    for i in 0..32768u64 { raw.push(raw[i]) }
+    for n in [3u64,4,7,8,9,31,32,33,255,256,257,258,259,516,517] {
+        raw.push(83)
+        for _ in 0..n { raw.push(0) }
+    }
+    let dict = Vec.filled<u32>(32768,0)
+    let tokens = Vec.with_capacity<u32>(32768)
+    let lit = [0u32;286]
+    let dist = [0u32;30]
+    let next = png_tokens(raw,0,mut dict.view_of_mut(),mut tokens,mut lit,mut dist)
+    assert next == 32768 && tokens.len() == 32768
+    tokens.clear()
+    let _ = png_tokens(raw,next,mut dict.view_of_mut(),mut tokens,mut lit,mut dist)
+    assert dist[29] > 0
+    for size in [1u64,32768,65536,raw.len()] {
+        let bytes = png_deflate(raw.view_of()[0..size],[])
+        let plain = std.compress.deflate.inflate_zlib(bytes,std.compress.deflate.Options { max_out:size })?
+        assert raw.view_of()[0..size].eq(plain.view_of())
+    }
+}
+
+test "skewed literal histograms still form a complete fifteen-bit prefix code" {
+    let freq = [0u32;286]
+    freq[0] = 1
+    freq[1] = 1
+    for i in 2..20u32 { freq[i] = freq[i-1]+freq[i-2] }
+    freq[256] = 1
+    let words = png_literal_codes(freq)
+    let space = 0u32
+    for i in 0..286u32 {
+        let n = words[i] & 15
+        if freq[i] == 0 { assert n == 0 }
+        else {
+            assert n > 0 && (words[i] >> 4) < (1u32 << n)
+            space += 1u32 << (15-n)
+        }
+    }
+    assert space == 32768
+}
+
+test "sparse PNG output changes the matcher only at the default compression level" {
+    let c = Canvas.new(256,128)?
+    for i in 0..1024u64 {
+        c.surface.pixels[i*32+7] = ((i.to_u32()*95377) << 8) | 255
+    }
+    let enc = PngEncoder.new()
+    for level in [6u8,1,5,7,9,6] {
+        let png = enc.encode(c,PngOptions { compression_level:level, filters:8 })
+        assert sparse_residuals(enc.raw,1025)
+        let n = std.bytes.load_u32_be(png,33).to_u64()
+        let idat = png.view_of()[41..41+n]
+        let expected = if level == 6 { png_deflate(enc.raw,[]) }
+            else { std.compress.deflate.deflate_zlib_level(enc.raw,level) }
+        assert idat.eq(expected.view_of())
+        let decoded = Surface.decode(png)?
+        assert decoded.pixels == c.surface.pixels
+    }
+}
+
+test "zero runs stop at block boundaries and preserve short tails" {
+    let data = Vec.filled<u8>(524,0)
+    let dict = Vec.filled<u32>(32768,0)
+    let tokens = Vec.filled<u32>(32767,0)
+    let lit = [0u32;286]
+    let dist = [0u32;30]
+    let next = png_tokens(data,1,mut dict.view_of_mut(),mut tokens,mut lit,mut dist)
+    assert next == 259 && tokens.len() == 32768 && lit[285] == 1 && dist[0] == 1
+    for tail in 0..7u64 {
+        let end = 517+tail
+        data[end] = 7
+        let bytes = png_deflate(data,[])
+        let plain = std.compress.deflate.inflate_zlib(bytes,std.compress.deflate.Options { max_out:data.len() })?
+        assert data == plain
+        data[end] = 0
+    }
+}

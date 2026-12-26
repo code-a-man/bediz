@@ -11,7 +11,7 @@ pub fn ImageData.height(d: ImageData) -> u32 { d.h }
 
 priv fn data_length(w: u32, h: u32) -> u64 fails { ImageDataError } {
     let n = w.to_u64()*h.to_u64()
-    if n > image.DEFAULT_MAX_PIXELS { fail ImageDataError.Range }
+    if n > image.MAX_RASTER_PIXELS { fail ImageDataError.Range }
     n*4
 }
 
@@ -183,6 +183,7 @@ priv fn readback(p: u32) -> u32 {
 // Reuse the finished surface as straight RGBA for little-endian consumers.
 // Opaque contexts already store the channels returned by getImageData.
 pub fn Canvas.into_readback_le(move c: Canvas) -> Vec<u32> {
+    if c.half.len() != 0 { c.finish_float16(true) }
     if c.opaque { return c.into_rgba_le() }
     let pixels = c.surface.pixels.view_of_mut()
     let i = 0u64
@@ -204,6 +205,10 @@ pub fn Canvas.into_readback_le(move c: Canvas) -> Vec<u32> {
 
 pub fn Canvas.get_image_data(c: Canvas, x: i32, y: i32, width: i32, height: i32) -> ImageData fails { ImageDataError } {
     if width == 0 || height == 0 { fail ImageDataError.IndexSize }
+    if c.half.len() != 0 {
+        let data = c.read_float16(x,y,width,height,1,false)?
+        return ImageData { w:width.to_i64().abs().to_u32(),h:height.to_i64().abs().to_u32(),data:move data }
+    }
     let x2 = x.to_i64()+width.to_i64()
     let y2 = y.to_i64()+height.to_i64()
     if x2 < std.i32.MIN.to_i64() || x2 > std.i32.MAX.to_i64()
@@ -245,6 +250,7 @@ pub fn Canvas.put_image_data_rect(mut c: Canvas, d: ImageData, dx: i32, dy: i32,
     let area = width.to_i64()*height.to_i64()
     if area < std.i32.MIN.to_i64() || area > std.i32.MAX.to_i64() { return }
     if d.data.len() != data_length(d.w, d.h)? { fail ImageDataError.InvalidState }
+    if c.half.len() != 0 { return c.put_float16(d.data,d.w,d.h,dx,dy,x,y,width,height,false)? }
     let x2 = x.to_i64()+width.to_i64()
     let y2 = y.to_i64()+height.to_i64()
     let left = std.num.max(std.num.max(0i64, -dx.to_i64()), std.num.min(x.to_i64(), x2))
@@ -280,8 +286,20 @@ pub fn Surface.read_rgba_blocks(w: u32, h: u32, read: (u64,u64) -> [u8;32]) -> S
     move surface
 }
 
-@inline(always)
 pub fn Canvas.replace_rgba_blocks(mut c: Canvas, read: (u64,u64) -> [u8;32]) {
+    if c.half.len() != 0 {
+        let i = 0u64
+        while i < c.half.len() {
+            let n = std.num.min(c.half.len()-i,8u64)
+            let bytes = read(i*4,n*4)
+            for j in 0..n {
+                let p = normalized_rgba(std.bytes.load_u32_be(bytes,j*4))
+                c.half[i+j] = pack_half(if c.opaque { p } else { associate(p) })
+            }
+            i += n
+        }
+        return
+    }
     fill_rgba_blocks(mut c.surface,{ offset,count => read(offset,count) })
 }
 

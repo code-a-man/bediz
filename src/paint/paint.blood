@@ -166,12 +166,19 @@ priv fn sweep_t(y: f64, x: f64, angle: f64) -> f64 {
 
 @inline(always)
 priv fn sample(paint: Paint, u: f64, v: f64, x: u64, y: u64) -> u32 {
-    let t = match paint.shader {
-        .Solid(color) => return color,
-        .Pattern { repeat: _, matrix: _ } => return 0,
+    if paint.shader is .Solid(color) { return color }
+    let t = gradient_position(paint.shader,u,v)
+    ramp(paint.stops, t, if paint.dither { threshold(x, y) } else { 0.5 }, paint.display_p3)
+}
+
+@inline(always)
+priv fn gradient_position(shader: Shader, u: f64, v: f64) -> f64 {
+    match shader {
+        .Solid(_) => return std.f64.NAN,
+        .Pattern { repeat: _, matrix: _ } => return std.f64.NAN,
         .Linear { start, dx, dy } => {
             let len2 = dx*dx+dy*dy
-            if len2 == 0.0 { return 0 }
+            if len2 == 0.0 { return std.f64.NAN }
             ((u-start.x)*dx+(v-start.y)*dy)/len2
         },
         .Radial { start, radius, dx, dy, dr } => radial_t(u-start.x, v-start.y, radius, dx, dy, dr),
@@ -180,12 +187,11 @@ priv fn sample(paint: Paint, u: f64, v: f64, x: u64, y: u64) -> u32 {
             let px = u-focus.x
             let py = v-focus.y
             let dot = px*dx + py*dy
-            if dot == 0.0 || (dot > 0.0) != growing { return 0 }
+            if dot == 0.0 || (dot > 0.0) != growing { return std.f64.NAN }
             (px*px+py*py)/(2.0*dot)-shift
         },
         .Conic { center, angle } => sweep_t(v-center.y, u-center.x, angle)
     }
-    ramp(paint.stops, t, if paint.dither { threshold(x, y) } else { 0.5 }, paint.display_p3)
 }
 
 pub fn Canvas.fill_paint(mut c: Canvas, path: Path, paint: Paint, rule: FillRule) {
@@ -202,7 +208,7 @@ priv fn fill_shape(mut c: Canvas, path: Path, paint: Paint, rule: FillRule, rect
         return
     }
     let m = c.state.matrix
-    if m.b == 0.0 && m.c == 0.0 && c.state.op == .SourceOver && c.state.filters.len() == 0 && c.masks.len() == 0 &&
+    if c.half.len() == 0 && m.b == 0.0 && m.c == 0.0 && c.state.op == .SourceOver && c.state.filters.len() == 0 && c.masks.len() == 0 &&
         (!casts_shadow(c) || gradient_shadow(mut c,path,rule,paint)) {
         if rect is .Some(r) && c.planes.len() == 0 && shader_rect(mut c,r,paint) { return }
         let shape = Mask { bytes: [] }
@@ -310,7 +316,7 @@ pub fn Canvas.fill_paint_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, pai
     if paint.shader is .Solid(color) { c.fill_rect(x, y, w, h, color); return }
     if w == 0.0 || h == 0.0 || !(x+w).is_finite() || !(y+h).is_finite() { return }
     let m = c.state.matrix
-    if c.state.op == .SourceOver && !casts_shadow(c) && c.state.filters.len() == 0 && c.masks.len() == 0 && c.planes.len() == 0 {
+    if c.half.len() == 0 && c.state.op == .SourceOver && !casts_shadow(c) && c.state.filters.len() == 0 && c.masks.len() == 0 && c.planes.len() == 0 {
         let straight = m.b == 0.0 && m.c == 0.0
         if paint.mip == .Decoded && (straight || (m.a*w).abs()+(m.d*h).abs() < 0.000001) &&
             paint.shader is .Pattern { repeat, matrix } && paint.tile is .Some(src) {

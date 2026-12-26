@@ -1,0 +1,165 @@
+namespace bediz
+
+priv struct Vp8Pixels {
+    y: [i32;256] = [0;256]
+    u: [i32;64] = [0;64]
+    v: [i32;64] = [0;64]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_y(rgb: u32) -> i32 {
+    (16+((16839*(rgb & 255)+33059*((rgb >> 8) & 255)+6420*((rgb >> 16) & 255)+32768) >> 16)).to_i32()
+}
+
+// Limited-range BT.601. Extend partial macroblocks by repeating the last
+// row/column and average 2x2 RGB groups before rounding their chroma.
+@overflow(wrap)
+priv fn vp8_pixels(rgba: [u8], w: u32, h: u32, x: u32, y: u32, mut out: Vp8Pixels) -> bool {
+    let alpha = 0xffffffffu32
+    for j in 0..8u32 {
+        let row = std.num.min(y+2*j,h-1)*w
+        let next = std.num.min(y+2*j+1,h-1)*w
+        for i in 0..8u32 {
+            let l = std.num.min(x+2*i,w-1)
+            let r = std.num.min(l+1,w-1)
+            let a = std.bytes.load_u32_le(rgba,((row+l)*4).to_u64())
+            let b = std.bytes.load_u32_le(rgba,((row+r)*4).to_u64())
+            let c = std.bytes.load_u32_le(rgba,((next+l)*4).to_u64())
+            let d = std.bytes.load_u32_le(rgba,((next+r)*4).to_u64())
+            alpha &= a & b & c & d
+            let at = 32*j+2*i
+            out.y[at] = vp8_y(a)
+            out.y[at+1] = vp8_y(b)
+            out.y[at+16] = vp8_y(c)
+            out.y[at+17] = vp8_y(d)
+            let rb = (a & 0xff00ff)+(b & 0xff00ff)+(c & 0xff00ff)+(d & 0xff00ff)
+            let red = (rb & 1023).to_i32()
+            let green = (((a & 0xff00)+(b & 0xff00)+(c & 0xff00)+(d & 0xff00)) >> 8).to_i32()
+            let blue = (rb >> 16).to_i32()
+            out.u[8*j+i] = 128+((28784*blue-9719*red-19065*green+131072) >> 18)
+            out.v[8*j+i] = 128+((28784*red-24103*green-4681*blue+131072) >> 18)
+        }
+    }
+    alpha >> 24 != 255
+}
+
+priv fn vp8_header(mut header: Vp8Writer, index: u32, uv_delta: bool, probs: [u8;792]) {
+    // Key frame, no segmentation, one partition and no loop filter.
+    vp8_literal(mut header,0,16)
+    vp8_literal(mut header,index,7)
+    vp8_literal(mut header,0,3)
+    for _ in 0..2 {
+        vp8_bit(mut header,128,uv_delta)
+        if uv_delta { vp8_literal(mut header,2,5) }
+    }
+    vp8_bit(mut header,128,false)
+    for i in 0..1056u32 {
+        let change = i < 792 && VP8_PROBS[i].to_u32() != probs[i].to_u32()
+        vp8_bit(mut header,VP8_UPDATES[i].to_u32(),change)
+        if change { vp8_literal(mut header,probs[i].to_u32(),8) }
+    }
+    vp8_bit(mut header,128,false)
+}
+
+priv fn vp8_modes(mut header: Vp8Writer, luma: u32, chroma: u32) {
+    vp8_bit(mut header,145,true)
+    vp8_bit(mut header,156,luma == 2)
+    if luma == 2 { vp8_bit(mut header,128,false) }
+    else { vp8_bit(mut header,163,luma == 1) }
+    vp8_bit(mut header,142,chroma != 0)
+    if chroma != 0 {
+        vp8_bit(mut header,114,chroma == 2)
+        if chroma == 2 { vp8_bit(mut header,183,false) }
+    }
+}
+
+// Sample at most about 128 macroblocks without retaining frame coefficients.
+// Local DC estimates keep samples independent of the reconstruction pass.
+@overflow(wrap)
+priv fn vp8_adapt(mut tokens: Vp8Writer, src: image.Image, cols: u32, total: u32,
+    y1: Vp8Quant, y2: Vp8Quant, chroma: Vp8Quant) {
+    if total < 64 { return }
+    let step = std.num.max(16u32,total/128)
+    let pixels = Vp8Pixels {}
+    let probe = Vp8Writer { data: [], sample: true }
+    let sample = Vp8Edge {}
+    let side = Vp8Edge {}
+    let at = step/2
+    while at < total {
+        let x = at%cols
+        let y = at/cols
+        let _ = vp8_pixels(src.pixels,src.w,src.h,x*16,y*16,mut pixels)
+        vp8_plane(mut probe,pixels.y,Vp8Predict { dc: pixels.y[0] },0,y1,y2,mut sample,mut side)
+        vp8_plane(mut probe,pixels.u,Vp8Predict { dc: pixels.u[0] },16,chroma,y2,mut sample,mut side)
+        vp8_plane(mut probe,pixels.v,Vp8Predict { dc: pixels.v[0] },24,chroma,y2,mut sample,mut side)
+        at += step
+    }
+    for i in 0..792u32 {
+        let count = probe.stats[2*i]+probe.stats[2*i+1]
+        if count < 4 { continue }
+        let prob = (256*probe.stats[2*i]+128)/(count+1)
+        let diff = prob.to_i32()-VP8_PROBS[i].to_i32()
+        // Approximate the bit savings from the probability change and
+        // keep the default when signaling a new value would cost more.
+        if (diff*diff).to_u64()*count.to_u64()*step.to_u64() > 200000 {
+            tokens.probs[i] = prob.to_u8()
+        }
+    }
+}
+
+priv struct Vp8Rows {
+    y1: Vp8Quant, y2: Vp8Quant, chroma: Vp8Quant
+    top: Vec<Vp8Edge>, alpha: bool = false
+}
+
+@overflow(wrap)
+priv fn vp8_begin(src: image.Image, quality: f64, mut header: Vp8Writer, mut tokens: Vp8Writer) -> Vp8Rows {
+    // Offset chroma transitions by one eighth of a step. Fractional
+    // quality can change chroma without coarsening the luma plane.
+    let scale = (100.0-quality)*1.27
+    let index = scale.to_u32()
+    let uv = (scale+0.125).to_u32()
+    let y1 = vp8_quant(VP8_DC[index],VP8_AC[index])
+    let y2 = vp8_quant(VP8_DC[index]*2,std.num.max(8,VP8_AC[index]*155/100))
+    let chroma = vp8_quant(VP8_DC[std.num.min(uv,117)],VP8_AC[uv])
+    let cols = (src.w+15)/16
+    let top = Vec.with_capacity<Vp8Edge>(cols.to_u64())
+    for _ in 0..cols { top.push(Vp8Edge {}) }
+    let rows = (src.h+15)/16
+    vp8_adapt(mut tokens,src,cols,cols*rows,y1,y2,chroma)
+    vp8_header(mut header,index,uv != index,tokens.probs)
+    Vp8Rows { y1,y2,chroma,top:move top }
+}
+
+@overflow(wrap)
+priv fn vp8_row(mut rows: Vp8Rows, src: image.Image, y: u32, mut header: Vp8Writer, mut tokens: Vp8Writer) {
+    let cols = (src.w+15)/16
+    let pixels = Vp8Pixels {}
+    let left = Vp8Edge {}
+    for x in 0..cols {
+        if vp8_pixels(src.pixels,src.w,src.h,x*16,y*16,mut pixels) { rows.alpha = true }
+        let py = vp8_neighbors(rows.top[x],left,x,y,0,16)
+        let pu = vp8_neighbors(rows.top[x],left,x,y,16,8)
+        let pv = vp8_neighbors(rows.top[x],left,x,y,24,8)
+        let (dy,vy,hy) = vp8_cost(pixels.y,16,py)
+        let (du,vu,hu) = vp8_cost(pixels.u,8,pu)
+        let (dv,vv,hv) = vp8_cost(pixels.v,8,pv)
+        py.mode = vp8_mode(dy,vy,hy,x,y)
+        pu.mode = vp8_mode(du+dv,vu+vv,hu+hv,x,y)
+        pv.mode = pu.mode
+        vp8_modes(mut header,py.mode,pu.mode)
+        vp8_plane(mut tokens,pixels.y,py,0,rows.y1,rows.y2,mut rows.top[x],mut left)
+        vp8_plane(mut tokens,pixels.u,pu,16,rows.chroma,rows.y2,mut rows.top[x],mut left)
+        vp8_plane(mut tokens,pixels.v,pv,24,rows.chroma,rows.y2,mut rows.top[x],mut left)
+    }
+}
+
+@overflow(wrap)
+priv fn vp8_frame(src: image.Image, quality: f64, mut header: Vp8Writer, mut tokens: Vp8Writer) -> bool {
+    let rows = vp8_begin(src,quality,mut header,mut tokens)
+    for y in 0..(src.h+15)/16 { vp8_row(mut rows,src,y,mut header,mut tokens) }
+    vp8_finish(mut header)
+    vp8_finish(mut tokens)
+    rows.alpha
+}

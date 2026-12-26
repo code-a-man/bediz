@@ -337,6 +337,30 @@ priv fn draw_boundary(mut out: Path, part: Contour, chord: Chord, edge: Boundary
     }
 }
 
+// A clipping contour can cross both a shell and one of its holes. Once
+// traversal continues through a new contour, the original seed edge no
+// longer determines the winding of that loop.
+priv fn linked_ring(chords: [Chord], edges: [Boundary], ring: [u64], mut pairs: Vec<[u64;2]>) -> bool {
+    let prev = chords[edges[ring[ring.len()-1]].chord]
+    let prior = pairs.len()
+    let linked = false
+    for j in ring {
+        let next = chords[edges[j].chord]
+        if prev.second != next.second {
+            let pair = if prev.second { [next.part,prev.part] } else { [prev.part,next.part] }
+            let seen = false
+            for i in 0..pairs.len() {
+                let old = pairs[i]
+                if pair == old { seen = true }
+                else if i < prior && (pair[0] == old[0] || pair[1] == old[1]) { linked = true }
+            }
+            if !seen { pairs.push(pair) }
+        }
+        prev = next
+    }
+    linked
+}
+
 priv fn boolean_path(left: Path, right: Path, op: PathOp, rules: [FillRule;2], simplify: bool, output: FillRule) -> Option<Path> fails { PathOpError } {
     let chords: Vec<Chord> = []
     let budget = 8000u64
@@ -382,6 +406,7 @@ priv fn boolean_path(left: Path, right: Path, op: PathOp, rules: [FillRule;2], s
     }
     let out = Path.new()
     let ring: Vec<u64> = []
+    let pairs: Vec<[u64;2]> = []
     for seed in 0..edges.len() {
         if edges[seed].used { continue }
         let start = edges[seed].a
@@ -413,11 +438,18 @@ priv fn boolean_path(left: Path, right: Path, op: PathOp, rules: [FillRule;2], s
             else { draw_boundary(mut out,left.contours[source.part],source,e) }
         }
         out.close()
-        // Even-odd PathKit results follow the source direction per loop.
-        // Nonzero consumers need holes to wind opposite their parent.
-        if output is .EvenOdd && (edges[seed].u < edges[seed].v) != (op == .Intersect) {
-            let j = out.contours.len()-1
-            reverse_contour(mut out.contours[j])
+        if output is .EvenOdd {
+            let reverse = (edges[seed].u < edges[seed].v) != (op == .Intersect)
+            // At a linked crossing Union follows the shell's direction,
+            // while XOR keeps the two inner boundaries opposite the shell.
+            if (op == .Union || op == .Xor) && (left.contours.len() > 1 || right.contours.len() > 1) &&
+                    linked_ring(chords,edges,ring,mut pairs) {
+                reverse = op == .Union
+            }
+            if reverse {
+                let j = out.contours.len()-1
+                reverse_contour(mut out.contours[j])
+            }
         }
     }
     .Some(move out)

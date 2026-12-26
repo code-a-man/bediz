@@ -1,0 +1,90 @@
+namespace bediz
+
+// RGBA16F retains negative and wide-gamut channels until a byte export.
+// Porter-Duff coefficients apply equally to premultiplied RGB and alpha.
+priv fn half_channel(x: f32, y: f32, a: f32, b: f32, op: Composite) -> f32 {
+    if op == .Screen { return x+y-x*y }
+    if op == .Darken { return x+y-std.num.max(x*b,y*a) }
+    if op == .Lighten { return x+y-std.num.min(x*b,y*a) }
+    if op == .Difference { return x+y-2.0f32*std.num.min(x*b,y*a) }
+    if op == .Exclusion { return x+y-2.0f32*x*y }
+    let outside = x*(1.0f32-b)+y*(1.0f32-a)
+    if op == .Multiply { return outside+x*y }
+    if op == .Overlay || op == .HardLight {
+        let dark = if op == .Overlay { 2.0f32*y <= b } else { 2.0f32*x <= a }
+        return outside+if dark { 2.0f32*x*y } else { a*b-2.0f32*(a-x)*(b-y) }
+    }
+    if a == 0.0 || b == 0.0 { return x+y }
+    separable_channel(x,y,a,b,op)
+}
+
+priv fn blend_half(src: [f32;4], dst: [f32;4], op: Composite) -> [f32;4] {
+    let a = src[3]
+    let b = dst[3]
+    let one = 1.0f32
+    let zero = 0.0f32
+    let (sf,df) = match op {
+        .SourceOver => (one,one-a),
+        .SourceIn => (b,zero),
+        .SourceOut => (one-b,zero),
+        .SourceAtop => (b,one-a),
+        .DestinationOver => (one-b,one),
+        .DestinationIn => (zero,a),
+        .DestinationOut => (zero,one-a),
+        .DestinationAtop => (one-b,a),
+        .Xor => (one-b,one-a),
+        .Copy => return src,
+        .Clear => return [zero;4],
+        .Lighter => {
+            let result = src
+            for i in 0..4u64 { result[i] = std.num.min(one,src[i]+dst[i]) }
+            return result
+        },
+        .Hue | .Saturation | .Color | .Luminosity => {
+            let c = blend_triplet([src[0],src[1],src[2]],[dst[0],dst[1],dst[2]],a,b,op)
+            return [c[0],c[1],c[2],a+(one-a)*b]
+        },
+        _ => {
+            let result = src
+            for i in 0..3u64 { result[i] = half_channel(src[i],dst[i],a,b,op) }
+            result[3] = a+(one-a)*b
+            return result
+        }
+    }
+    let result = src
+    for i in 0..4u64 { result[i] = std.f32.fma(dst[i],df,src[i]*sf) }
+    result
+}
+
+priv fn composite_half(mut target: [f16;4], src: [f32;4], op: Composite, opacity: f32, clip: f32) {
+    if clip == 0.0 { return }
+    let s = src
+    for v in mut s { v *= opacity }
+    // Unbounded operators first render into a transparent RGBA16F layer.
+    // Round the source as that layer would, without allocating a second canvas.
+    if unbounded(op) { s = widen_half(pack_half(s)) }
+    let dst = widen_half(target)
+    let result = blend_half(s,dst,op)
+    if clip != 1.0 {
+        for i in 0..4u64 { result[i] = std.f32.fma(result[i]-dst[i],clip,dst[i]) }
+    }
+    target = pack_half(result)
+}
+
+// Sample the original stop colors. A dithered byte ramp would destroy
+// sub-byte steps even when the destination has a floating-point surface.
+priv fn gradient_half(paint: Paint, u: f64, v: f64) -> [f32;4] {
+    let t = gradient_position(paint.shader,u,v)
+    if paint.stops.len() == 0 || !t.is_finite() { return [0.0f32;4] }
+    let hi = upper_stop(paint.stops,t)
+    let a = paint.stops[hi-1]
+    let p = normalized_rgba(a.color)
+    if hi < paint.stops.len() && t > a.t {
+        let b = paint.stops[hi]
+        let q = normalized_rgba(b.color)
+        let f = ((t-a.t)/(b.t-a.t)).to_f32()
+        for i in 0..4u64 { p[i] = std.f32.fma(q[i]-p[i],f,p[i]) }
+    }
+    if paint.display_p3 { p = map_float(p,.SRGB) }
+    associate(p)
+}

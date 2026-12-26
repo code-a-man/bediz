@@ -115,7 +115,7 @@ priv fn png_href(surface: Surface) -> str fails { image.Error } {
 }
 
 pub fn SvgDocument.bitmap(mut doc: SvgDocument, c: Canvas) fails { image.Error } {
-    let href = png_href(c.surface)?
+    let href = if c.half.len() != 0 { png_href(c.snapshot())? } else { png_href(c.surface)? }
     svg_line(mut doc,"<image width=\"${doc.width}\" height=\"${doc.height}\" xlink:href=\"$href\"/>")
 }
 

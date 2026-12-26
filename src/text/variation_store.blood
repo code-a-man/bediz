@@ -1,0 +1,96 @@
+namespace bediz
+
+// ItemVariationStore regions are shared by CFF2 outlines, HVAR advances
+// and GDEF positioning. An empty location selects the default design.
+priv fn region_weight(b: [u8], regions: u64, index: u64, loc: [u8]) -> f64 fails { FontError } {
+    let axes = word(b,regions)?
+    if index >= word(b,regions+2)? || axes > 32 || (loc.len() > 0 && axes*2 != loc.len()) { fail FontError.Malformed }
+    let scale = 1.0f64
+    for j in 0..axes {
+        let p = regions+4+6*(index*axes+j)
+        let mid = signed_word(b,p+2)?
+        if mid == 0 { continue }
+        let lo = signed_word(b,p)?
+        let hi = signed_word(b,p+4)?
+        if lo > mid || mid > hi || (lo < 0 && hi > 0) { continue }
+        let v = if loc.len() == 0 { 0i64 } else { signed_word(loc,2*j)? }
+        if v < lo || v > hi { return 0.0 }
+        if v < mid { scale *= (v-lo).to_f64()/(mid-lo).to_f64() }
+        if v > mid { scale *= (hi-v).to_f64()/(hi-mid).to_f64() }
+    }
+    scale
+}
+
+priv fn variation_delta(b: [u8], store: u64, outer: u64, inner: u64, loc: [u8], mut work: u64)
+    -> f64 fails { FontError } {
+    if outer == 65535 && inner == 65535 { return 0.0 }
+    if word(b,store)? != 1 || outer >= word(b,store+6)? { fail FontError.Malformed }
+    let regions = store+dword(b,store+2)?
+    let axes = word(b,regions)?
+    if axes*2 != loc.len() { fail FontError.Malformed }
+    let row = store+dword(b,store+8+4*outer)?
+    if inner >= word(b,row)? { fail FontError.Malformed }
+    let flags = word(b,row+2)?
+    let wide = flags&32767
+    let n = word(b,row+4)?
+    if n > 4096 || wide > n { fail FontError.Limit }
+    work += n*axes+n
+    if work > 16777216 { fail FontError.Limit }
+    let step = if flags >= 32768 { 2u64 } else { 1u64 }
+    let at = row+6+2*n+inner*step*(n+wide)
+    let sum = 0.0f64
+    for i in 0..n {
+        let size = if i < wide { step*2 } else { step }
+        let d = if size == 4 { dword(b,at)?.to_i64() } else { component_arg(b,at,size == 2,true)? }
+        if d >= 2147483648 { d -= 4294967296 }
+        at += size
+        if d == 0 { continue }
+        sum += d.to_f64()*region_weight(b,regions,word(b,row+6+2*i)?,loc)?
+    }
+    sum
+}
+
+// HVAR can use an implicit glyph index or an explicit DeltaSetIndexMap.
+// The final entry is reused for glyphs beyond a shortened map.
+priv fn hvar_delta(b: [u8], id: u64, loc: [u8], mut work: u64) -> f64 fails { FontError } {
+    if b.len() == 0 { return 0.0 }
+    if word(b,0)? != 1 { fail FontError.Malformed }
+    let store = dword(b,4)?
+    let map = dword(b,8)?
+    if map == 0 { return variation_delta(b,store,0,id,loc,mut work)? }
+    let format = octet(b,map)?
+    let flags = octet(b,map+1)?.to_u64()
+    if format > 1 || flags > 63 { fail FontError.Malformed }
+    let size = 1+(flags>>4)
+    let shift = 1+(flags&15)
+    let count = if format == 0 { word(b,map+2)? } else { dword(b,map+2)? }
+    if count == 0 || shift > size*8 { fail FontError.Malformed }
+    let pos = map+(if format == 0 { 4u64 } else { 6u64 })+size*std.num.min(id,count-1)
+    let value = 0u64
+    for j in 0..size { value = (value<<8) | octet(b,pos+j)?.to_u64() }
+    variation_delta(b,store,value>>shift,value&((1u64<<shift)-1),loc,mut work)?
+}
+
+// CFF2 has no stored delta rows. Its blend operators carry the deltas
+// inline, selecting one precomputed list of region scalars by vsindex.
+priv fn cff_weights(b: [u8], at: u64, loc: [u8]) -> Vec<Vec<f64>> fails { FontError } {
+    let length = word(b,at)?
+    let end = if length == 65535 { b.len() } else { at+2+length }
+    if end > b.len() { fail FontError.Malformed }
+    let v = b[at+2..end]
+    if word(v,0)? != 1 { fail FontError.Malformed }
+    let regions = dword(v,2)?
+    let count = word(v,6)?
+    let result: Vec<Vec<f64>> = []
+    let total = 0u64
+    for i in 0..count {
+        let row = dword(v,8+4*i)?
+        let n = word(v,row+4)?
+        total += n
+        if n > 511 || total > 262144 { fail FontError.Limit }
+        let group = Vec.with_capacity<f64>(n)
+        for j in 0..n { group.push(region_weight(v,regions,word(v,row+6+2*j)?,loc)?) }
+        result.push(move group)
+    }
+    move result
+}

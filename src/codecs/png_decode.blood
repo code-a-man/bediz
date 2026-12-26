@@ -1,0 +1,80 @@
+namespace bediz
+
+// Blood 0.0.22 charges PNG filter bytes to its 256 MiB scanline limit.
+// A non-interlaced RGBA8 frame can still fit the raster budget exactly.
+priv fn needs_large_png(bytes: [u8]) -> bool {
+    if bytes.len() < 33 || !std.bytes.eq(bytes[0..8],b"\x89PNG\x0d\x0a\x1a\x0a") ||
+        bytes[24] != 8 || bytes[25] != 6 || bytes[28] != 0 { return false }
+    let h = std.bytes.load_u32_be(bytes,20).to_u64()
+    let count = std.bytes.load_u32_be(bytes,16).to_u64()*h
+    count <= image.MAX_RASTER_PIXELS && 4*count+h > 4*image.MAX_RASTER_PIXELS
+}
+
+// Keep a single IDAT borrowed. Only a stream split across chunks needs a copy.
+priv fn inflate_png_rows(bytes: [u8], size: u64, caps: image.Caps) -> Vec<u8> fails { image.Error } {
+    let compressed: Vec<u8> = []
+    let first = 0u64
+    let last = 0u64
+    let at = 33u64
+    let ended = false
+    let count = 1u64
+    loop {
+        count += 1
+        if count > caps.max_chunks { fail image.Error.Malformed }
+        let chunk = image.png_chunk(bytes,at)?
+        let end = at+8+std.bytes.load_u32_be(bytes,at).to_u64()
+        let name = bytes[at+4..at+8]
+        if (name[0]&32) == 0 { chunk.check_crc(bytes)? }
+        if std.bytes.eq(name,b"IDAT") {
+            if ended || end > 257*1024*1024 { fail image.Error.Malformed }
+            if first == 0 {
+                first = at+8
+                last = end
+            } else {
+                if compressed.is_empty() { compressed.push_bytes(bytes[first..last]) }
+                compressed.push_bytes(bytes[at+8..end])
+            }
+        } else if std.bytes.eq(name,b"IEND") {
+            if end != at+8 || end+4 != bytes.len() { fail image.Error.Malformed }
+            break
+        } else if first != 0 {
+            if (name[0]&32) == 0 || std.bytes.eq(name,b"tRNS") { fail image.Error.Malformed }
+            ended = true
+        }
+        at = end+4
+    }
+
+    let data = if compressed.is_empty() { bytes[first..last] } else { compressed.view_of() }
+    image.png.inflate_rows(data,size,caps.max_chunks)?
+}
+
+priv fn decode_large_png(bytes: [u8], caps: image.Caps) -> image.Image fails { image.Error } {
+    // inspect validates IHDR, dimensions and the chunks through the first IDAT.
+    let header = image.inspect(bytes,caps)?
+    let row = header.w.to_u64()*4
+    let height = header.h.to_u64()
+    let pixels = inflate_png_rows(bytes,(row+1)*height,caps)?
+    // Reconstruct into the same allocation. After row y, exactly y+1 filter
+    // bytes have been discarded and the preceding row is ready for prediction.
+    for y in 0..height {
+        let dst = y*row
+        let src = dst+y
+        let tag = pixels[src]
+        if tag > 4 { fail image.Error.Malformed }
+        pixels.copy_within(dst,src+1,row)
+        if tag == 0 { continue }
+        if y > 0 && tag >= 3 {
+            image.wave_scalar_span(mut pixels,dst,dst-row,0,row,4,tag)
+        } else if tag == 2 {
+            if y > 0 { image.wave_scalar_up_or_paeth(mut pixels,dst,dst-row,0,row,4,false) }
+        } else {
+            // Sub, or Average/Paeth with an all-zero row above.
+            for i in dst+4..dst+row {
+                let left = pixels[i-4]
+                pixels[i] = pixels[i].wrapping_add(if tag == 3 { left/2 } else { left })
+            }
+        }
+    }
+    pixels.truncate(row*height)
+    image.Image { w:header.w, h:header.h, pixels:move pixels }
+}

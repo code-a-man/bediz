@@ -1,0 +1,72 @@
+namespace bediz
+
+test "SVG radial paint defaults to the shape bounds" {
+    let data = b"<svg width='32' height='32'><defs><radialGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></radialGradient></defs><rect width='32' height='32' fill='url(#g)'/></svg>"
+    let c = Canvas.new(32,32)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(2,2) == 0x0000ffff
+    assert c.pixel(16,16) == 0xf4000bff
+    assert c.pixel(28,16) == 0x3800c7ff
+    assert c.pixel(7,16) == 0x770088ff
+}
+
+test "SVG radial paint rescales for each object in a transformed group" {
+    let data = b"<svg width='50' height='24'><g transform='translate(2 2)' fill='url(#g)'><ellipse cx='12' cy='10' rx='12' ry='10'/><path d='M26 4h18v12H26z'/></g><defs><radialGradient id='g' cx='50%' cy='50%' r='50%'><stop stop-color='red'/><stop offset='100%' stop-color='blue'/></radialGradient></defs></svg>"
+    let c = Canvas.new(50,24)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(14,12)>>24 > 230
+    assert c.pixel(37,12)>>24 > 220
+    assert c.pixel(2,2) == 0 && c.pixel(27,12) == 0
+}
+
+test "SVG pattern fills repeat only inside the target geometry" {
+    let data = b"<svg width='32' height='32'><defs><pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'><rect width='4' height='8' fill='red'/></pattern></defs><rect width='32' height='32' fill='url(#p)'/></svg>"
+    let bytes = svg_tile(data,32,32,32,32,false)?
+    for i in 0..1024u64 {
+        let color = if i%8 < 4 { 0xff0000ffu32 } else { 0u32 }
+        assert std.bytes.load_u32_be(bytes,i*4) == color
+    }
+}
+
+test "SVG object-relative patterns keep the origin and paint order" {
+    let data = b"<svg width='40' height='16'><defs><pattern id='a' width='25%' height='100%' patternContentUnits='objectBoundingBox'><rect width='.125' height='1' fill='red'/></pattern></defs><rect width='100%' height='100%' fill='blue'/><path fill='url(#a)' d='M4 4h32v8H4Z'/></svg>"
+    let c = Canvas.new(40,16)?
+    c.draw_svg(data,[0.0,0.0])?
+    for i in 0..40u64 {
+        let red = i >= 4 && i < 36 && i%8 >= 4
+        assert c.pixel(i.to_i64(),7) == (if red { 0xff0000ffu32 } else { 0x0000ffffu32 })
+    }
+}
+
+test "SVG inline stop and fill declarations override presentation attributes" {
+    let data = b"<svg width='10' height='10'><defs><radialGradient id='g'><stop style='stop-color: red'/><stop offset='1' style='stop-color: blue'/></radialGradient></defs><circle cx='5' cy='5' r='5' fill='white' style='fill: url(#g);fill-opacity:50%'/></svg>"
+    let c = Canvas.new(10,10)?
+    c.draw_svg(data,[0.0,0.0])?
+    let center = c.pixel(5,5)
+    assert center>>24 > 212 && center>>24 < 225
+    assert (center&255) == 128
+    assert c.pixel(0,0) == 0
+}
+
+test "SVG pattern content maps a viewBox before applying the tile transform" {
+    let data = b"<svg width='24' height='8'><defs><pattern id='a' patternUnits='userSpaceOnUse' patternTransform='translate(2 0)' viewBox='0 0 4 4' width='8' height='8'><rect width='2' height='4' fill='red'/></pattern></defs><rect width='100%' height='100%' fill='url(#a)'/></svg>"
+    let c = Canvas.new(24,8)?
+    c.draw_svg(data,[0.0,0.0])?
+    for x in 0..24u64 {
+        assert c.pixel(x.to_i64(),3) == (if x%8 >= 2 && x%8 < 6 { 0xff0000ffu32 } else { 0u32 })
+    }
+}
+
+test "SVG invalid or cyclic pattern fills leave the backdrop unchanged" {
+    let data = b"<svg width='16' height='16'><defs><pattern id='p' width='1' height='1'><rect width='100%' height='100%' fill='url(#p)'/></pattern></defs><rect width='16' height='16' fill='blue'/><rect width='16' height='16' fill='url(#p)'/></svg>"
+    let c = Canvas.new(16,16)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(8,8) == 0x0000ffff
+}
+
+test "SVG radial gradients with zero radius paint the final stop" {
+    let data = b"<svg width='12' height='12'><defs><radialGradient id='g' r='0'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></radialGradient></defs><rect fill='url(#g)' width='100%' height='100%'/></svg>"
+    let c = Canvas.new(12,12)?
+    c.draw_svg(data,[0.0,0.0])?
+    assert c.pixel(6,6) == 0x0000ffff && c.pixel(2,7) == 0x0000ffff
+}

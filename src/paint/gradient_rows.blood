@@ -154,12 +154,29 @@ priv fn gradient_span(mut dst: [u32], x0: u64, y: u64, paint: Paint, row: Gradie
     let i = 0u64
     if dst.len() < 4 { return 0 }
     let t = positions4(paint.shader,row,x0,0,angles)
+    let first = paint.stops[0]
+    let last = paint.stops[paint.stops.len()-1]
     loop {
-        let hi = upper_stop(paint.stops, std.simd.f64x4.lane(t, 0))
-        if hi < paint.stops.len() {
+        let t0 = std.simd.f64x4.lane(t, 0)
+        if t0 < first.t || t0 >= last.t {
+            // Clamped spans are constant even with dithering. A half-open
+            // interval excludes both infinities, which ramp treats as clear.
+            let (low, high, color) = if t0 < first.t {
+                (-std.f64.MAX, first.t, word4(first.color))
+            } else {
+                (last.t, std.f64.INFINITY, word4(last.color))
+            }
+            while ((t >= low) & (t < high)).bitmask() == 15 {
+                std.simd.u32x4.store_slice(color, mut dst, i)
+                i += 4
+                if i+4 > dst.len() { return i }
+                t = positions4(paint.shader,row,x0,i,angles)
+            }
+        } else if t0.is_finite() {
+            let hi = upper_stop(paint.stops, t0)
             let a = paint.stops[hi-1]
             let b = paint.stops[hi]
-            while (t >= a.t).bitmask() == 15 && (t < b.t).bitmask() == 15 {
+            while ((t >= a.t) & (t < b.t)).bitmask() == 15 {
                 let rgb = interpolate4(a,b,t,std.simd.f64x4.load_slice(bias,i%8))
                 std.simd.u32x4.store_slice(rgb, mut dst, i)
                 i += 4

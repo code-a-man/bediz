@@ -22,6 +22,11 @@ pub fn main() fails { std.sys.IoError, image.Error } {
                 c.put_pixel(x, 255-y, color)
             }
         }
-        std.sys.Fs.write("out/surface.png", c.png()?)?
+        let png = c.png()?
+        if std.os.target() is .Wasm {
+            std.sys.Stdio.write_out(png)?
+        } else {
+            std.sys.Fs.write("out/surface.png", png)?
+        }
     }
 }

@@ -1,0 +1,25 @@
+namespace bediz
+
+test "positioned glyphs preserve cluster advances and vertical mark offsets" {
+    provide { std.sys.Host } {
+        let f = Font.parse(test_font_bytes()?)?
+        let id = f.glyph_id(73)?
+        let layout = TextLayout { width: 50.0, glyphs: [
+            PositionedGlyph { id, x: 0.0, y: 0.0 },
+            PositionedGlyph { id, x: 20.0, y: -10.0 }
+        ] }
+        let base = f.text_metrics("I",100.0,.Left,.Alphabetic)?
+        let cache: Vec<u8> = []
+        let positioned = run_metrics(f,"I",100.0,.Left,.Alphabetic,false,mut cache,layout)?
+        assert positioned.width == 50.0
+        assert positioned.ascent == base.ascent+10.0
+        assert positioned.right == base.right+20.0
+        let glyphs = GlyphCache.new(move f,0)
+        let placed = glyphs.place_text("I",100.0,40.0,90.0,.Center,.Alphabetic,20.0,layout)?
+        assert placed.x == 30.0 && placed.scale_x == 0.4
+        let path = glyphs.styled_outline("I",0.0,90.0,100.0,FontSynthesis { italic:false, bold:false },layout)?
+        let c = Canvas.new(64,110)?
+        c.fill_path(path,0xffffffff,.NonZero)
+        assert c.pixel(7,85) != 0 && c.pixel(27,85) == 0 && c.pixel(27,75) != 0
+    }
+}

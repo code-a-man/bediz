@@ -1,0 +1,93 @@
+namespace playground
+
+// Color is 0xRRGGBB. Return the PNG length, or zero for invalid parameters or a short buffer.
+@export("bediz_playground_png")
+pub fn playground_png(scene: u32, scale: u32, count: u32, amount: f64, width: f64,
+                      rgb: u32, transparent: u32, mut dst: [u8]) -> u32 {
+    if scene > 3 || scale < 1 || scale > 4 || count < 3 || count > 72 ||
+        !amount.is_finite() || amount < 0.0 || amount > 125.0 ||
+        !width.is_finite() || width < 0.5 || width > 5.0 || rgb > 0xffffff { return 0 }
+    let bg = if transparent == 0 { 0x080808ffu32 } else { 0u32 }
+    let .Ok(canvas) = try bediz.Canvas.new(960*scale, 280*scale, bg) else { return 0 }
+    canvas.scale(scale.to_f64(), scale.to_f64())
+    let pen = bediz.Stroke { width }
+    let ink = (rgb << 8) | 255
+    let shade = ((ink >> 1) & 0x7f7f7f00) | 255
+    let paint = bediz.Paint.linear(0.0, 0.0, 960.0, 0.0)
+    for i in 0..5u64 {
+        let .Ok(_) = try paint.add_stop(i.to_f64()*0.25, if i%2 == 0 { shade } else { ink }) else { return 0 }
+    }
+    if scene == 0 {
+        ribbon(mut canvas, paint, pen, count, amount)
+    } else if scene == 1 {
+        let drawn: Option<()> = try orbit(mut canvas, paint, pen, count, amount, ink)
+        if drawn is .None { return 0 }
+    } else if scene == 2 {
+        terrain(mut canvas, paint, pen, count, amount)
+    } else {
+        bloom(mut canvas, pen, count, amount, ink, shade)
+    }
+    let encoder = bediz.PngEncoder.new()
+    let png = encoder.encode(canvas, bediz.PngOptions { compression_level: 1, filters: 8 })
+    if dst.len() < png.len() { return 0 }
+    for i in 0..png.len() { dst[i] = png[i] }
+    png.len().to_u32()
+}
+
+priv fn orbit(mut canvas: bediz.Canvas, paint: bediz.Paint, pen: bediz.Stroke,
+              rings: u32, tilt: f64, ink: u32) fails { bediz.InvalidRadius, bediz.InvalidStop } {
+    let angle = (62.5-tilt)*0.0034
+    // Draw the planet between the back and front halves of each ring.
+    for front in [false, true] {
+        if front {
+            let planet = bediz.Path.new()
+            planet.circle(480.0, 140.0, 117.0)?
+            let glow = bediz.Paint.radial(405.0, 67.0, 0.0, 480.0, 140.0, 122.0)?
+            glow.add_stop(0.0, ink)?
+            glow.add_stop(0.82, 0x080808ff)?
+            glow.add_stop(1.0, 0x141414ff)?
+            canvas.fill_paint(planet, glow, .NonZero)
+        }
+        let start = if front { 0.0 } else { std.f64.PI }
+        for i in 0..rings.to_u64() {
+            let t = i.to_f64()/(rings-1).to_f64()
+            let radius = 145.0 + 290.0*t
+            let ring = bediz.Path.new()
+            ring.ellipse(480.0, 140.0, radius, radius*0.2, angle, start, start+std.f64.PI, false)?
+            canvas.stroke_paint(ring, paint, pen)
+        }
+    }
+}
+
+priv fn terrain(mut canvas: bediz.Canvas, paint: bediz.Paint, pen: bediz.Stroke, lines: u32, height: f64) {
+    for i in 0..lines.to_u64() {
+        let t = i.to_f64()/(lines-1).to_f64()
+        let path = bediz.Path.new()
+        for j in 0..241u64 {
+            let x = j.to_f64()*4.0
+            let ridge = (x*0.018+3.0*t).sin() + 0.48*(x*0.032-5.0*t).cos() + 0.15*(x*0.061+6.0*t).sin()
+            let y = 109.0 + t*136.0 - height*(1.0-t*0.8)*(0.32+0.33*ridge)
+            path.line_to(x, y)
+        }
+        canvas.stroke_paint(path, paint, pen)
+    }
+}
+
+priv fn bloom(mut canvas: bediz.Canvas, pen: bediz.Stroke, petals: u32, twist: f64, ink: u32, shade: u32) {
+    let petal = bediz.Path.new()
+    petal.move_to(18.0, 0.0)
+    petal.cubic_to(46.0, -18.0-twist, 121.0, -34.0, 130.0, 0.0)
+    petal.cubic_to(118.0, 33.0, 58.0, 19.0-twist, 18.0, 0.0)
+    petal.close()
+    for x in [193.0f64, 480.0, 767.0] {
+        canvas.save()
+        canvas.translate(x, 140.0)
+        if x != 480.0 { canvas.scale(0.73, -0.73) }
+        canvas.rotate(twist*0.008)
+        for i in 0..petals.to_u64() {
+            canvas.stroke_path(petal, if i%2 == 0 { ink } else { shade }, pen)
+            canvas.rotate(2.0*std.f64.PI/petals.to_f64())
+        }
+        canvas.restore()
+    }
+}

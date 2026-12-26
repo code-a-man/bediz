@@ -7,12 +7,16 @@ priv const UNIT_X: i64 = 65536
 @derive(Copy)
 priv struct Ramp { lo: i64, hi: i64, rise: i64 }
 
+@inline(always)
+@overflow(wrap)
 priv fn triangle_alpha(width: i64, rise: i64) -> i64 {
     let w = width >> 11
     ((w*w*(rise >> 11)) >> 8) & 255
 }
 
 // Reflect the right edge so both sides run from transparent to opaque.
+@inline(always)
+@overflow(wrap)
 priv fn ramp_alpha(edge: Ramp, x: i64, height: i64, overlap: bool, shared: bool) -> i64 {
     let a = edge.lo >> 16
     let b = (edge.hi+UNIT_X-1) >> 16
@@ -32,47 +36,76 @@ priv fn ramp_alpha(edge: Ramp, x: i64, height: i64, overlap: bool, shared: bool)
     height-((drop >> 8) & 255)
 }
 
+// Shared edges accumulate before rounding to an A8 run. Preserve the
+// snap flag if an earlier band already contributed to this sample.
+@inline(always)
+@overflow(wrap)
+priv fn add_coverage(sample: u16, alpha: i64, shared: bool) -> u16 {
+    let flags = if shared { 256u16 } else { sample&256 }
+    let sum = (sample&255).to_i64()+std.num.max(alpha,0i64)
+    flags | std.num.min(255i64,sum).to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn coverage_interior(mut inside: [u16], height: i64, shared: bool) {
+    if shared {
+        for v in mut inside { v = 256 | std.num.min(255u16,(v&255)+height.to_u16()) }
+    } else {
+        for v in mut inside { v = 255 }
+    }
+}
+
+@overflow(wrap)
 priv fn coverage_span(mut row: Vec<u16>, origin: i64, left: Ramp, right: Ramp,
                       height: i64, shared: bool) {
     let first = left.lo >> 16
     let limit = (right.hi+UNIT_X-1) >> 16
-    let overlap = ((left.hi+UNIT_X-1) >> 16) > (right.lo >> 16)
-    let left_pair = ((left.hi+UNIT_X-1) >> 16)-first == 2
+    let full = (left.hi+UNIT_X-1) >> 16
+    // Steep edges often occupy one pixel each. Integrate both trapezoids
+    // directly and fill the interior without walking the edge cases.
+    if full == first+1 && (right.lo >> 16) == limit-1 && limit-first >= 2 &&
+       first >= origin && limit <= origin+row.len().to_i64() {
+        let a = (first-origin).to_u64()
+        let b = (limit-origin-1).to_u64()
+        let l = (full*2*UNIT_X-left.lo-left.hi) >> 9
+        let r = (right.hi+right.lo-(limit-1)*2*UNIT_X) >> 9
+        row[a] = add_coverage(row[a],if shared { (l*height)>>8 } else { l },shared)
+        row[b] = add_coverage(row[b],if shared { (r*height)>>8 } else { r },shared)
+        coverage_interior(mut row.slice_mut(a+1,b),height,shared)
+        return
+    }
+    let overlap = full > (right.lo >> 16)
+    let left_pair = full-first == 2
     let right_pair = limit-(right.lo >> 16) == 2
     let mirror = Ramp { lo: -right.hi, hi: -right.lo, rise: right.rise }
     let x = std.num.max(first,origin)
     let stop = std.num.min(limit,origin+row.len().to_i64())
-    let full = (left.hi+UNIT_X-1) >> 16
     let end = std.num.min(stop,right.lo >> 16)
     while x < stop {
         if x >= full && x < end {
-            let inside = row.slice_mut((x-origin).to_u64(),(end-origin).to_u64())
-            if shared {
-                for v in mut inside { v = 256 | std.num.min(255u16,(v&255)+height.to_u16()) }
-            } else {
-                for v in mut inside { v = 255 }
-            }
+            coverage_interior(mut row.slice_mut((x-origin).to_u64(),(end-origin).to_u64()),height,shared)
             x = end
             continue
         }
         let alpha = if limit-first == 1 {
             let area = (right.hi+right.lo-left.lo-left.hi) >> 9
             if shared { (area*height) >> 8 } else { area }
+        } else if x < end {
+            ramp_alpha(left,x,height,overlap,shared)
+        } else if x >= full {
+            ramp_alpha(mirror,-x-1,height,overlap,shared)
         } else {
             ramp_alpha(left,x,height,overlap,shared)+ramp_alpha(mirror,-x-1,height,overlap,shared)-height
         }
         let pos = (x-origin).to_u64()
-        // Shared edge samples accumulate before rounding to an A8 run.
-        let sum = (row[pos]&255).to_i64()+std.num.max(alpha,0i64)
-        let accumulated = if shared { 256i64 } else { (row[pos]&256).to_i64() }
         let pair = !shared && !overlap && ((left_pair && x-first < 2) || (right_pair && limit-x <= 2))
-        row[pos] = (accumulated | std.num.min(255i64,sum) | (if pair { 512i64 } else { 0i64 })).to_u16()
+        row[pos] = add_coverage(row[pos],alpha,shared) | (if pair { 512u16 } else { 0u16 })
         x += 1
     }
 }
 
-// Direct opaque spans interpolate destination channels on a 256-step grid.
-// Only boundary samples use this path. Full runs still use the SIMD blitter.
+// Direct opaque spans interpolate boundary samples on a 256-step grid.
 priv fn grid_over(dst: u32, color: u32, a: u32) -> u32 {
     premul(color,a)+grid_scale(dst,256-a)
 }
@@ -90,6 +123,7 @@ priv fn grid_scale(dst: u32, factor: u32, add: u64 = 0) -> u32 {
     ((scaled | (scaled >> 24)) & 0xffffffff).to_u32()
 }
 
+@overflow(wrap)
 priv fn coverage_row(mut surface: Surface, mut mask: Mask, mut row: Vec<u16>, origin: i64, y: i64,
                      color: u32, compact: bool, interpolate: bool) {
     let i = 0u64
@@ -102,7 +136,20 @@ priv fn coverage_row(mut surface: Surface, mut mask: Mask, mut row: Vec<u16>, or
         // Skip empty spans without writing back zeros on sparse contours.
         if i+16 <= row.len() && row[i+1] == sample {
             let buf = row.view_of_mut()
-            while i+16 <= buf.len() && (std.simd.u16x16.load_slice(buf,i) != sample).bitmask() == 0 {
+            if sample == 0 {
+                while i+64 <= buf.len() {
+                    let a = std.simd.u16x16.load_slice(buf,i) | std.simd.u16x16.load_slice(buf,i+16)
+                    let b = std.simd.u16x16.load_slice(buf,i+32) | std.simd.u16x16.load_slice(buf,i+48)
+                    if ((a|b) != 0u16).bitmask() != 0 { break }
+                    i += 64
+                }
+            }
+            while i+16 <= buf.len() {
+                let diff = (std.simd.u16x16.load_slice(buf,i) != sample).bitmask()
+                if diff != 0 {
+                    if sample == 0 { i += diff.trailing_zeros().to_u64() }
+                    break
+                }
                 if sample != 0 { std.simd.u16x16.store_slice(std.simd.u16x16.splat(0),mut buf,i) }
                 i += 16
             }
@@ -112,7 +159,12 @@ priv fn coverage_row(mut surface: Surface, mut mask: Mask, mut row: Vec<u16>, or
         let alpha = if snap && a > 247 { 255u32 } else { a.to_u32() }
         if mask.bytes.len() > 0 {
             let base = (y.to_u64()-mask.y0)*row.len()
-            for j in first..i { mask.bytes[base+j] = alpha.to_u8() }
+            let run = mask.bytes.slice_mut(base+first,base+i)
+            for pixel in mut run { pixel = alpha.to_u8() }
+        } else if alpha == 255 && color&255 == 255 {
+            let base = y.to_u64()*surface.width.to_u64()+origin.to_u64()
+            let run = surface.pixels.slice_mut(base+first,base+i)
+            for pixel in mut run { pixel = color }
         } else if interpolate && sample&512 != 0 {
             // A two-pixel edge interpolates both colors with complementary weights.
             let factor = alpha+(alpha >> 7)

@@ -12,8 +12,8 @@ pub fn GlyphCache.svg_outline(cache: GlyphCache, text: str, x: f64, y: f64, size
     let canonical = (4096.0*65536.0/f.units.to_f64()).round()/65536.0
     let advance_scale = (scale*4194304.0).round()/64.0
     let adjustment = 0.0
-    for code in text.chars() {
-        let .Some((id,origin)) = canvas_glyph(mut pen,f,code,scale)? else { continue }
+    loop {
+        let .Some((id,origin)) = next_glyph(mut pen,f,text,scale)? else { break }
         let dx = (x.to_f32()+(origin+adjustment).to_f32()).to_f64()
         let width = advance(f,id)
         adjustment += (width*advance_scale).round()/65536.0-width*scale

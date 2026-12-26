@@ -5,6 +5,9 @@ namespace bediz
 // them as straight RGBA. Normalize only the finished snapshot.
 pub fn Canvas.prepare_opaque_source(mut c: Canvas) {
     if !c.opaque { return }
+    for pixel in mut c.half {
+        for i in 0..3u64 { pixel[i] = std.num.min(pixel[i].to_f32(),pixel[3].to_f32()).to_f16() }
+    }
     for pixel in mut c.surface.pixels {
         let a = pixel & 255
         if a != 255 {
@@ -85,6 +88,11 @@ priv fn restore_opaque(mut c: Canvas, path: Path, kind: SourceKind) {
             }
             let a = opaque_clip(c,x,y)
             let i = y*c.surface.width.to_u64()+x
+            if c.half.len() != 0 {
+                let alpha = c.half[i][3].to_f32()
+                c.half[i][3] = (alpha+(1.0f32-alpha)*unit(a)).to_f16()
+                continue
+            }
             let p = c.surface.pixels[i]
             c.surface.pixels[i] = p+scale_byte(255-(p&255),a)
         }

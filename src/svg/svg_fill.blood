@@ -1,0 +1,101 @@
+namespace bediz
+
+priv fn svg_fill_path(e: SvgEvent, vp: svg.Viewport) -> Path fails { InvalidSvg } {
+    if e.tag == "path" { return Path.from_svg(field(e,"d")) }
+    if e.tag == "polygon" || e.tag == "polyline" {
+        let points = field(e,"points")
+        return Path.from_svg(if e.tag == "polygon" { "M${points}Z" } else { "M$points" })
+    }
+    let p = Path.new()
+    if e.tag == "rect" {
+        let x = ramp_number(e,"x",0.0,vp.ref_w)?
+        let y = ramp_number(e,"y",0.0,vp.ref_h)?
+        let w = ramp_number(e,"width",0.0,vp.ref_w)?
+        let h = ramp_number(e,"height",0.0,vp.ref_h)?
+        if w <= 0.0 || h <= 0.0 { return move p }
+        let rx = ramp_number(e,"rx",-1.0,vp.ref_w)?
+        let ry = ramp_number(e,"ry",rx,vp.ref_h)?
+        if rx < 0.0 { rx = ry }
+        if rx > 0.0 && ry > 0.0 {
+            let corner = Corner { x: std.num.min(rx,w*0.5), y: std.num.min(ry,h*0.5) }
+            if (try p.round_rect(x,y,w,h,[corner])) is .Err(_) { fail InvalidSvg {} }
+        } else { p.rect(x,y,w,h) }
+    } else if e.tag == "ellipse" || e.tag == "circle" {
+        let x = ramp_number(e,"cx",0.0,vp.ref_w)?
+        let y = ramp_number(e,"cy",0.0,vp.ref_h)?
+        let rx = if e.tag == "circle" { ramp_number(e,"r",0.0,diagonal(vp.ref_w,vp.ref_h))? }
+                 else { ramp_number(e,"rx",0.0,vp.ref_w)? }
+        let ry = if e.tag == "circle" { rx } else { ramp_number(e,"ry",0.0,vp.ref_h)? }
+        if rx <= 0.0 || ry <= 0.0 { return move p }
+        if (try p.ellipse(x,y,rx,ry,0.0,0.0,2.0*std.f64.PI,false)) is .Err(_) { fail InvalidSvg {} }
+        p.close()
+    } else if e.tag == "line" {
+        p.move_to(ramp_number(e,"x1",0.0,vp.ref_w)?,ramp_number(e,"y1",0.0,vp.ref_h)?)
+        p.line_to(ramp_number(e,"x2",0.0,vp.ref_w)?,ramp_number(e,"y2",0.0,vp.ref_h)?)
+    } else { fail InvalidSvg {} }
+    move p
+}
+
+priv struct SvgPaintState {
+    transform: svg.Transform
+    fill: str = "black"
+    stroke: str = "none"
+    width: f64 = 1.0
+    dash: str = "none"
+    phase: f64 = 0.0
+    cap: Cap = .Butt
+    join: Join = .Miter
+    opacity: f64 = 1.0
+    fill_alpha: f64 = 1.0
+    stroke_alpha: f64 = 1.0
+    rule: str = "nonzero"
+}
+
+priv fn paint_state(parent: SvgPaintState, e: SvgEvent, vp: svg.Viewport) -> SvgPaintState fails { InvalidSvg } {
+    let dash = std.text.trim(field(e,"stroke-dasharray",parent.dash))
+    if dash.len() > 16384 { fail InvalidSvg {} }
+    SvgPaintState {
+        transform: svg.tf_mul(parent.transform,paint_transform(e,"transform")),
+        fill: std.text.trim(field(e,"fill",parent.fill)), stroke: std.text.trim(field(e,"stroke",parent.stroke)),
+        width: ramp_number(e,"stroke-width",parent.width)?,
+        dash: move dash,
+        phase: ramp_number(e,"stroke-dashoffset",parent.phase,diagonal(vp.ref_w,vp.ref_h))?,
+        cap: match field(e,"stroke-linecap") {
+            "round" => Cap.Round, "square" => Cap.Square, "butt" => Cap.Butt, _ => parent.cap
+        },
+        join: match field(e,"stroke-linejoin") {
+            "round" => Join.Round, "bevel" => Join.Bevel, "miter" => Join.Miter, _ => parent.join
+        },
+        opacity: parent.opacity*std.num.clamp(ramp_number(e,"opacity",1.0)?,0.0,1.0),
+        fill_alpha: std.num.clamp(ramp_number(e,"fill-opacity",parent.fill_alpha)?,0.0,1.0),
+        stroke_alpha: std.num.clamp(ramp_number(e,"stroke-opacity",parent.stroke_alpha)?,0.0,1.0),
+        rule: field(e,"fill-rule",parent.rule)
+    }
+}
+
+// Parse lengths in user space so non-uniform transforms preserve dash phase.
+priv fn svg_dash_array(s: str, base: f64) -> Vec<f64> {
+    let values: Vec<f64> = []
+    let i = 0u64
+    while i < s.len() {
+        let .Some(n) = svg_number(s,mut i,false) else { return [] }
+        if n < 0.0 || values.len() >= 1024 { return [] }
+        if svg_byte(s,i) == '%' {
+            values.push(n*base*0.01)
+            i += 1
+        } else {
+            let scale = svg_unit(svg_word(s,mut i),.System)
+            if scale < 0.0 { return [] }
+            values.push(n*scale)
+        }
+        let end = i
+        svg_spaces(s,mut i)
+        if i == s.len() { break }
+        if svg_byte(s,i) == ',' {
+            i += 1
+            svg_spaces(s,mut i)
+            if i == s.len() { return [] }
+        } else if end == i { return [] }
+    }
+    move values
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["src", "src/examples", "bindings/node"]
+    members: ["src", "src/examples", "bindings/node", "bindings/wasm"]
     toolchain: "0.0.22"
 }

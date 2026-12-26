@@ -1,8 +1,6 @@
 namespace bediz
 
-// Apply the default Arabic single-substitution forms for a cursive word.
-// Use the font's initial and final coverage to find joining boundaries.
-priv fn joining_forms(b: [u8], tag: u64) -> Vec<u64> fails { FontError } {
+priv fn feature_lookups(b: [u8], tag: u64, kind: u64 = 1) -> Vec<u64> fails { FontError } {
     let features = word(b,6)?
     let list = word(b,8)?
     let out: Vec<u64> = []
@@ -14,7 +12,7 @@ priv fn joining_forms(b: [u8], tag: u64) -> Vec<u64> fails { FontError } {
             let index = word(b,feature+4+2*j)?
             if index >= word(b,list)? { fail FontError.Malformed }
             let lookup = list+word(b,list+2+2*index)?
-            if word(b,lookup)? != 1 { continue }
+            if word(b,lookup)? != kind && word(b,lookup)? != 7 { continue }
             if out.len() >= 32 || word(b,lookup+4)? > 64 { fail FontError.Limit }
             out.push(lookup)
         }
@@ -23,15 +21,17 @@ priv fn joining_forms(b: [u8], tag: u64) -> Vec<u64> fails { FontError } {
     out
 }
 
+// Apply the default Arabic single-substitution forms for a cursive word.
+// Use the font's initial and final coverage to find joining boundaries.
 priv fn joining_run(f: Font, text: str) -> Vec<u64> fails { FontError } {
     if f.gsub.end == 0 { return [] }
     for c in text.chars() {
         if !(c >= 0x621 && c <= 0x63a || c >= 0x641 && c <= 0x64a) { return [] }
     }
     let b = f.bytes.view_of()[f.gsub.start..f.gsub.end]
-    let initial = joining_forms(b,0x696e6974)?
-    let medial = joining_forms(b,0x6d656469)?
-    let final = joining_forms(b,0x66696e61)?
+    let initial = feature_lookups(b,0x696e6974)?
+    let medial = feature_lookups(b,0x6d656469)?
+    let final = feature_lookups(b,0x66696e61)?
     if initial.len() == 0 || final.len() == 0 { return [] }
     let ids: Vec<u64> = []
     let prev = 0u64

@@ -1,0 +1,90 @@
+namespace bediz
+
+// DIB icons omit the BMP file header and include a second, one-bit AND
+// plane in their height. Reuse the image package for palettes and bitfields.
+priv fn icon_bitmap(data: [u8], w: u64, h: u64) -> image.Image fails { image.Error } {
+    if data.len() < 40 { fail image.Error.Malformed }
+    let header = std.bytes.load_u32_le(data,0).to_u64()
+    let bits = std.bytes.load_u32_le(data,12) >> 16
+    let compression = std.bytes.load_u32_le(data,16)
+    if header < 40 || header > 124 || std.bytes.load_u32_le(data,4).to_u64() != w ||
+        std.bytes.load_u32_le(data,8).to_u64() != h*2 || (compression != 0 && compression != 3) {
+        fail image.Error.Malformed
+    }
+    let colors = std.bytes.load_u32_le(data,32).to_u64()
+    if colors == 0 && bits <= 8 { colors = 1u64 << bits.to_u64() }
+    let masks = if header == 40 && compression == 3 { 12u64 } else { 0u64 }
+    let start = header+masks+colors*4
+    let stride = (w*bits.to_u64()+31)/32*4
+    let end = start+stride*h
+    let mask_stride = (w+31)/32*4
+    if end > data.len() || (bits != 32 && end+mask_stride*h > data.len()) { fail image.Error.Malformed }
+    let bmp = Vec.with_capacity_u8(14+end)
+    bmp.push_bytes(b"BM")
+    bmp.push_u32_le((14+end).to_u32())
+    bmp.push_u32_le(0)
+    bmp.push_u32_le((14+start).to_u32())
+    bmp.push_bytes(data[0..8])
+    bmp.push_u32_le(h.to_u32())
+    bmp.push_bytes(data[12..end])
+    let frame = image.decode(bmp,image.Caps { max_pixels:w*h })?
+    for y in 0..h {
+        let row = h-y-1
+        for x in 0..w {
+            let at = (y*w+x)*4+3
+            if bits == 32 {
+                if compression == 0 { frame.pixels[at] = data[start+row*stride+x*4+3] }
+            } else if data[end+row*mask_stride+x/8] & (128u8 >> (x%8).to_u8()) != 0 {
+                frame.pixels[at] = 0
+            }
+        }
+    }
+    move frame
+}
+
+@derive(Copy)
+priv struct IconEntry { index: u64, offset: u64, end: u64, w: u64, h: u64 }
+
+// An ICO can mix embedded PNGs with legacy DIBs. Prefer the largest
+// decodable image and preserve directory order when dimensions tie.
+pub fn decode_raster(bytes: [u8]) -> (image.Image,ColorSpace) fails { image.Error } {
+    let caps = image.Caps { max_pixels:image.MAX_RASTER_PIXELS }
+    if bytes.len() < 6 || std.bytes.load_u32_le(bytes,0) != 0x00010000 {
+        let frame = if needs_large_png(bytes) { decode_large_png(bytes,caps)? } else { image.decode(bytes,caps)? }
+        if bytes.len() >= 2 && std.bytes.load_u16_be(bytes,0) == 0xffd8 { orient_jpeg(mut frame,bytes) }
+        return (move frame,png_color_space(bytes))
+    }
+    let n = (std.bytes.load_u32_le(bytes,2) >> 16).to_u64()
+    let table = 6+16*n
+    if n == 0 || n > caps.max_chunks || table > bytes.len() { fail image.Error.Malformed }
+    let entries = Vec.with_capacity<IconEntry>(n)
+    for i in 0..n {
+        let at = 6+i*16
+        let offset = std.bytes.load_u32_le(bytes,at+12).to_u64()
+        let end = offset+std.bytes.load_u32_le(bytes,at+8).to_u64()
+        if offset < table || end > bytes.len() || end-offset < 8 { continue }
+        let w = if bytes[at] == 0 { 256u64 } else { bytes[at].to_u64() }
+        let h = if bytes[at+1] == 0 { 256u64 } else { bytes[at+1].to_u64() }
+        entries.push(IconEntry { index:i,offset,end,w,h })
+    }
+    entries.sort_by { a,b =>
+        if a.w*a.h == b.w*b.h { std.Ord.cmp(a.index,b.index) }
+        else { std.Ord.cmp(b.w*b.h,a.w*a.h) }
+    }
+    // Limit repeated attempts on overlapping or invalid directory entries.
+    let budget = 33554432u64
+    for entry in entries {
+        let data = bytes[entry.offset..entry.end]
+        if data.len() > budget { continue }
+        budget -= data.len()
+        if std.bytes.eq(data[0..8],b"\x89PNG\r\n\x1a\n") {
+            let .Ok(frame) = try image.decode(data,image.Caps { max_pixels:entry.w*entry.h }) else { continue }
+            if frame.w.to_u64() == entry.w && frame.h.to_u64() == entry.h {
+                return (move frame,png_color_space(data))
+            }
+        } else if (try icon_bitmap(data,entry.w,entry.h)) is .Ok(frame) {
+            return (move frame,.SRGB)
+        }
+    }
+    fail image.Error.Malformed
+}

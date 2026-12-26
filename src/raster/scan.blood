@@ -150,3 +150,48 @@ priv fn scan_bands(mut row: Vec<f64>, x0: u64, clip: Rect, edges: [Edge], mut hi
         y = cut
     }
 }
+
+// With antialiasing disabled, sample the winding at pixel centers. Keep the
+// paint's own alpha separate from this binary coverage, including on clips.
+priv fn scan_aliased(mut surface: Surface, mut mask: Mask, mut edges: Vec<Edge>, bounds: Rect,
+                     rule: FillRule, capture: bool, color: u32, clear: bool) {
+    edges.sort_by { a, b =>
+        if a.a.y < b.a.y { .Less } else if a.a.y > b.a.y { .Greater } else { .Equal }
+    }
+    let cursor = 0u64
+    let active: Vec<Edge> = []
+    let hits: Vec<Hit> = []
+    for y in bounds.top.to_u64()..bounds.bottom.to_u64() {
+        let sy = y.to_f64()+0.5
+        while cursor < edges.len() && edges[cursor].a.y < sy {
+            active.push(edges[cursor])
+            cursor += 1
+        }
+        hits.clear()
+        let kept = 0u64
+        for i in 0..active.len() {
+            let e = active[i]
+            if e.b.y < sy { continue }
+            active[kept] = e
+            kept += 1
+            let x = edge_x(e,sy)
+            hits.push(Hit { top: x, bottom: x, winding: e.winding })
+        }
+        active.truncate(kept)
+        sort_hits(mut hits)
+        let winding = 0i64
+        let first = 0u64
+        for h in hits {
+            let x = (std.num.clamp(h.top,bounds.left,bounds.right)+0.5).floor().to_u64()
+            if winding != 0 && first < x {
+                if capture {
+                    let base = (y-mask.y0)*(mask.x1-mask.x0)
+                    let run = mask.bytes.slice_mut(base+first-mask.x0,base+x-mask.x0)
+                    for p in mut run { p = 255 }
+                } else { span(mut surface,y,first,x,color,255,clear) }
+            }
+            winding = if rule is .EvenOdd { 1-winding } else { winding+h.winding }
+            first = x
+        }
+    }
+}

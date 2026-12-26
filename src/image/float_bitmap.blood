@@ -1,0 +1,62 @@
+namespace bediz
+
+// A floating canvas snapshot contains associated RGBA16F. Clamp the
+// sample footprint to the selected sprite before filtering each channel.
+priv fn float_texel(bytes: [u8], pixel: u64) -> [f32;4] {
+    let p = [0.0f32;4]
+    for i in 0..4u64 { p[i] = std.f16.from_bits(std.bytes.load_u16_le(bytes,pixel*8+i*2)).to_f32() }
+    p
+}
+
+priv fn float_sample(bytes: [u8], stride: u64, crop: Rect, s: ImageRect, d: ImageRect,
+                     x: f64, y: f64, smooth: bool) -> [f32;4] {
+    let u = std.num.clamp(s.x+(x-d.x)*s.w/d.w,crop.left,crop.right)
+    let v = std.num.clamp(s.y+(y-d.y)*s.h/d.h,crop.top,crop.bottom)
+    if !u.is_finite() || !v.is_finite() { return [0.0f32;4] }
+    if !smooth { return float_texel(bytes,(v.ceil().to_u64()-1)*stride+u.ceil().to_u64()-1) }
+    let left = (u-0.5).floor()
+    let top = (v-0.5).floor()
+    let ix = left.to_u64()
+    let iy = top.to_u64()
+    let fx = (u-0.5-left).to_f32()
+    let fy = (v-0.5-top).to_f32()
+    let i = iy*stride+ix
+    let a = float_texel(bytes,i)
+    if fx == 0.0 && fy == 0.0 { return a }
+    let j = if fy == 0.0 { i } else { i+stride }
+    let dx = if fx == 0.0 { 0u64 } else { 1u64 }
+    let b = float_texel(bytes,i+dx)
+    let c = float_texel(bytes,j)
+    let e = float_texel(bytes,j+dx)
+    for k in 0..4u64 {
+        let first = std.f32.fma(b[k]-a[k],fx,a[k])
+        let last = std.f32.fma(e[k]-c[k],fx,c[k])
+        a[k] = std.f32.fma(last-first,fy,first)
+    }
+    a
+}
+
+pub fn Canvas.draw_float16(mut c: Canvas, bytes: [u8], w: u32, h: u32, from: ImageRect, to: ImageRect)
+                           fails { ImageDataError } {
+    if c.half.len() == 0 || data_length(w,h)?*2 != bytes.len() { fail ImageDataError.InvalidState }
+    draw_half_snapshot(mut c,bytes,w,h,from,to)
+}
+
+priv fn draw_half_snapshot(mut c: Canvas, bytes: [u8], w: u32, h: u32, from: ImageRect, to: ImageRect) {
+    if !valid(from) || !valid(to) { return }
+    let s = normalized(from)
+    let d = normalized(to)
+    let left = std.num.max(0.0,s.x)
+    let top = std.num.max(0.0,s.y)
+    let right = std.num.min(w.to_f64(),s.x+s.w)
+    let bottom = std.num.min(h.to_f64(),s.y+s.h)
+    if left >= right || top >= bottom { return }
+    let crop = Rect { left:left.floor()+0.5,top:top.floor()+0.5,
+                      right:right.ceil()-0.5,bottom:bottom.ceil()-0.5 }
+    let path = Path.new()
+    path.rect(d.x+(left-s.x)*d.w/s.w,d.y+(top-s.y)*d.h/s.h,(right-left)*d.w/s.w,(bottom-top)*d.h/s.h)
+    let smooth = c.state.smooth
+    composite_shaders(mut c,path,.NonZero,.Image,{ x,y,a,_,_ =>
+        scale_pixel(associated_bytes(float_sample(bytes,w.to_u64(),crop,s,d,x,y,smooth)),a)
+    },{ x,y => .Some(float_sample(bytes,w.to_u64(),crop,s,d,x,y,smooth)) })
+}

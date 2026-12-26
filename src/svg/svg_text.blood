@@ -58,8 +58,8 @@ pub fn Font.svg_run(f: Font, text: str, size: f64, style: FontSynthesis = FontSy
     let ids = [std.u64.MAX;128]
     let slots = [0u64;128]
     let bytes = 0u64
-    for code in text.chars() {
-        let .Some((id,x)) = canvas_glyph(mut pen,f,code,scale)? else { continue }
+    loop {
+        let .Some((id,x)) = next_glyph(mut pen,f,text,scale)? else { break }
         let slot = id%128
         let d = if ids[slot] == id { glyphs[slots[slot]].d } else {
             ids[slot] = id

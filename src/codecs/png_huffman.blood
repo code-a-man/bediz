@@ -1,0 +1,100 @@
+namespace bediz
+
+// The literal/length alphabet has 286 entries, six more than the image
+// package's canonical builder. Merge sorted leaves with a queue of parents.
+// If a tree exceeds RFC 1951's 15 bits, halve the counts and keep all leaves.
+priv fn png_literal_codes(freq: [u32]) -> [u32;286] {
+    let leaves = Vec.with_capacity<u32>(286)
+    let parent = [0u32;571]
+    let weights = [0u32;571]
+    let codes = [0u32;286]
+    let shift = 0u32
+    loop {
+        leaves.clear()
+        for i in 0..286u32 {
+            if freq[i] == 0 { continue }
+            weights[i] = 1+((freq[i]-1) >> shift)
+            leaves.push(i)
+        }
+        leaves.sort_by { a,b => std.Ord.cmp(weights[a],weights[b]) }
+        let leaf = 0u64
+        let front = 286u32
+        let next = 286u32
+        for _ in 1..leaves.len() {
+            weights[next] = 0
+            for _ in 0..2u32 {
+                let node = if leaf < leaves.len() && (front == next || weights[leaves[leaf]] <= weights[front]) {
+                    leaf += 1
+                    leaves[leaf-1]
+                } else {
+                    front += 1
+                    front-1
+                }
+                parent[node] = next
+                weights[next] += weights[node]
+            }
+            next += 1
+        }
+        // Reuse weights for depths, starting at the root.
+        weights[next-1] = 0
+        let count = [0u32;16]
+        let longest = 0u32
+        for i in 0..next-1 {
+            let node = next-2-i
+            if node < 286 && freq[node] == 0 { continue }
+            let depth = weights[parent[node]]+1
+            weights[node] = depth
+            if node < 286 {
+                longest = std.num.max(longest,depth)
+                if depth <= 15 { count[depth] += 1 }
+            }
+        }
+        if longest > 15 { shift += 1; continue }
+        let start = 0u32
+        for k in 1..16u32 {
+            let n = count[k]
+            count[k] = start
+            start = (start+n) << 1
+        }
+        for i in 0..286u32 {
+            if freq[i] == 0 { continue }
+            let depth = weights[i]
+            codes[i] = (image.entropy.reverse_code(count[depth],depth) << 4) | depth
+            count[depth] += 1
+        }
+        return codes
+    }
+}
+
+priv fn png_block(mut writer: image.entropy.Writer, tokens: [u32], lit: [u32], dist: [u32], last: bool) {
+    let ll = png_literal_codes(lit)
+    // DEFLATE consumes one bit for a singleton distance tree.
+    let dd = image.entropy.canonical(dist,15)
+    if dd.single is .Some(symbol) { dd.words[symbol] = 1 }
+    let lengths = [0u32;19]
+    for word in ll { lengths[word & 15] += 1 }
+    for i in 0..30u32 { lengths[dd.words[i] & 15] += 1 }
+    let cl = image.entropy.canonical(lengths,7)
+    // Dynamic block with all 286 literal/length, 30 distance and 19
+    // code length slots. Unused slots carry a zero bit length.
+    writer.put(if last { 5u32 } else { 4u32 },3)
+    writer.put(29,5)
+    writer.put(29,5)
+    writer.put(15,4)
+    for index in std.compress.deflate.CL_ORDER { writer.put(cl.words[index] & 15,3) }
+    for word in ll { writer.code(cl.words[word & 15]) }
+    for i in 0..30u32 { writer.code(cl.words[dd.words[i] & 15]) }
+    for token in tokens {
+        let symbol = token & 511
+        if symbol < 256 { writer.code(ll[symbol]); continue }
+        let length = ((token >> 9) & 255)+3
+        let distance = (token >> 17)+1
+        let l = symbol-257
+        let d = png_distance_slot(distance)
+        let lx = length-std.compress.deflate.LENGTH_BASE[l].to_u32()
+        let dx = distance-std.compress.deflate.DIST_BASE[d].to_u32()
+        writer.quad(ll[symbol],(lx << 4) | std.compress.deflate.LENGTH_EXTRA[l].to_u32(),
+                    dd.words[d],(dx << 4) | std.compress.deflate.DIST_EXTRA[d].to_u32())
+    }
+    writer.code(ll[256])
+}
