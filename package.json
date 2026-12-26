@@ -7,14 +7,26 @@
     "build": "pnpm --dir packages/bediz build",
     "test": "npm run test:node",
     "test:node": "pnpm --dir packages/bediz test",
+    "audit:canvas": "node bench/compat/index.mjs",
+    "audit:deep": "node bench/compat/deep/index.mjs",
+    "audit:quality": "node bench/compat/quality.mjs",
     "bench": "node bench/run.mjs",
     "bench:charts": "node bench/chart.mjs",
+    "pack:local": "node packages/pack.mjs --local",
     "pack:release": "pnpm --dir packages/bediz pack:release"
   },
   "exports": {
     ".": {
       "types": "./packages/bediz/dist/index.d.cts",
       "default": "./packages/bediz/dist/index.cjs"
+    },
+    "./node-canvas": {
+      "types": "./packages/bediz/dist/node-canvas.d.cts",
+      "default": "./packages/bediz/dist/node-canvas.cjs"
+    },
+    "./node-canvas.js": {
+      "types": "./packages/bediz/dist/node-canvas.d.cts",
+      "default": "./packages/bediz/dist/node-canvas.cjs"
     }
   },
   "engines": {

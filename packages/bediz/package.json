@@ -1,15 +1,19 @@
 {
   "name": "@code-a-man/bediz",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "license": "MPL-2.0",
-  "engines": { "node": ">=24" },
-  "os": ["darwin", "linux"],
+  "engines": { "node": ">=18" },
+  "os": ["darwin", "linux", "win32"],
   "cpu": ["arm64", "x64"],
   "files": [
     "dist/index.cjs",
+    "dist/node-canvas.cjs",
+    "dist/core.cjs",
     "dist/binding.cjs",
     "dist/worker.cjs",
     "dist/index.d.cts",
+    "dist/node-canvas.d.cts",
+    "dist/core.d.cts",
     "dist/bediz.*.node",
     "src/**/*.ts",
     "vendor/geometry.cjs",
@@ -34,6 +38,14 @@
     ".": {
       "types": "./dist/index.d.cts",
       "default": "./dist/index.cjs"
+    },
+    "./node-canvas": {
+      "types": "./dist/node-canvas.d.cts",
+      "default": "./dist/node-canvas.cjs"
+    },
+    "./node-canvas.js": {
+      "types": "./dist/node-canvas.d.cts",
+      "default": "./dist/node-canvas.cjs"
     }
   },
   "scripts": {
