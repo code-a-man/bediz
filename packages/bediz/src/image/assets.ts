@@ -124,6 +124,7 @@ type ImageState = {
   svg?: SvgSource
   bitmap?: Bitmap
   complete: boolean
+  svgError?: boolean
   broken: boolean
   src: Uint8Array | string | null
   pending?: Promise<void>
@@ -244,10 +245,12 @@ async function decodeSource(image: Image, state: ImageState, source: string | Ui
     const data = typeof source === 'string' ? await imageBytes(source) : source
     if (images.get(image) !== state) return
     if (svgBytes(data)) {
+      state.svgError = true
       const svg = Buffer.from(data)
       const copy = prepareSvg(svg)
       const renderer = getTextRenderer()
       state.svg = { data: copy, renderer, colorSpace: state.colorSpace, ...svgSize(copy, 300, 150, renderer) }
+      state.svgError = false
       image.width = state.width ?? state.svg.width
       image.height = state.height ?? state.svg.height
     } else {
@@ -324,7 +327,10 @@ export class Image {
     const state = images.get(this)
     await state?.pending
     if ((!state?.bitmap && !state?.svg) || state !== images.get(this))
-      throw new DOMException('The source image cannot be decoded.', 'EncodingError')
+      throw new DOMException(
+        state?.svgError ? 'The source SVG cannot be decoded.' : 'The source image cannot be decoded.',
+        'EncodingError',
+      )
   }
 }
 

@@ -63,7 +63,8 @@ export class LottieAnimation {
     const error = 'Failed to load Lottie animation from data'
     let doc: Item
     try {
-      doc = object(JSON.parse(typeof data === 'string' ? data : Buffer.from(data).toString('utf8')))
+      const json = typeof data === 'string' ? data : Buffer.from(data).toString('utf8')
+      doc = object(JSON.parse(json.replace(/^\uFEFF/, '')))
     } catch {
       invalid(error)
     }

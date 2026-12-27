@@ -2,6 +2,7 @@ import { Path2D } from '../canvas/path.js'
 import { color } from '../css/color.js'
 import { job, render } from '../native/binding.js'
 import { defaultFont, type FontStyle, parseFont } from '../text/fonts.js'
+import { measure } from '../text/measure.js'
 import { fontRuns } from '../text/runs.js'
 import {
   type Attrs,
@@ -9,7 +10,6 @@ import {
   type Element,
   expansionGuard,
   gradient,
-  length,
   limit,
   open,
   type PatternSize,
@@ -19,11 +19,16 @@ import {
   shapes,
   visitLimit,
 } from './svg-document.js'
+import { repairSvgMarkup, svgData } from './svg-input.js'
+import { length } from './svg-style.js'
+import type { Variables } from './svg-variables.js'
 
 type Glyph = { x: number; d: string }
 type Positioned = Glyph & { y: number; half: number; rotation?: number }
 function style(a: Attrs, parent: Attrs) {
   const s = { ...parent }
+  if (a['alignment-baseline']) s['alignment-baseline'] = a['alignment-baseline']
+  else delete s['alignment-baseline']
   for (const key of [
     'font-size',
     'font-family',
@@ -33,6 +38,7 @@ function style(a: Attrs, parent: Attrs) {
     'letter-spacing',
     'word-spacing',
     'text-anchor',
+    'dominant-baseline',
     'xml:space',
     'visibility',
     'fill',
@@ -55,6 +61,22 @@ function fontFor(s: Attrs) {
   )
   if (!font) throw Error('Invalid SVG font')
   return font
+}
+
+function baselineShift(name: string, font: FontStyle, runs: ReturnType<typeof fontRuns>) {
+  if (name === 'middle') return (length('1ex', font, 0) ?? font.size / 2) / 2
+  if (
+    !runs.length ||
+    !['central', 'text-before-edge', 'text-after-edge', 'hanging', 'ideographic'].includes(name)
+  )
+    return 0
+  const { data, match } = runs[0]
+  const metrics = measure(data, font.size, 'M', 0, 0, 0, 0, false, match)
+  if (name === 'hanging') return metrics.hangingBaseline
+  if (name === 'ideographic') return metrics.ideographicBaseline
+  if (name === 'text-before-edge') return metrics.fontBoundingBoxAscent
+  if (name === 'text-after-edge') return -metrics.fontBoundingBoxDescent
+  return (metrics.fontBoundingBoxAscent - metrics.fontBoundingBoxDescent) / 2
 }
 
 class TextLine {
@@ -104,12 +126,13 @@ class TextLine {
       length(s['word-spacing'], font, 0) ?? 0,
     ]
     const runs = fontRuns(font, text, false)
+    const shift = baselineShift(s['alignment-baseline'] ?? s['dominant-baseline'], font, runs)
     let total = 0
-    for (const run of runs) total += this.place(run.text, run.data, [...args, run.match.flags], s, out)
+    for (const run of runs) total += this.place(run.text, run.data, [...args, run.match.flags], s, out, shift)
     return total
   }
 
-  place(text: string, data: Buffer, args: number[], s: Attrs, out: (string | Positioned)[]) {
+  place(text: string, data: Buffer, args: number[], s: Attrs, out: (string | Positioned)[], shift: number) {
     const bytes = render(job(1, 1, [{ op: 'svgRun', args, text }], [data], 'svgRun'))
     const run: { glyphs: Glyph[]; width: number } = JSON.parse(bytes.toString())
     let previous = 0
@@ -130,7 +153,7 @@ class TextLine {
       this.y += dy[i] ?? 0
       if (!glyph.d || s.visibility === 'hidden' || s.visibility === 'collapse') continue
       const half = ((run.glyphs[j + 1]?.x ?? run.width) - glyph.x) / 2
-      const placed = { x: this.x, y: this.y, d: glyph.d, half }
+      const placed = { x: this.x, y: this.y + shift, d: glyph.d, half }
       this.chunk.push(placed)
       out.push(placed)
     }
@@ -218,12 +241,20 @@ function instanceTransform(use: Attrs, target: Element, width: number, height: n
   return { transform: transforms.filter(Boolean).join(' '), clip }
 }
 
-export function prepareSvg(data: Buffer) {
+export function prepareSvg(data: Buffer, depth = 0) {
+  if (data.length > limit) throw RangeError()
+  data = repairSvgMarkup(data)
   if (
+    data.includes('style') ||
+    (data.includes('%') && data.includes('opacity')) ||
+    (data.includes('stop-color') && /currentcolor/i.test(data.toString('latin1'))) ||
+    (data.includes('(') &&
+      /\b(?:var|calc|color-mix|hwb|(?:ok)?lab|(?:ok)?lch|color)\(|url\([^()]+\)\s+/i.test(
+        data.toString('latin1'),
+      )) ||
+    data.includes('data:image/svg+xml') ||
     data.includes('<text') ||
     data.includes(':text') ||
-    data.includes('<style') ||
-    data.includes(':style') ||
     data.includes('hsl(') ||
     data.includes('hsla(') ||
     data.includes('HSL(') ||
@@ -233,12 +264,23 @@ export function prepareSvg(data: Buffer) {
     data.includes('<symbol') ||
     data.includes(':symbol')
   )
-    return convert(data, true)
+    return convert(data, true, depth)
   return data
 }
 
-function convert(data: Buffer, raster = false) {
-  const { root, ids, hasUse } = documentTree(data)
+function convert(data: Buffer, raster = false, depth = 0) {
+  // Prepare each embedded image once, before <use> expands references.
+  // Match the native decoder's four-level inline SVG limit.
+  const { root, ids, hasUse, instanceStyle } = documentTree(data, (uri) => {
+    if (depth >= 4) return ''
+    const child = svgData(uri)
+    if (!child) return ''
+    try {
+      return `data:image/svg+xml;base64,${prepareSvg(child, depth + 1).toString('base64')}`
+    } catch {
+      return ''
+    }
+  })
   const blocked = hasUse ? expansionGuard(root, ids) : undefined
   const base = { 'font-family': 'serif', 'font-size': '16' }
   const out: (string | Positioned)[] = []
@@ -248,7 +290,7 @@ function convert(data: Buffer, raster = false) {
   const patternBudget = { left: visitLimit }
   const patternCache = new Map<Element, PatternSize>()
   const visiting = new Set<Element>()
-  const empty = new Set<Element>()
+  const empty = new Map<Element, Variables | undefined>()
   const view = root.attrs.viewBox
     ?.trim()
     .split(/[\s,]+/)
@@ -257,10 +299,13 @@ function convert(data: Buffer, raster = false) {
   const height = view?.[3] || length(root.attrs.height, defaultFont, 150) || 150
   let visits = 0,
     bytes = 0
-  const visit = (el: Element, parent: Attrs, line?: TextLine, copy = false) => {
+  const visit = (el: Element, parent: Attrs, line?: TextLine, scope?: Variables) => {
     if (++visits > visitLimit || visiting.size >= 256) throw RangeError()
-    if (visiting.has(el) || empty.has(el) || blocked?.has(el)) return
-    let { tag, attrs: a } = el
+    if (visiting.has(el) || (empty.has(el) && empty.get(el) === scope) || blocked?.has(el)) return
+    const tag = el.tag
+    const copy = scope !== undefined
+    const { attrs, variables } = instanceStyle(el, scope)
+    let a = attrs
     const text = tag === 'text' || tag === 'tspan' || tag === 'textPath'
     let baseline: string | undefined
     if (tag === 'textPath') {
@@ -275,7 +320,7 @@ function convert(data: Buffer, raster = false) {
       delete a.id
     }
     for (const key of ['fill', 'stroke', 'clip-path', 'mask', 'filter']) {
-      const ref = a[key]?.trim().match(/^url\(\s*(["']?)#([\w.:-]+)\1\s*\)(?:\s+([\w#]+))?$/i)
+      const ref = a[key]?.trim().match(/^url\(\s*(["']?)#([\w.:-]+)\1\s*\)(?:\s+(.+))?$/i)
       if (!ref) continue
       const [, , id, fallback] = ref
       const url = `url(#${id})`
@@ -336,7 +381,7 @@ function convert(data: Buffer, raster = false) {
           out.push(`<g clip-path="url(#${id})">`)
         }
         const start = out.length
-        visit(target, s, line, true)
+        visit(target, s, line, variables)
         if (out.length === start) out.length = under
         else {
           if (instance.clip) out.push('</g>')
@@ -355,7 +400,7 @@ function convert(data: Buffer, raster = false) {
       for (const child of el.children) {
         if (typeof child === 'string') {
           if (line) bytes += line.append(child, s, out)
-        } else if (!resources.has(child.tag) && child.tag !== 'symbol') visit(child, s, line, copy)
+        } else if (!resources.has(child.tag) && child.tag !== 'symbol') visit(child, s, line, variables)
         if (bytes > limit) throw RangeError()
       }
       if (tag === 'text' && line?.space && line.chunk.length) {
@@ -371,7 +416,7 @@ function convert(data: Buffer, raster = false) {
       else out.push(`</${name}>`)
     }
     visiting.delete(el)
-    if (out.length === under && !text && !line) empty.add(el)
+    if (out.length === under && !text && !line) empty.set(el, scope)
     else if (out.length > under) bytes += (out[under] as string).length
   }
   visit(root, base)
@@ -402,7 +447,7 @@ export function convertSVGTextToPath(svg: Buffer | string): Buffer {
   if (typeof svg !== 'string' && !Buffer.isBuffer(svg)) throw TypeError('Expected an SVG string or Buffer')
   try {
     if (svg.length > limit) throw RangeError()
-    return convert(typeof svg === 'string' ? Buffer.from(svg) : svg)
+    return convert(repairSvgMarkup(typeof svg === 'string' ? Buffer.from(svg) : svg))
   } catch {
     throw Error('Convert svg text to path failed')
   }

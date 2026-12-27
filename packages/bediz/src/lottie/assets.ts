@@ -3,6 +3,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { CanvasRenderingContext2D as Context } from '../canvas/context.js'
 import { frame } from '../canvas/frame.js'
 import { Image } from '../image/assets.js'
+import { svgData } from '../image/svg-input.js'
 import { type Face, readFace } from '../text/face.js'
 import { color, type Item, items, num, object, radians, sample, vector } from './properties.js'
 import { type Budget, shapes } from './shapes.js'
@@ -13,9 +14,10 @@ function resource(base: string | undefined, path: unknown, directory: unknown = 
   if (typeof path !== 'string' || !path || typeof directory !== 'string') return
   if (path.startsWith('data:')) {
     const comma = path.indexOf(',')
-    if (comma > 0 && path.slice(0, comma).endsWith(';base64'))
-      return Buffer.from(path.slice(comma + 1), 'base64')
-    return
+    if (comma < 0) return
+    const header = path.slice(0, comma).toLowerCase()
+    if (header.endsWith(';base64')) return Buffer.from(path.slice(comma + 1), 'base64')
+    return svgData(path)
   }
   if (!base || isAbsolute(directory) || isAbsolute(path)) return
   try {

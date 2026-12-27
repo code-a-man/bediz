@@ -309,3 +309,46 @@ test('malformed input, invalid arguments and cyclic compositions fail without pa
   expect(() => a.render(ctx)).toThrow(/too complex/)
   expect(pixel(ctx, 2, 2)).toEqual(clear)
 })
+
+test('embedded SVG layers resolve palette variables in base64 and percent-encoded data URIs', () => {
+  const svg =
+    '<svg width="6" height="6" style="--bg:red; background:var(--bg)"><rect width="2" height="2" fill="blue"/></svg>'
+  for (const p of [
+    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`,
+    `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`,
+  ]) {
+    const ctx = draw(load([{ ty: 2, refId: 'icon' }], { assets: [{ id: 'icon', p }] }))
+    expect(pixel(ctx, 1, 1)).toEqual(blue)
+    expect(pixel(ctx, 4, 4)).toEqual(red)
+  }
+})
+
+test('radial gradient highlights move the focus along the animated angle', () => {
+  const gradient = {
+    ty: 'gf',
+    t: 2,
+    s: k([20, 12]),
+    e: k([30, 12]),
+    h: k(80),
+    a: {
+      a: 1,
+      k: [
+        { t: 5, s: [0] },
+        { t: 15, s: [180] },
+      ],
+    },
+    g: { p: 2, k: k([0, 1, 0, 0, 1, 0, 0, 1]) },
+  }
+  const a = load([{ ty: 4, ip: 5, op: 25, shapes: [{ ...rect, p: k([20, 12]), s: k([40, 24]) }, gradient] }])
+  a.seekFrame(0)
+  expect(pixel(draw(a), 28, 12)[0]).toBeGreaterThan(180)
+  a.seekFrame(10)
+  expect(pixel(draw(a), 12, 12)[0]).toBeGreaterThan(180)
+})
+
+test('a UTF-8 BOM does not hide the Lottie document', () => {
+  const text = `\uFEFF${JSON.stringify({ ...base, layers: [solid] })}`
+  for (const source of [text, Buffer.from(text)]) {
+    expect(pixel(draw(LottieAnimation.loadFromData(source)), 1, 1)).toEqual(red)
+  }
+})

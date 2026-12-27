@@ -38,13 +38,17 @@ priv fn svg_window(buf: [u8], tag: xml.Token, vp: svg.Viewport, w: f64, h: f64) 
     }
 }
 
-priv fn svg_view_clip(vp: svg.Viewport, box: ImageRect, mut layer: svg.Canvas) {
+priv fn svg_view_clip(vp: svg.Viewport, box: ImageRect, clip: bool, background: u32, mut layer: svg.Canvas) {
     let .Some(inv) = vp.root_tf.invert() else { svg.canvas_clear(mut layer,0); return }
     for y in 0..vp.height {
         for x in 0..vp.width {
             let p = inv.apply(x.to_f64()+0.5,y.to_f64()+0.5)
             if p.x < box.x || p.y < box.y || p.x >= box.x+box.w || p.y >= box.y+box.h {
-                std.bytes.store_u32_be_slice(mut layer.pixels,(y*vp.width+x)*4,0)
+                if clip { std.bytes.store_u32_be_slice(mut layer.pixels,(y*vp.width+x)*4,0) }
+            } else if background != 0 {
+                let at = (y*vp.width+x)*4
+                let pixel = std.bytes.load_u32_be(layer.pixels,at)
+                std.bytes.store_u32_be_slice(mut layer.pixels,at,composite(pixel,background,.SourceOver))
             }
         }
     }

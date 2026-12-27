@@ -248,7 +248,8 @@ priv fn svg_range(buf: [u8], plan: SvgClips, upto: u64, vp: svg.Viewport, root: 
             inner.root_tf = svg.tf_mul(local.root_tf,svg.tf_mul(nested,inverse))
             if !inner.root_tf.is_finite() { fail InvalidSvg {} }
             svg_range(buf,plan,i,inner,root,paint_servers,mut layer,mut ctx,mut budget)?
-            if effect_value(buf,tag,"overflow") != "visible" { svg_view_clip(local,window,mut layer) }
+            let clip = effect_value(buf,tag,"overflow") != "visible"
+            if clip || doc.background != 0 { svg_view_clip(local,window,clip,doc.background,mut layer) }
         } else {
             svg_range(buf,plan,i,vp,root,paint_servers,mut layer,mut ctx,mut budget)?
         }

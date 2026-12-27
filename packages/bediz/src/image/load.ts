@@ -55,8 +55,24 @@ export function resolveSource(source: ImageSource, options: LoadImageOptions) {
   throw new TypeError('unsupported image source')
 }
 
+function inlineSvg(source: string) {
+  let text = source.trimStart()
+  if (!text.startsWith('<')) return false
+  if (text.startsWith('<?xml')) {
+    const end = text.indexOf('?>')
+    if (end < 0) return false
+    text = text.slice(end + 2).trimStart()
+  }
+  while (text.startsWith('<!--')) {
+    const end = text.indexOf('-->', 4)
+    if (end < 0) return false
+    text = text.slice(end + 3).trimStart()
+  }
+  return /^<svg\b/i.test(text)
+}
+
 export async function imageBytes(source: string) {
-  if (/^\s*<svg\b/i.test(source)) return Buffer.from(source)
+  if (inlineSvg(source)) return Buffer.from(source)
   if (/^\s*https?:/i.test(source)) return download(new URL(source), {})
   let start = 0
   while (source.charCodeAt(start) <= 0x20) start++

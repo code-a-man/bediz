@@ -38,6 +38,7 @@ priv fn svg_fill_path(e: SvgEvent, vp: svg.Viewport) -> Path fails { InvalidSvg 
 
 priv struct SvgPaintState {
     transform: svg.Transform
+    color: str = "black"
     fill: str = "black"
     stroke: str = "none"
     width: f64 = 1.0
@@ -51,10 +52,21 @@ priv struct SvgPaintState {
     rule: str = "nonzero"
 }
 
+priv fn paint_color(value: str, ink: str) -> u32 fails { InvalidSvg } {
+    if value.len() == 12 && std.text.ascii_lower_str(value) == "currentcolor" { return shape_color(ink)? }
+    shape_color(value)?
+}
+
 priv fn paint_state(parent: SvgPaintState, e: SvgEvent, vp: svg.Viewport) -> SvgPaintState fails { InvalidSvg } {
     let dash = std.text.trim(field(e,"stroke-dasharray",parent.dash))
     if dash.len() > 16384 { fail InvalidSvg {} }
+    let color = std.text.trim(field(e,"color",parent.color))
+    if color.len() > 4096 { fail InvalidSvg {} }
+    if color == "inherit" || (color.len() == 12 && std.text.ascii_lower_str(color) == "currentcolor") {
+        color = parent.color.clone()
+    }
     SvgPaintState {
+        color: move color,
         transform: svg.tf_mul(parent.transform,paint_transform(e,"transform")),
         fill: std.text.trim(field(e,"fill",parent.fill)), stroke: std.text.trim(field(e,"stroke",parent.stroke)),
         width: ramp_number(e,"stroke-width",parent.width)?,

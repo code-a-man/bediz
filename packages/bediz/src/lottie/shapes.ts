@@ -18,10 +18,21 @@ import {
 function gradient(ctx: Context, style: Item, time: number) {
   const [x, y] = vector(style.s, time)
   const [u, v] = vector(style.e, time)
-  const paint =
-    style.t === 2
-      ? ctx.createRadialGradient(x, y, 0, x, y, Math.hypot(u - x, v - y))
-      : ctx.createLinearGradient(x, y, u, v)
+  let paint: ReturnType<Context['createRadialGradient']>
+  if (style.t === 2) {
+    const radius = Math.hypot(u - x, v - y)
+    const angle = Math.atan2(v - y, u - x) + scalar(style.a, time) * radians
+    // The highlight is a signed percentage along the rotated radius.
+    const offset = radius * Math.max(-0.99, Math.min(0.99, scalar(style.h, time) / 100))
+    paint = ctx.createRadialGradient(
+      x + offset * Math.cos(angle),
+      y + offset * Math.sin(angle),
+      0,
+      x,
+      y,
+      radius,
+    )
+  } else paint = ctx.createLinearGradient(x, y, u, v)
   const g = object(style.g)
   const data = vector(g.k, time)
   const n = Math.min(Math.floor(num(g.p)), Math.floor(data.length / 4)) * 4
