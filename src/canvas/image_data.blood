@@ -189,6 +189,18 @@ pub fn Canvas.into_readback_le(move c: Canvas) -> Vec<u32> {
     let i = 0u64
     while i+8 <= pixels.len() {
         let (a,b) = rgba8(pixels,i,.Canvas)
+        // Transparent black needs no byte swap. Skip the rest of a blank
+        // span without dirtying its pages or inspecting each pixel.
+        if ((a | b) != 0u32).bitmask() == 0 {
+            i += 8
+            while i+32 <= pixels.len() {
+                let lo = std.simd.u32x8.load_slice(pixels,i) | std.simd.u32x8.load_slice(pixels,i+8)
+                let hi = std.simd.u32x8.load_slice(pixels,i+16) | std.simd.u32x8.load_slice(pixels,i+24)
+                if ((lo | hi) != 0u32).bitmask() != 0 { break }
+                i += 32
+            }
+            continue
+        }
         let bytes = [0u8;32]
         store_rgba(a,mut bytes,0)
         store_rgba(b,mut bytes,16)

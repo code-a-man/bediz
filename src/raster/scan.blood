@@ -195,3 +195,46 @@ priv fn scan_aliased(mut surface: Surface, mut mask: Mask, mut edges: Vec<Edge>,
         }
     }
 }
+
+// A gap in x separates two scans only if the winding is zero throughout
+// the row. Match starts and ends at each interior y, including horizontal
+// steps where the matching endpoint may be on the far side of the gap.
+priv fn scan_groups(mut row: Vec<f64>, x0: u64, clip: Rect, mut edges: Vec<Edge>, mut hits: Vec<Hit>,
+                    rule: FillRule, top: f64, end: f64) {
+    edges.sort_by { a,b =>
+        let x = std.num.min(a.a.x,a.b.x)
+        let y = std.num.min(b.a.x,b.b.x)
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let events = [0.0f64;64]
+    let pending = 0u64
+    let winding = 0i64
+    let start = 0u64
+    let right = clip.left
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if i > start && pending == 0 && winding == 0 && std.num.min(e.a.x,e.b.x) >= right {
+            scan(mut row,x0,clip,edges.view_of()[start..i],mut hits,rule,top,end)
+            start = i
+        }
+        right = std.num.max(right,std.num.max(e.a.x,e.b.x))
+        if e.a.y <= top { winding += e.winding }
+        // Interior y values are positive. The sign encodes the winding change.
+        for event in [e.a.y*e.winding.to_f64(),-e.b.y*e.winding.to_f64()] {
+            if event.abs() <= top || event.abs() >= end { continue }
+            let j = 0u64
+            while j < pending && events[j] != -event { j += 1 }
+            if j < pending {
+                pending -= 1
+                events[j] = events[pending]
+            } else {
+                events[pending] = event
+                pending += 1
+            }
+        }
+        // Leave space for both endpoints. If the scratch space fills up,
+        // scan the remaining edges together without discarding any of them.
+        if pending+2 > events.len() { break }
+    }
+    scan(mut row,x0,clip,edges.view_of()[start..edges.len()],mut hits,rule,top,end)
+}

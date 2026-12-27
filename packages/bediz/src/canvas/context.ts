@@ -690,7 +690,7 @@ export class CanvasRenderingContext2D extends PathCommands {
       throw new DOMException(`${getPrefix}The source ${!width ? 'width' : 'height'} is 0.`, 'IndexSizeError')
     checkPixelFormat(options.pixelFormat, getPrefix)
     const f = this.#f
-    if (f.empty) return makePixels(width, height, options)
+    if (f.empty || !f.commands.length) return makePixels(width, height, options)
     if (f.colorType === 'float16') {
       const size = options.pixelFormat === 'rgba-float32' ? 4 : options.pixelFormat === 'rgba-float16' ? 2 : 1
       args.push(Number(options.colorSpace !== f.space), size)

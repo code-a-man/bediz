@@ -157,3 +157,15 @@ test "consuming canvas readback preserves every alpha, short tails and opaque st
         }
     }
 }
+
+test "readback skips transparent spans without losing sparse pixels near SIMD boundaries" {
+    for n in [32u32,39,40,41,72,97,137] {
+        let c = Canvas.new(n,1)?
+        for i in [8u64,31,32,39,40,71,72,96,136] {
+            if i < n.to_u64() { c.surface.pixels[i] = premul(0x69b5f2aa,255) }
+        }
+        let expected = c.get_image_data(0,0,n.to_i32(),1)?
+        let words = c.into_readback_le()
+        for i in 0..words.len() { assert words[i] == std.bytes.load_u32_le(expected.data,i*4) }
+    }
+}

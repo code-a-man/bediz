@@ -1,8 +1,10 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type AvifConfig, ChromaSubsampling, createCanvas, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
+import { nativeTarget } from '../src/native/target.js'
 
 function patternCanvas() {
   const c = createCanvas(32, 32)
@@ -550,4 +552,44 @@ test.each([
     const edge = createCanvas(Math.min(width, limit), Math.min(height, limit))
     expect(Buffer.from(await blob.arrayBuffer())).toEqual(edge.encodeSync(format, 100))
   }
+})
+
+test('queued PNG and worker encodes preserve call order and independent snapshots', async () => {
+  const canvas = patternCanvas()
+  const ctx = canvas.getContext('2d')
+  const completed: number[] = []
+  const pending = (['png', 'jpeg', 'png'] as const).map((format, i) => {
+    ctx.fillStyle = ['#fa2310', '#40de93', '#a617dc'][i]
+    ctx.fillRect(i, 1, 8, 9)
+    const expected = format === 'png' ? canvas.encodeSync('png') : canvas.encodeSync('jpeg')
+    const job = format === 'png' ? canvas.encode('png') : canvas.encode('jpeg')
+    return job.then((bytes) => {
+      completed.push(i)
+      expect(bytes.equals(expected)).toBe(true)
+    })
+  })
+  canvas.width = 1
+  await Promise.all(pending)
+  expect(completed).toEqual([0, 1, 2])
+})
+
+test('native PNG work owns its inputs and drops invalid requests without poisoning the next job', async () => {
+  const binding = createRequire(import.meta.url)(`../dist/bediz.${nativeTarget()}.node`)
+  const commands = Buffer.from(
+    JSON.stringify({
+      w: 64,
+      h: 32,
+      format: 'png',
+      level: 6,
+      filters: 248,
+      commands: [{ op: 'putImageData', args: [0, 64, 32, 0, 0, 0, 0, 64, 32], text: '' }],
+    }),
+  )
+  const pixels = Buffer.alloc(64 * 32 * 4, 255)
+  const expected = binding.render(commands, [pixels]) as Buffer
+  await expect(binding.encodePng(commands, [])).rejects.toThrow()
+  const pending = binding.encodePng(commands, [pixels])
+  commands.fill(0)
+  structuredClone(pixels, { transfer: [pixels.buffer] })
+  expect((await pending).equals(expected)).toBe(true)
 })

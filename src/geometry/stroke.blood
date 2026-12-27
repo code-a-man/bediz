@@ -43,10 +43,7 @@ priv fn join_at(mut path: Path, at: Point, prev: Point, next: Point, style: Stro
     let r = style.width*0.5
     let cross = prev.x*next.y-prev.y*next.x
     let dot = prev.x*next.x+prev.y*next.y
-    if cross == 0.0 {
-        if dot < 0.0 && style.join == .Round { disk(mut path, at, r) }
-        return
-    }
+    if cross == 0.0 { return }
     let a = if cross > 0.0 { normal(prev) } else { normal(next) }
     let b = if cross > 0.0 { normal(next) } else { normal(prev) }
     let side = if cross > 0.0 { -r } else { r }
@@ -54,11 +51,7 @@ priv fn join_at(mut path: Path, at: Point, prev: Point, next: Point, style: Stro
     let last = offset(at, b, side)
     path.move_to(at.x, at.y)
     path.line_to(first.x, first.y)
-    if style.join == .Round {
-        let start = (a.y*side).atan2(a.x*side)
-        let sweep = cross.abs().atan2(dot)
-        append_arc(mut path, at.x, at.y, r, start, start+sweep, false)
-    } else if style.join == .Miter && 1.0+dot > 0.0 && 2.0 <= style.miter_limit*style.miter_limit*(1.0+dot) {
+    if style.join == .Miter && 1.0+dot > 0.0 && 2.0 <= style.miter_limit*style.miter_limit*(1.0+dot) {
         let tip = offset(at, Point { x: a.x+b.x, y: a.y+b.y }, side/(1.0+dot))
         path.line_to(tip.x, tip.y)
     }
@@ -215,49 +208,29 @@ priv fn outline(mut path: Path, mut pts: Vec<Point>, closed: bool, style: Stroke
         if style.cap == .Square { path.rect(pts[0].x-r, pts[0].y-r, style.width, style.width) }
         return
     }
-    if style.join == .Miter && (if closed { n >= 3 || (grid && n == 2) } else { style.cap != .Round }) {
+    // Keep the two sides of a closed stroke connected. Independent
+    // boxes and join sectors introduce crossings at every flattened vertex.
+    if closed && (grid || style.join != .Miter || n == 2) {
+        let ring = Vec.with_capacity<Point>(n+2)
+        ring.push(pts[n-1])
+        for i in 0..n { ring.push(pts[i]) }
+        ring.push(pts[0])
+        for reverse in [false,true] { stroke_side(mut path,ring.view_of(),reverse,style,grid,true) }
+        return
+    }
+    if style.join == .Miter && (closed || style.cap != .Round) {
         // Keep inner joins through their pivot until after edge snapping.
-        // Intersecting the offsets first changes both endpoints on the grid.
         if grid {
-            if closed {
-                let ring = Vec.with_capacity<Point>(n+2)
-                ring.push(pts[n-1])
-                for i in 0..n { ring.push(pts[i]) }
-                ring.push(pts[0])
-                for reverse in [false,true] { stroke_side(mut path,ring.view_of(),reverse,style,true,true) }
-            } else {
-                for reverse in [false,true] { stroke_side(mut path,pts.view_of()[0..n],reverse,style,true) }
-                path.close()
-            }
+            for reverse in [false,true] { stroke_side(mut path,pts.view_of()[0..n],reverse,style,true) }
+            path.close()
             return
         }
         miter_strip(mut path, pts.view_of()[0..n], closed, style)
         return
     }
-    if !closed {
-        stroke_side(mut path,pts.view_of()[0..n],false,style)
-        stroke_side(mut path,pts.view_of()[0..n],true,style)
-        path.close()
-        return
-    }
-    let prev = direction(pts[n-1], pts[0])
-    for i in 0..n {
-        let a = pts[i]
-        let b = pts[(i+1)%n]
-        let tangent = direction(a, b)
-        let v = normal(tangent)
-        join_at(mut path, a, prev, tangent, style)
-        let p0 = offset(a, v, -r)
-        let p1 = offset(b, v, -r)
-        let p2 = offset(b, v, r)
-        let p3 = offset(a, v, r)
-        path.move_to(p0.x, p0.y)
-        path.line_to(p1.x, p1.y)
-        path.line_to(p2.x, p2.y)
-        path.line_to(p3.x, p3.y)
-        path.close()
-        prev = tangent
-    }
+    stroke_side(mut path,pts.view_of()[0..n],false,style)
+    stroke_side(mut path,pts.view_of()[0..n],true,style)
+    path.close()
 }
 
 pub fn Canvas.stroke_path(mut c: Canvas, path: Path, color: u32, style: Stroke) {
@@ -297,12 +270,8 @@ priv fn stroke_shape(mut c: Canvas, path: Path, paint: Paint, style: Stroke) {
             }
         }
     }
-    let browser = c.browser_coverage
-    let grid = browser && paint.shader is .Solid(_)
-    let stroke = stroke_outline(path,style,flatness(c.state.matrix),grid)
-    c.browser_coverage = grid
+    let stroke = stroke_outline(path,style,flatness(c.state.matrix),c.browser_coverage)
     c.fill_paint(stroke, paint, .NonZero)
-    c.browser_coverage = browser
 }
 
 priv fn stroke_outline(path: Path, style: Stroke, tolerance: f64, grid: bool = false) -> Path {

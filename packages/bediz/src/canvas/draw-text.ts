@@ -1,3 +1,4 @@
+import { markFill } from '../native/binding.js'
 import { canvasRuns } from '../text/emoji.js'
 import { fontCandidates, resolveFont } from '../text/fonts.js'
 import { alignment, baselines, measure, measureRuns, type TextMetrics } from '../text/measure.js'
@@ -140,6 +141,7 @@ function record(
     f.font = data
     f.fontAxes = axes
   }
+  const start = f.commands.length
   f.add(
     op,
     [
@@ -156,4 +158,25 @@ function record(
     ],
     value,
   )
+  const s = f.state
+  const cmd = f.commands[start]
+  if (
+    op === 'strokeText' &&
+    cmd?.op === op &&
+    cmd.args.length === 16 &&
+    (cmd.args[15] & 255) === 255 &&
+    !axes &&
+    !features &&
+    value.length <= 256 &&
+    f.alpha &&
+    f.colorType === 'unorm8' &&
+    f.space === 'srgb' &&
+    s.antialias !== 'none' &&
+    !s.clipped &&
+    !s.shadowColor &&
+    s.filter === 'none' &&
+    s.globalAlpha === 1 &&
+    s.globalCompositeOperation === 'source-over'
+  )
+    markFill(f.commands, start, s.matrix, data)
 }

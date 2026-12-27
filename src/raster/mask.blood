@@ -4,6 +4,7 @@ namespace bediz
 priv struct Mask {
     x0: u64 = 0, y0: u64 = 0, x1: u64 = 0, y1: u64 = 0
     tie: bool = false, grid_blend: bool = false
+    pairs: Vec<u8> = []
     bytes: Vec<u8>
 }
 
@@ -150,6 +151,32 @@ priv fn pack_rows(mask: Mask, mut bytes: Vec<u8>) -> bool {
     true
 }
 
+// Cache the coverage of a solid glyph outline, never the destination pixels.
+// Two-pixel ramps have a distinct blend rule. Keep one bit per sample so a
+// later draw over a different background is identical to a fresh stroke.
+pub fn Canvas.record_text_stroke(mut c: Canvas, path: Path, color: u32, style: Stroke) -> Vec<u8> {
+    let m = c.state.matrix
+    if !cacheable_fill(c) || !c.browser_coverage || c.opaque || color&255 != 255 ||
+        determinant(m) == 0.0 || !style.width.is_finite() || style.width <= 0.0 {
+        c.stroke_path(path,color,style)
+        return []
+    }
+    let outline = stroke_outline(path,style,flatness(m),true)
+    let mask = Mask { bytes: [] }
+    if !grid_polygon_at(mut c.surface,outline,color,.NonZero,true,mut mask,m,c.state.clip,true,true) ||
+        mask.bytes.len() == 0 || !mask.grid_blend {
+        c.fill_path(outline,color,.NonZero)
+        return []
+    }
+    let bytes = Vec.with_capacity<u8>(16+mask.bytes.len()+mask.pairs.len())
+    for v in [mask.x0,mask.y0,mask.x1,mask.y1] { bytes.push_u32_be(v.to_u32()) }
+    bytes[0] |= 32
+    bytes.append_copy(mask.bytes)
+    bytes.append_copy(mask.pairs)
+    let _ = c.replay_fill(bytes.view_of(),color)
+    move bytes
+}
+
 // A host may retain this A8 plane for the identical path, transform,
 // dimensions and fill rule. It contains neither paint nor destination pixels.
 pub fn Canvas.record_fill(mut c: Canvas, path: Path, color: u32, rule: FillRule) -> Vec<u8> {
@@ -177,14 +204,34 @@ pub fn Canvas.record_fill(mut c: Canvas, path: Path, color: u32, rule: FillRule)
 }
 
 pub fn Canvas.replay_fill(mut c: Canvas, b: [u8], color: u32) -> bool {
-    if b.len() <= 16 || b.len() > 131072+16 || !cacheable_fill(c) { return false }
-    let x = (std.bytes.load_u32_be(b,0)&0x3fffffff).to_u64()
+    if b.len() <= 16 || b.len() > 147456+16 || !cacheable_fill(c) { return false }
+    let x = (std.bytes.load_u32_be(b,0)&0x1fffffff).to_u64()
     let y = std.bytes.load_u32_be(b,4).to_u64()
     let right = std.bytes.load_u32_be(b,8).to_u64()
     let bottom = std.bytes.load_u32_be(b,12).to_u64()
     let w = c.surface.width.to_u64()
     if right <= x || bottom <= y || right > w || bottom > c.surface.height.to_u64() ||
         (right-x)*(bottom-y) > 131072 { return false }
+    if b[0]&32 != 0 {
+        let size = (right-x)*(bottom-y)
+        if b[0] != 32 || b.len() != 16+size+(size+7)/8 || color&255 != 255 { return false }
+        let pixels = c.surface.pixels.view_of_mut()
+        let i = 0u64
+        for j in y..bottom {
+            for k in j*w+x..j*w+right {
+                let a = b[16+i].to_u32()
+                if a == 255 { pixels[k] = color }
+                else if a != 0 {
+                    if b[16+size+i/8] & (1u8 << (i%8).to_u8()) != 0 {
+                        let factor = a+(a >> 7)
+                        pixels[k] = grid_scale(pixels[k],256-factor,grid_lanes(color)*factor.to_u64())
+                    } else { pixels[k] = grid_over(pixels[k],color,a) }
+                }
+                i += 1
+            }
+        }
+        return true
+    }
     if b[0] >= 128 { return replay_rows(mut c.surface, b, x, y, right-x, bottom-y, color) }
     if (right-x)*(bottom-y) != b.len()-16 { return false }
     let pixels = c.surface.pixels.view_of_mut()

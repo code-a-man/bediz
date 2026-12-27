@@ -9,10 +9,15 @@ priv fn image_data(input: Inputs, a: [f64]) -> bediz.ImageData needs { Node } fa
     bediz.ImageData.from_rgba(a[1].to_u32(), a[2].to_u32(), move data)?
 }
 
-priv fn rgba_address(input: Inputs, a: [f64]) -> u64 needs { Node } fails { Invalid } {
+priv fn rgba_region(input: Inputs, a: [f64]) -> (u64,u64) needs { Node } fails { Invalid } {
+    if input.snapshot != 0 { return snapshot_region(input,a[0].to_u32(),image.MAX_RASTER_PIXELS*4)? }
     let v = 0u64
     if Node.element(input.env,input.resources,input.base+a[0].to_u32(),mut v) != 0 { fail Invalid {} }
-    let (addr,n) = buffer_info(input.env,Handle { raw: v },image.MAX_RASTER_PIXELS*4)?
+    buffer_info(input.env,Handle { raw: v },image.MAX_RASTER_PIXELS*4)?
+}
+
+priv fn rgba_address(input: Inputs, a: [f64]) -> u64 needs { Node } fails { Invalid } {
+    let (addr,n) = rgba_region(input,a)?
     let w = a[1].to_u32()
     let h = a[2].to_u32()
     if n%4 != 0 || w.to_u64()*h.to_u64() != n/4 { fail Invalid {} }

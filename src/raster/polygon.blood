@@ -80,7 +80,7 @@ priv fn order_grid(mut active: Vec<GridEdge>, y: i64) {
     let moved = 0u64
     for i in 1..active.len() {
         if !grid_before(active[i],active[i-1],y) { continue }
-        if moved >= active.len() {
+        if moved >= 4*active.len() {
             active.sort_by { a,b =>
                 if grid_before(a,b,y) { .Less } else if grid_before(b,a,y) { .Greater } else { .Equal }
             }
@@ -213,7 +213,7 @@ priv fn grid_polygon(mut c: Canvas, path: Path, color: u32, rule: FillRule, capt
 }
 
 priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: FillRule, capture: bool,
-                        mut mask: Mask, matrix: Matrix, clip: Rect) -> bool {
+                        mut mask: Mask, matrix: Matrix, clip: Rect, limit_mask: bool = true, keep_pairs: bool = false) -> bool {
     if clip.left >= clip.right || clip.top >= clip.bottom ||
         clip.left.floor() != clip.left || clip.top.floor() != clip.top ||
         clip.right.floor() != clip.right || clip.bottom.floor() != clip.bottom { return false }
@@ -293,8 +293,10 @@ priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: Fill
                     .Arc { center,rx,ry,rotation,start,sweep } => {
                         conic = true
                         let svg = part.curves[curve].svg_arc
-                        if !svg && sweep.abs() > std.f64.PI*0.5 { return false }
-                        let count = std.num.clamp((sweep.abs()/(2.0*std.f64.PI/3.0)).ceil().to_u64(),1u64,3u64)
+                        // Round caps and obtuse joins need two quadrants on the grid.
+                        if !svg && sweep.abs() > std.f64.PI { return false }
+                        let sector = if svg { 2.0*std.f64.PI/3.0 } else { std.f64.PI*0.5 }
+                        let count = std.num.clamp((sweep.abs()/sector).ceil().to_u64(),1u64,3u64)
                         let step = sweep/count.to_f64()
                         let (sin,cos) = rotation.sin_cos()
                         let w = (step*0.5).cos()
@@ -336,10 +338,11 @@ priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: Fill
                 bottom = box[3]
                 curve += 1
             } else if !same(a,b) {
-                for p in [a,b] {
-                    if p.x < clip.left || p.x > clip.right || p.y < clip.top || p.y > clip.bottom { return false }
-                }
-                grid_edge(mut edges,a,b)
+                if a.x < clip.left || a.x > clip.right || a.y < clip.top || a.y > clip.bottom ||
+                    b.x < clip.left || b.x > clip.right || b.y < clip.top || b.y > clip.bottom {
+                    // A midpoint control clips the line with the same boundary winding as a curve.
+                    if !quad_strip(mut edges,a,midpoint(a,b),b,!convex,clip) { return false }
+                } else { grid_edge(mut edges,a,b) }
             }
             a = b
         }
@@ -354,8 +357,9 @@ priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: Fill
     if convex && (conic || !contained) { smooth_grid_joins(mut edges) }
     let bounds = Rect { left,top,right,bottom }
     if capture {
-        if (right.ceil()-left.floor())*(bottom.ceil()-top.floor()) > 131072.0 { return true }
+        if limit_mask && (right.ceil()-left.floor())*(bottom.ceil()-top.floor()) > 131072.0 { return true }
         mask = new_mask(bounds,false)
+        if keep_pairs { mask.pairs = Vec.filled<u8>((mask.bytes.len()+7)/8,0) }
     }
     grid_sweep(mut surface,mut mask,mut edges,bounds,color,rule,convex,false,!horizontal_clip)
     true

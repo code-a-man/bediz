@@ -2,7 +2,7 @@ Package {
     name: "addon"
     deps: [Dep { name: "bediz" }, Dep { name: "image", source: .Blood }]
     ffi: Ffi {
-        symbols: ["napi_*", "bediz_render", "bediz_drop_encoder", "bediz_system_*", "bediz_emoji", "bediz_platform_layout", "bediz_bidi_order", "memcpy", "memmove",
+        symbols: ["napi_*", "bediz_render", "bediz_png_*", "bediz_drop_encoder", "bediz_system_*", "bediz_emoji", "bediz_platform_layout", "bediz_bidi_order", "memcpy", "memmove",
                   "bediz_avif_*", "avifFree", "bediz_icc", "bediz_yuv", "bediz_cicp", "bediz_rgba_to_yuv"]
     }
 }

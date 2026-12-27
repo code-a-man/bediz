@@ -161,6 +161,9 @@ priv fn coverage_row(mut surface: Surface, mut mask: Mask, mut row: Vec<u16>, or
             let base = (y.to_u64()-mask.y0)*row.len()
             let run = mask.bytes.slice_mut(base+first,base+i)
             for pixel in mut run { pixel = alpha.to_u8() }
+            if interpolate && sample&512 != 0 && mask.pairs.len() != 0 {
+                for j in base+first..base+i { mask.pairs[j/8] |= 1u8 << (j%8).to_u8() }
+            }
         } else if alpha == 255 && color&255 == 255 {
             let base = y.to_u64()*surface.width.to_u64()+origin.to_u64()
             let run = surface.pixels.slice_mut(base+first,base+i)

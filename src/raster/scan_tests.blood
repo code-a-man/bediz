@@ -375,3 +375,49 @@ test "aliased coverage preserves paint alpha, holes, saved state and cache isola
     assert c.pixel(8,8) == 0x123456ff
     for pixel in c.surface.pixels { assert pixel == 0 || pixel == 0x123456ff }
 }
+
+test "dense rows preserve winding across gaps, crossings and partial edges" {
+    let p = Path.new()
+    for i in 0..20u64 {
+        let x = i.to_f64()*12.0
+        p.rect(x,0.25,10.0,2.5)
+        p.rect(x+2.0,0.5,6.0,2.0)
+        p.move_to(x,0.125)
+        p.line_to(x+9.0,2.875)
+        p.line_to(x,2.875)
+        p.line_to(x+9.0,0.125)
+        p.close()
+    }
+    for rule in [FillRule.NonZero, FillRule.EvenOdd] {
+        let c = Canvas.new(240,3)?
+        c.clip_rect(0.25,0.0625,238.5,2.875)
+        c.fill_path(p,0xffffffff,rule)
+        let edges: Vec<Edge> = []
+        for part in p.contours {
+            let a = part.points[part.points.len()-1]
+            for b in part.points {
+                if a.y < b.y { edges.push(Edge { a,b,winding: 1 }) }
+                if a.y > b.y { edges.push(Edge { a: b,b: a,winding: -1 }) }
+                a = b
+            }
+        }
+        let hits: Vec<Hit> = []
+        for y in 0..3u64 {
+            let row = Vec.filled<f64>(240,0.0)
+            scan(mut row,0,c.state.clip,edges.view_of(),mut hits,rule,y.to_f64(),(y+1).to_f64())
+            for x in 0..240u64 {
+                assert (c.pixel(x.to_i64(),y.to_i64())&255) == weight(row[x])
+            }
+        }
+    }
+}
+
+test "large gradient layers use the full coverage plane beyond the cache limit" {
+    let c = Canvas.new(800,240,0,false,.Browser)?
+    let path = Path.from_svg("M-4 8H780Q810 20 780 230H-4Z M100 80H200V160H100Z")
+    let mask = Mask { bytes: [] }
+    raster(mut c,path,.EvenOdd,Matrix {},.ClippedMask,mut mask)
+    assert mask.grid_blend && mask.bytes.len() > 131072
+    assert coverage(mask,0,16) == 255 && coverage(mask,120,90) == 0
+    assert coverage(mask,790,220) == 0
+}

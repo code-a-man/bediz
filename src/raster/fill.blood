@@ -30,6 +30,11 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
     if c.state.antialias && c.browser_coverage && !clear && !collect && !(target is .Glyph) && !(target is .LayerMask { bounds: _ }) &&
         grid_ellipse(mut c,path,m,target,false,mut mask) { return }
     let clip = if target is .LayerMask { bounds } { bounds } else if clipped { c.state.clip } else { full_rect(c) }
+    // Compound strokes use the same coverage for gradients and effect layers
+    // as for solid ink. These masks are consumed immediately, not cached.
+    if c.browser_coverage && c.state.antialias && !clear && c.planes.len() == 0 && path.contours.len() > 1 &&
+        (target is .ClippedMask || target is .LayerMask { bounds: _ } || (!capture && casts_shadow(c))) &&
+        grid_polygon_at(mut c.surface,path,color,rule,capture,mut mask,m,clip,false) { return }
     let left = clip.right
     let right = clip.left
     let top = clip.bottom
@@ -149,6 +154,18 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
                 while cursor < edges.len() && edges[cursor].a.y <= at {
                     if edges[cursor].b.y > at { active.push(edges[cursor]) }
                     cursor += 1
+                }
+                // Localize crossings in dense rows. Keep the incremental sweep
+                // for very large bursts and for glyph band recording.
+                if at == y0 && !record && active.len() >= 32 && active.len() <= 512 &&
+                    (cursor+512 >= edges.len() || edges[cursor+512].a.y >= y1) {
+                    while cursor < edges.len() && edges[cursor].a.y < y1 {
+                        active.push(edges[cursor])
+                        cursor += 1
+                    }
+                    scan_groups(mut row,x0,bounds,mut active,mut hits,rule,y0,y1)
+                    pending = true
+                    break
                 }
                 let event = if cursor < edges.len() { std.num.min(bottom, edges[cursor].a.y) } else { bottom }
                 let until = std.num.min(y1,event)
