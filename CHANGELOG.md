@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.3 (unreleased)
+
+### Rendering and performance
+
+- Async PNG exports now run on Node’s thread pool, avoiding JavaScript worker startup on the first export. Streaming exports still use the worker.
+- Reuse coverage for repeated solid text strokes and retain glyph masks across pixel reads. Full-frame RGBA reads skip transparent spans.
+- Reduced work for round and bevel joins, dense paths, clipped gradients and large coverage masks.
+
+### SVG and Lottie
+
+- Fixed SVG palette variables, viewport backgrounds, inherited gradient colors, font selection and text baselines. Embedded SVG images resolve their own palettes.
+- Fixed radial gradient highlights and embedded SVG assets in Lottie animations. Lottie JSON now accepts a UTF-8 byte order mark.
+
 ## 0.0.2
 
 ### Rendering and encoding

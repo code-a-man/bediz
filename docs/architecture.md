@@ -31,13 +31,13 @@ A raster frame permits up to 67,108,864 pixels (256 MiB in RGBA8), one million c
 
 Reading pixels can require replaying the frame. A complete pixel replacement discards prior paints while retaining the state and current path. Drawing from another canvas can reuse a private snapshot until that source changes.
 
-`encodeSync` renders on the caller. `encode` submits a snapshot to a [worker](../packages/bediz/src/worker.ts) with a FIFO queue per JavaScript isolate. The worker transfers the result buffer back. A burst of concurrent calls can retain multiple inputs. Bound application concurrency for large images.
+`encodeSync` renders on the caller. `encode` queues snapshots in call order within each JavaScript isolate. [PNG jobs](../bindings/node/async_png.blood) use the Node.js thread pool and read private copies of the input buffers. The isolate retains one idle PNG encoder for reuse. Other formats run on a [worker](../packages/bediz/src/worker.ts) that transfers the result buffer back. A burst of concurrent calls can retain multiple inputs. Bound application concurrency for large images.
 
 The default pixel format is RGBA8. Opting into [Float16](../src/canvas/float16.blood) allocates eight bytes per pixel. Bediz computes [blends](../src/paint/blend_half.blood) in floating point and rounds to half precision on storage. Conversion to byte channels happens at byte-oriented boundaries such as PNG export.
 
 `encodeStream()` snapshots the commands at call time. The first read renders the surface on the worker. Later pulls resume the [encoder](../src/codecs/stream.blood), and cancelling releases the pending surface. Each JavaScript chunk is at most 64 KiB. The rendered frame remains in memory during encoding. PNG emits IDAT chunks across a single deflate stream, and JPEG uses restart markers at band boundaries. Large WebP streams count bytes before writing the RIFF header. That extra pass can increase latency. Small images may fit in one band. Compression choices and encoded sizes can differ from `encodeSync()`.
 
-[Glyph masks](../src/text/glyph_cache.blood) are restricted to one active face, 256 glyphs and 1 MiB of mask data. The Node path mask cache is also bounded. The cache can skip work only when replay would produce the same pixels.
+[Glyph masks](../src/text/glyph_cache.blood) are restricted to one active face, 256 glyphs and 1 MiB of mask data. Path fills and eligible solid text strokes share a separate cache of up to 512 entries and 1 MiB of mask data. Stroke masks retain the edge interpolation flags so they can be reused over different backgrounds. The cache can skip work only when replay would produce the same pixels.
 
 ## Native dependencies
 
