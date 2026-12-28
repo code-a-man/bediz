@@ -2,28 +2,29 @@
 
 ## 0.0.3 (unreleased)
 
-### Rendering and performance
+### PNG export and rendering
 
-- Async PNG exports now run on Node’s thread pool, avoiding JavaScript worker startup on the first export. Streaming exports still use the worker.
-- Reuse coverage for repeated solid text strokes and retain glyph masks across pixel reads. Full-frame RGBA reads skip transparent spans.
-- Reduced work for round and bevel joins, dense paths, clipped gradients and large coverage masks.
-- Reduced copying during RGBA transfers, image scaling, repeated sprite draws and PNG encoding. Queued exports preserve the pixels and drawing state captured at submission.
+- Fixed long stalls when exporting PNGs with outlined text. Repeated draws can reuse glyph outlines and masks while applying the current position, color and stroke settings.
+- Moved asynchronous PNG encoding to the Node.js thread pool, removing the JavaScript worker startup cost from the first `encode('png')` call. Queued exports keep their call order and capture the canvas at the time of each call. `encodeStream()` still uses a worker.
+- Reduced copying when reading and writing RGBA pixels, resizing images and drawing repeated sprites. Full-frame reads skip transparent spans.
+- Reduced rasterization work for dense paths, round and bevel joins, and clipped gradients. Optimized channel conversion for lossless 4:4:4 AVIF.
 
 ### Text and fonts
 
-- Fixed long stalls when exporting PNGs containing outlined text. Repeated draws can reuse glyph outlines and coverage while retaining the current paint and placement.
-- Linux packages now include HarfBuzz 15.2.0 for shaping. FriBidi remains optional for mixed-direction text. macOS uses CoreText for complex scripts.
-- Added automatic fallback for missing Japanese, Chinese and Korean glyphs after checking the requested families. Set `ctx.lang` to guide the choice for shared Han characters. The first lookup can take longer, especially when opening a large system font. Register a specific font to make the result predictable across hosts.
-- Improved right-to-left spacing, combining accents, emoji cluster handling and color emoji rendering.
+- Linux packages now include HarfBuzz 15.2.0 for text shaping. FriBidi remains optional for mixed-direction text. macOS uses CoreText for complex scripts.
+- Improved right-to-left spacing, combining accent placement and color emoji rendering. Common emoji sequences, including flags and skin tones, take less work to identify on first use.
+- When the families in `ctx.font` lack a Japanese, Chinese or Korean glyph, Bediz now checks installed fonts if system font loading is enabled. Set `ctx.lang` to `ja`, `zh` or `ko` to guide the choice for shared Han characters. The first lookup can load a large font. For consistent results across machines, [register the same font file](packages/bediz/README.md#installation) and name it in `ctx.font`.
 
 ### SVG and Lottie
 
-- Fixed SVG palette variables, viewport backgrounds, inherited gradient colors, font selection and text baselines. Handled malformed curly quotes in root attributes and duplicated viewBox tails. Embedded SVG images resolve their own palettes.
-- Fixed radial gradient highlights and embedded SVG assets in Lottie animations. Lottie JSON now accepts a UTF-8 byte order mark.
+- Fixed SVGs that lost palette colors or viewport backgrounds. CSS variables now respect scope across `<use>` instances and embedded SVG images. Gradient stops honor inherited `currentColor` and percentage opacity.
+- Corrected SVG font selection and baseline alignment for text and `<tspan>` elements. Added support for reading SVGs with curly quotes around root attributes or a duplicated `viewBox` tail.
+- Fixed embedded SVG artwork and animated radial gradient highlights in Lottie. Lottie JSON can now start with a UTF-8 byte order mark.
 
 ### Benchmarks
 
-- The [44-workload suite](bench/README.md#variable-input-suite) now varies inputs within each timed batch and checks the resulting outputs. The [0.0.3 measurements](BENCHMARK.md) use this protocol. Earlier reports used repeated inputs.
+- The [44-workload suite](bench/README.md#variable-input-suite) changes the input on every timed request and checks the output. For example, profile cards vary the name, rank, level, XP and avatar tint while sharing the background.
+- The [Apple M4 and Linux x64 results](BENCHMARK.md) report median throughput over four rounds after warmup. They exclude startup and first-use costs. Use the same variable-input suite for version comparisons. The historical 0.0.2 report used repeated inputs.
 
 ## 0.0.2
 
