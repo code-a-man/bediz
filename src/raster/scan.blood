@@ -27,14 +27,33 @@ priv fn area(edge: Hit, lo: f64, hi: f64) -> f64 {
 }
 
 priv fn trapezoid(mut row: Vec<f64>, x0: u64, clip: Rect, left: Hit, right: Hit, dy: f64) {
-    let start = std.num.max(clip.left, std.num.min(left.top, left.bottom))
-    let end = std.num.min(clip.right, std.num.max(right.top, right.bottom))
+    let a = std.num.min(left.top,left.bottom)
+    let b = std.num.max(left.top,left.bottom)
+    let c = std.num.min(right.top,right.bottom)
+    let d = std.num.max(right.top,right.bottom)
+    let start = std.num.max(clip.left,a)
+    let end = std.num.min(clip.right,d)
     if end <= start { return }
-    // Only pixels touched by either slope need the area integral.
-    let full = std.num.max(clip.left, std.num.max(left.top, left.bottom)).ceil()
-    let limit = std.num.min(clip.right, std.num.min(right.top, right.bottom)).floor()
     let x = start.to_u64()
     let stop = end.ceil().to_u64()
+    // In a narrow band each edge usually stays in a single column.
+    // Preserve the subtraction order of area at half-byte thresholds.
+    if a >= clip.left && d <= clip.right && clip.left <= x.to_f64() && clip.right >= stop.to_f64() &&
+        b <= (x+1).to_f64() && c >= (stop-1).to_f64() {
+        let lo = x.to_f64()
+        let hi = (stop-1).to_f64()
+        let l = ((a-lo)+(b-lo))*0.5
+        let r = ((c-hi)+(d-hi))*0.5
+        if stop == x+1 { row[x-x0] += (r-l)*dy; return }
+        row[x-x0] += (1.0-l)*dy
+        row[stop-1-x0] += r*dy
+        let full = row.slice_mut(x+1-x0,stop-1-x0)
+        for value in mut full { value += dy }
+        return
+    }
+    // Only pixels touched by either slope need the area integral.
+    let full = std.num.max(clip.left,b).ceil()
+    let limit = std.num.min(clip.right,c).floor()
     while x < stop {
         if limit > full && x == full.to_u64() {
             let until = limit.to_u64()
@@ -194,4 +213,47 @@ priv fn scan_aliased(mut surface: Surface, mut mask: Mask, mut edges: Vec<Edge>,
             first = x
         }
     }
+}
+
+// A gap in x separates two scans only if the winding is zero throughout
+// the row. Match starts and ends at each interior y, including horizontal
+// steps where the matching endpoint may be on the far side of the gap.
+priv fn scan_groups(mut row: Vec<f64>, x0: u64, clip: Rect, mut edges: Vec<Edge>, mut hits: Vec<Hit>,
+                    rule: FillRule, top: f64, end: f64) {
+    edges.sort_by { a,b =>
+        let x = std.num.min(a.a.x,a.b.x)
+        let y = std.num.min(b.a.x,b.b.x)
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let events = [0.0f64;64]
+    let pending = 0u64
+    let winding = 0i64
+    let start = 0u64
+    let right = clip.left
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if i > start && pending == 0 && winding == 0 && std.num.min(e.a.x,e.b.x) >= right {
+            scan(mut row,x0,clip,edges.view_of()[start..i],mut hits,rule,top,end)
+            start = i
+        }
+        right = std.num.max(right,std.num.max(e.a.x,e.b.x))
+        if e.a.y <= top { winding += e.winding }
+        // Interior y values are positive. The sign encodes the winding change.
+        for event in [e.a.y*e.winding.to_f64(),-e.b.y*e.winding.to_f64()] {
+            if event.abs() <= top || event.abs() >= end { continue }
+            let j = 0u64
+            while j < pending && events[j] != -event { j += 1 }
+            if j < pending {
+                pending -= 1
+                events[j] = events[pending]
+            } else {
+                events[pending] = event
+                pending += 1
+            }
+        }
+        // Leave space for both endpoints. If the scratch space fills up,
+        // scan the remaining edges together without discarding any of them.
+        if pending+2 > events.len() { break }
+    }
+    scan(mut row,x0,clip,edges.view_of()[start..edges.len()],mut hits,rule,top,end)
 }

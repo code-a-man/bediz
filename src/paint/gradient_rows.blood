@@ -134,6 +134,7 @@ priv fn conic_pair(mut dst: [u32], stride: u64, paint: Paint, shape: Mask, m: Ma
 @derive(Copy)
 priv enum GradientRow {
     Direct { e: f64, v: f64 },
+    Positions,
     Reflected { angle: f64, sign: f64 }
 }
 
@@ -141,6 +142,7 @@ priv enum GradientRow {
 priv fn positions4(shader: Shader, row: GradientRow, x0: u64, i: u64, angles: [f64]) -> simd<f64,4> {
     match row {
         .Direct { e,v } => gradient_positions(shader,x0+i,e,v),
+        .Positions => std.simd.f64x4.load_slice(angles,i),
         .Reflected { angle,sign } => turns4(std.simd.f64x4.load_slice(angles,i)*sign,angle)
     }
 }
@@ -157,6 +159,7 @@ priv fn gradient_span(mut dst: [u32], x0: u64, y: u64, paint: Paint, row: Gradie
     let first = paint.stops[0]
     let last = paint.stops[paint.stops.len()-1]
     loop {
+        let begin = i
         let t0 = std.simd.f64x4.lane(t, 0)
         if t0 < first.t || t0 >= last.t {
             // Clamped spans are constant even with dithering. A half-open
@@ -184,6 +187,9 @@ priv fn gradient_span(mut dst: [u32], x0: u64, y: u64, paint: Paint, row: Gradie
                 t = positions4(paint.shader,row,x0,i,angles)
             }
         }
+        // A stop can land between blocks. Resolve the next interval before
+        // falling back to scalar sampling for a block that straddles stops.
+        if i != begin { continue }
         for k in 0..4u64 {
             let color = ramp(paint.stops, std.simd.f64x4.lane(t, k), bias[(i+k)%8])
             if color != 0 { dst[i+k] = color }
@@ -191,6 +197,30 @@ priv fn gradient_span(mut dst: [u32], x0: u64, y: u64, paint: Paint, row: Gradie
         i += 4
         if i+4 > dst.len() { return i }
         t = positions4(paint.shader,row,x0,i,angles)
+    }
+}
+
+// Compute positions in blocks before interpolating colors. A concentric
+// radial ramp can reuse the same positions on reflected scanlines.
+// Interpolate each row separately to preserve the dither phase.
+priv fn sampled_rows(mut dst: [u32], stride: u64, paint: Paint, shape: Mask, m: Matrix, v: f64, y: u64, other: u64) {
+    let buf = [0.0f64;512]
+    let rows = [y,other]
+    let count = if other == y { 1u64 } else { 2u64 }
+    let x = shape.x0
+    while x+4 <= shape.x1 {
+        let n = std.num.min(shape.x1-x,buf.len())/4*4
+        for k in 0..n/4 {
+            std.simd.f64x4.store_slice(gradient_positions(paint.shader,x+k*4,m.e,v),mut buf,k*4)
+        }
+        for row in rows[0..count] {
+            let at = row*stride+x
+            let _ = gradient_span(mut dst[at..at+n],x,row,paint,.Positions,buf)
+        }
+        x += n
+    }
+    for i in x..shape.x1 {
+        for row in rows[0..count] { dst[row*stride+i] = sample(paint,i.to_f64()+0.5-m.e,row.to_f64()+0.5-m.f,i,row) }
     }
 }
 
@@ -212,6 +242,23 @@ priv fn gradient_rows(mut c: Canvas, paint: Paint, shape: Mask) {
     let dst = c.surface.pixels.view_of_mut()
     for y in shape.y0..shape.y1 {
         let v = m.a*(y.to_f64()+0.5-m.f)/det
+        if vector && shape.bytes.len() == 0 && det == 1.0 && shape.x1-shape.x0 >= 64 &&
+           paint.shader is .Linear { start:_, dx:_, dy:_ } {
+            sampled_rows(mut dst,stride,paint,shape,m,v,y,y)
+            continue
+        }
+        if vector && shape.bytes.len() == 0 && det == 1.0 && shape.x1-shape.x0 >= 64 &&
+           paint.shader is .Radial { start, radius:_, dx:_, dy:_, dr:_ } {
+            let offset = v-start.y
+            let mirror = start.y+m.f-0.5-offset
+            if mirror >= shape.y0.to_f64() && mirror < shape.y1.to_f64() {
+                let other = mirror.to_u64()
+                if other != y && other.to_f64()+0.5-m.f-start.y == -offset {
+                    if other > y { sampled_rows(mut dst,stride,paint,shape,m,v,y,other) }
+                    continue
+                }
+            }
+        }
         if vector && shape.bytes.len() == 0 && det == 1.0 && shape.x1-shape.x0 >= 8 &&
            paint.shader is .Conic { center, angle } {
             let dy = v-center.y

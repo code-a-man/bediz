@@ -16,7 +16,7 @@ import {
   pixelSettings,
   putPrefix,
 } from '../image/pixels.js'
-import { job, render } from '../native/binding.js'
+import { job, readFrame, render } from '../native/binding.js'
 import { type CanvasFontStretch, stretches, variationSettings } from '../text/face.js'
 import { type TextSettings, updateSettings } from '../text/features.js'
 import { parseFont } from '../text/fonts.js'
@@ -682,6 +682,27 @@ export class CanvasRenderingContext2D extends PathCommands {
   ) {
     // biome-ignore lint/complexity/noArguments: Web IDL checks the original argument count
     requireArgs(getPrefix, arguments.length, 4)
+    const frame = this.#f
+    // Exact equality with the validated canvas dimensions also guarantees
+    // integer arguments in range. Keep coercion and settings in Web IDL order
+    // for other reads, including objects that can resize the canvas.
+    if (
+      settings === undefined &&
+      x === 0 &&
+      y === 0 &&
+      w === frame.w &&
+      h === frame.h &&
+      w > 0 &&
+      h > 0 &&
+      frame.colorType === 'unorm8' &&
+      frame.commands.length
+    ) {
+      const bytes = readFrame(w, h, frame.commands, frame.resources)
+      return makePixels(w, h, { colorSpace: frame.space, pixelFormat: 'rgba-unorm8' }, bytes)
+    }
+    return this.#readImageData(x, y, w, h, settings)
+  }
+  #readImageData(x: number, y: number, w: number, h: number, settings?: ImageDataSettings) {
     const args = [x, y, w, h].map((n) => pixelLong(n, getPrefix))
     const options = pixelSettings(settings, this.#f.space, getPrefix)
     const width = Math.abs(args[2])
@@ -690,7 +711,7 @@ export class CanvasRenderingContext2D extends PathCommands {
       throw new DOMException(`${getPrefix}The source ${!width ? 'width' : 'height'} is 0.`, 'IndexSizeError')
     checkPixelFormat(options.pixelFormat, getPrefix)
     const f = this.#f
-    if (f.empty) return makePixels(width, height, options)
+    if (f.empty || !f.commands.length) return makePixels(width, height, options)
     if (f.colorType === 'float16') {
       const size = options.pixelFormat === 'rgba-float32' ? 4 : options.pixelFormat === 'rgba-float16' ? 2 : 1
       args.push(Number(options.colorSpace !== f.space), size)

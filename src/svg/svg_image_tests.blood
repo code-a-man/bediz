@@ -157,3 +157,14 @@ test "a flipped SVG cubic hairline crosses the viewport without a gap" {
         else { assert sum >= 220 && sum <= 260 }
     }
 }
+
+test "SVG background fills the viewport behind artwork and respects the destination clip" {
+    let c = Canvas.new(14,8)?
+    let doc = b"<svg width='12' height='6' viewBox='0 0 6 6' style='background:#f8fafc'><rect width='6' height='6' fill='#2563eb'/></svg>"
+    c.draw_svg(doc,[1.0,1.0])?
+    assert c.pixel(0,0) == 0
+    assert c.pixel(1,1) == 0xf8fafcff
+    assert c.pixel(7,4) == 0x2563ebff
+    assert c.pixel(12,6) == 0xf8fafcff
+    assert c.pixel(13,7) == 0
+}

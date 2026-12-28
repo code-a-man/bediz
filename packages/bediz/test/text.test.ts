@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { createCanvas, GlobalFonts } from '@code-a-man/bediz'
+import { createCanvas, GlobalFonts, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
 import { nativeTarget } from '../src/native/target.js'
 
@@ -91,6 +91,27 @@ test('fill and stroke use the same six baseline and alignment offsets as measure
       expect(a.canvas.encodeSync('png').equals(b.canvas.encodeSync('png'))).toBe(true)
     }
   }
+})
+
+test('round text outlines survive deferred PNG encoding', async () => {
+  const canvas = createCanvas(1080, 400)
+  const ctx = canvas.getContext('2d')
+  ctx.font = '60px Metrics'
+  ctx.lineWidth = 10
+  ctx.lineJoin = 'round'
+  ctx.strokeStyle = '#0e0d10'
+  ctx.fillStyle = '#ffffff'
+  ctx.strokeText('KEPALA BERISIK?', 100, 200)
+  ctx.fillText('KEPALA BERISIK?', 100, 200)
+
+  const image = await loadImage(await canvas.encode('png'))
+  const copy = createCanvas(1080, 400).getContext('2d')
+  copy.drawImage(image, 0, 0)
+  // Sample outside, on the outline and inside the first letter.
+  const pixel = (x: number) => Array.from(copy.getImageData(x, 180, 1, 1).data)
+  expect(pixel(95)).toEqual([0, 0, 0, 0])
+  expect(pixel(101)).toEqual([14, 13, 16, 255])
+  expect(pixel(107)).toEqual([255, 255, 255, 255])
 })
 
 test('maxWidth compresses horizontally around the anchor and leaves subsequent draws alone', async () => {
@@ -262,4 +283,122 @@ test('direction positions outer spaces of Latin runs and invalidates cached meas
   const ref = context()
   ref.fillText('A', 16 + 15.128, 40)
   expect(c.canvas.encodeSync('png').equals(ref.canvas.encodeSync('png'))).toBe(true)
+})
+
+test('raw reads save glyph masks before returning the pixel buffer', () => {
+  const binding = createRequire(import.meta.url)(`../dist/bediz.${nativeTarget()}.node`)
+  const assets = [readFileSync(font), Buffer.alloc(1)]
+  const request = Buffer.from(
+    JSON.stringify({
+      w: 120,
+      h: 48,
+      format: 'raw',
+      level: 1,
+      filters: 8,
+      commands: [
+        { op: 'font', args: [0, 1], text: '' },
+        { op: 'fillText', args: [3, 32, 24, 0, 0, 0, 0, 0, 0, 0xffffffff], text: 'AV' },
+        { op: 'read', args: [0, 0, 120, 48], text: '' },
+      ],
+    }),
+  )
+  const first = binding.render(request, assets) as Buffer
+  expect(assets[1].length).toBeGreaterThan(1)
+  expect(first.equals(binding.render(request, assets))).toBe(true)
+})
+
+test('stroked glyph masks preserve edge blending, layout and intervening paints', async () => {
+  function draw(background: string, x = 8, lineWidth = 5) {
+    const c = context()
+    c.fillStyle = background
+    c.fillRect(0, 0, 180, 90)
+    c.lineWidth = lineWidth
+    c.lineJoin = 'round'
+    c.strokeStyle = '#af3042'
+    c.strokeText('Q8 SV', x, 49)
+    c.fillStyle = 'white'
+    c.fillText('Q8 SV', x, 49)
+    return c
+  }
+  const read = (c: ReturnType<typeof draw>) => Buffer.from(c.getImageData(0, 0, 180, 90).data)
+  const first = read(draw('#1d89a3'))
+  const dark = draw('#090b0d')
+  const pending = dark.canvas.encode('png')
+  const expected = dark.canvas.encodeSync('png')
+  expect((await pending).equals(expected)).toBe(true)
+  expect(first.equals(read(draw('#1d89a3')))).toBe(true)
+  expect(first.equals(read(draw('#1d89a3', 12)))).toBe(false)
+  expect(first.equals(read(draw('#1d89a3', 8, 9)))).toBe(false)
+  expect(first.equals(read(draw('#1d89a3')))).toBe(true)
+})
+
+test.each(['round', 'miter'] as const)('full RGBA reads preserve changing %s labels', (join) => {
+  function draw(width: number, label: string, lineWidth: number, x: number) {
+    const c = createCanvas(width, 240).getContext('2d')
+    c.font = 'bold 60px Metrics'
+    c.lineJoin = join
+    c.lineWidth = lineWidth
+    c.strokeStyle = '#ff4057'
+    c.strokeText(label, x, 165)
+    c.fillStyle = '#fff'
+    c.fillText(label, x, 165)
+    return Buffer.from(c.getImageData(0, 0, 800, 240).data.buffer)
+  }
+  for (const [i, text] of ['0', '1', '29', '307', 'İ', 'Şg', '21', '0'].entries()) {
+    const width = i === 6 ? 4 : 10
+    const x = i === 5 ? 7.25 : 48
+    const label = `Bediz Canvas ${text}`
+    // The wider surface uses a partial read and a separate mask key.
+    const expected = draw(801, label, width, x)
+    const actual = draw(800, label, width, x)
+    expect(actual.equals(expected)).toBe(true)
+    actual.fill(255)
+  }
+})
+
+test('browser text shares horizontal quarter-pixel phases without rounding advances', () => {
+  for (const op of ['fillText', 'strokeText'] as const) {
+    const draw = (x: number) => {
+      const c = createCanvas(360, 200).getContext('2d')
+      c.font = 'bold 60px Metrics'
+      c.lineJoin = 'round'
+      c.lineWidth = 8
+      c[op]('O', x, 96)
+      return Buffer.from(c.getImageData(0, 0, 360, 200).data)
+    }
+    const a = draw(12)
+    expect(a.some((v) => v !== 0)).toBe(true)
+    expect(draw(12.1).equals(a)).toBe(true)
+    expect(draw(12.18).equals(a)).toBe(false)
+    expect(draw(12.18).equals(draw(12.25))).toBe(true)
+    expect(draw(-4.1).equals(draw(-4))).toBe(true)
+  }
+})
+
+test('repeated glyphs blend in order across full reads and PNG snapshots', async () => {
+  function draw(split: boolean) {
+    const c = createCanvas(400, 180).getContext('2d')
+    c.font = 'bold 60px Metrics'
+    c.fontKerning = 'none'
+    c.lineJoin = 'round'
+    c.lineWidth = 12
+    c.fillStyle = '#095436'
+    c.fillRect(0, 0, 400, 180)
+    c.strokeStyle = '#fc5475a0'
+    c.fillStyle = 'white'
+    const step = c.measureText('O').width
+    for (const op of ['strokeText', 'fillText'] as const) {
+      if (split) {
+        for (let i = 0; i < 6; i++) c[op]('O', 40 + i * step, 116)
+      } else c[op]('OOOOOO', 40, 116)
+    }
+    return c
+  }
+  const whole = draw(false)
+  const raw = Buffer.from(whole.getImageData(0, 0, 400, 180).data)
+  const png = await whole.canvas.encode('png')
+  expect(png.equals(draw(true).canvas.encodeSync('png'))).toBe(true)
+  const copy = createCanvas(400, 180).getContext('2d')
+  copy.drawImage(await loadImage(png), 0, 0)
+  expect(Buffer.from(copy.getImageData(0, 0, 400, 180).data).equals(raw)).toBe(true)
 })

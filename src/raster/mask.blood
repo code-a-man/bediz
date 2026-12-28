@@ -2,18 +2,20 @@ namespace bediz
 
 // Device-space A8 coverage. Only the clipped bounding rectangle is stored.
 priv struct Mask {
+    first_band: i64 = 0, last_band: i64 = 0
     x0: u64 = 0, y0: u64 = 0, x1: u64 = 0, y1: u64 = 0
-    tie: bool = false, grid_blend: bool = false
+    tie: bool = false, tie_rows: u64 = 0, grid_blend: bool = false
+    pairs: Vec<u8> = []
     bytes: Vec<u8>
 }
 
-priv fn new_mask(r: Rect, glyph: bool) -> Mask {
+priv fn new_mask(r: Rect, glyph: bool, initial: u8 = 0) -> Mask {
     let x0 = r.left.to_u64()
     let y0 = r.top.to_u64()
     let x1 = r.right.ceil().to_u64()
     let y1 = r.bottom.ceil().to_u64()
     let pitch = if glyph { x1-x0+1 } else { x1-x0 }
-    Mask { x0, y0, x1, y1, bytes: Vec.filled<u8>(pitch*(y1-y0), 0) }
+    Mask { x0, y0, x1, y1, bytes: Vec.filled<u8>(pitch*(y1-y0), initial) }
 }
 
 priv fn coverage(mask: Mask, x: u64, y: u64) -> u32 {
@@ -150,6 +152,36 @@ priv fn pack_rows(mask: Mask, mut bytes: Vec<u8>) -> bool {
     true
 }
 
+// Cache the coverage of a solid glyph outline, never the destination pixels.
+// Two-pixel ramps have a distinct blend rule. Keep one bit per sample so a
+// later draw over a different background is identical to a fresh stroke.
+pub fn Canvas.record_text_stroke(mut c: Canvas, path: Path, color: u32, style: Stroke) -> Vec<u8> {
+    let m = c.state.matrix
+    if !cacheable_fill(c) || !c.browser_coverage || c.opaque || color&255 != 255 ||
+        determinant(m) == 0.0 || !style.width.is_finite() || style.width <= 0.0 {
+        c.stroke_path(path,color,style)
+        return []
+    }
+    let outline = stroke_outline(path,style,flatness(m),true)
+    let mask = Mask { bytes: [] }
+    if !grid_polygon_at(mut c.surface,outline,color,.NonZero,true,mut mask,m,c.state.clip,true,true) ||
+        mask.bytes.len() == 0 || !mask.grid_blend {
+        c.fill_path(outline,color,.NonZero)
+        return []
+    }
+    stroke_bytes(mut c,mask,color)
+}
+
+priv fn stroke_bytes(mut c: Canvas, mask: Mask, color: u32) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(16+mask.bytes.len()+mask.pairs.len())
+    for v in [mask.x0,mask.y0,mask.x1,mask.y1] { bytes.push_u32_be(v.to_u32()) }
+    bytes[0] |= 32
+    bytes.append_copy(mask.bytes)
+    bytes.append_copy(mask.pairs)
+    if !c.defer_stroke { let _ = c.replay_fill(bytes.view_of(),color) }
+    move bytes
+}
+
 // A host may retain this A8 plane for the identical path, transform,
 // dimensions and fill rule. It contains neither paint nor destination pixels.
 pub fn Canvas.record_fill(mut c: Canvas, path: Path, color: u32, rule: FillRule) -> Vec<u8> {
@@ -176,15 +208,81 @@ pub fn Canvas.record_fill(mut c: Canvas, path: Path, color: u32, rule: FillRule)
     move bytes
 }
 
+// A grid mask scales the destination by (256-a)/256, while the
+// source uses rounded division by 255. Keep both conventions in SIMD.
+@inline(always)
+@overflow(wrap)
+priv fn grid_over4(mut pixels: [u32], k: u64, samples: u32, flags: u32, color: u32) {
+    let a = (word4(samples) >> std.simd.u32x4.from_array([0,8,16,24])) & word4(255)
+    let d = std.simd.u32x4.load_slice(pixels,k)
+    let ink = scale4(word4(color),a)
+    let factor = word4(256)-a
+    let mask = word4(0x00ff00ff)
+    let ga = (d & mask)*factor
+    let rb = ((d >> word4(8)) & mask)*factor
+    if flags != 0 {
+        // Paired edges interpolate first, then truncate the combined lanes.
+        let pair = (word4(flags) & std.simd.u32x4.from_array([1,2,4,8])) != 0u32
+        let src = a+(a >> word4(7))
+        let dst = word4(256)-src
+        ga = std.simd.u32x4.select(pair,(d & mask)*dst+(word4(color) & mask)*src,ga)
+        rb = std.simd.u32x4.select(pair,((d >> word4(8)) & mask)*dst+(word4(color >> 8) & mask)*src,rb)
+        ink = std.simd.u32x4.select(pair,word4(0),ink)
+    }
+    std.simd.u32x4.store_slice(ink+(((ga >> word4(8)) & mask)|(rb & word4(0xff00ff00))),mut pixels,k)
+}
+
 pub fn Canvas.replay_fill(mut c: Canvas, b: [u8], color: u32) -> bool {
-    if b.len() <= 16 || b.len() > 131072+16 || !cacheable_fill(c) { return false }
-    let x = (std.bytes.load_u32_be(b,0)&0x3fffffff).to_u64()
+    if b.len() <= 16 || b.len() > 147456+16 || !cacheable_fill(c) { return false }
+    let x = (std.bytes.load_u32_be(b,0)&0x1fffffff).to_u64()
     let y = std.bytes.load_u32_be(b,4).to_u64()
     let right = std.bytes.load_u32_be(b,8).to_u64()
     let bottom = std.bytes.load_u32_be(b,12).to_u64()
     let w = c.surface.width.to_u64()
     if right <= x || bottom <= y || right > w || bottom > c.surface.height.to_u64() ||
         (right-x)*(bottom-y) > 131072 { return false }
+    if b[0]&32 != 0 {
+        let size = (right-x)*(bottom-y)
+        if b[0] != 32 || b.len() != 16+size+(size+7)/8 || color&255 != 255 { return false }
+        let pixels = c.surface.pixels.view_of_mut()
+        let i = 0u64
+        for j in y..bottom {
+            let k = j*w+x
+            let stop = j*w+right
+            while k < stop {
+                if k+8 <= stop {
+                    let group = std.bytes.load_u64_le(b,16+i)
+                    if group == 0 || group == std.u64.MAX {
+                        if group != 0 { std.simd.u32x8.store_slice(std.simd.u32x8.splat(color),mut pixels,k) }
+                        k += 8
+                        i += 8
+                        continue
+                    }
+                    // Pair flags are packed continuously across row ends.
+                    let at = 16+size+i/8
+                    let shift = (i%8).to_u32()
+                    let flags = b[at].to_u32() >> shift
+                    if shift != 0 { flags |= b[at+1].to_u32() << (8-shift) }
+                    grid_over4(mut pixels,k,(group & 0xffffffff).to_u32(),flags & 15,color)
+                    grid_over4(mut pixels,k+4,(group >> 32).to_u32(),(flags >> 4) & 15,color)
+                    k += 8
+                    i += 8
+                    continue
+                }
+                let a = b[16+i].to_u32()
+                if a == 255 { pixels[k] = color }
+                else if a != 0 {
+                    if b[16+size+i/8] & (1u8 << (i%8).to_u8()) != 0 {
+                        let factor = a+(a >> 7)
+                        pixels[k] = grid_scale(pixels[k],256-factor,grid_lanes(color)*factor.to_u64())
+                    } else { pixels[k] = grid_over(pixels[k],color,a) }
+                }
+                i += 1
+                k += 1
+            }
+        }
+        return true
+    }
     if b[0] >= 128 { return replay_rows(mut c.surface, b, x, y, right-x, bottom-y, color) }
     if (right-x)*(bottom-y) != b.len()-16 { return false }
     let pixels = c.surface.pixels.view_of_mut()
@@ -381,6 +479,45 @@ priv fn composite_mask(mut c: Canvas, path: Path, kind: SourceKind, shape: Mask,
         }
     }
     if c.opaque { restore_opaque(mut c,path,kind) }
+}
+
+// A glyph mask has a short row and often alternates ink with gaps.
+@inline(always)
+@overflow(wrap)
+priv fn scale_mask8(v: simd<u32,8>, a: simd<u32,8>) -> simd<u32,8> {
+    let mask = std.simd.u32x8.splat(0x00ff00ff)
+    let bias = std.simd.u32x8.splat(0x00800080)
+    let shift = std.simd.u32x8.splat(8)
+    let ga = (v&mask)*a+bias
+    let rb = ((v >> shift)&mask)*a+bias
+    let low = ((ga+((ga >> shift)&mask)) >> shift)&mask
+    let high = (rb+((rb >> shift)&mask)) & std.simd.u32x8.splat(0xff00ff00)
+    high | low
+}
+
+@overflow(wrap)
+priv fn blit_tile(mut pixels: [u32], bytes: [u8], color: u32) {
+    if color&255 != 255 { blit_alpha(mut pixels,bytes,color); return }
+    let ink = std.simd.u32x8.splat(color)
+    let i = 0u64
+    while i+8 <= bytes.len() {
+        let group = std.bytes.load_u64_le(bytes,i)
+        if group == std.u64.MAX {
+            std.simd.u32x8.store_slice(ink,mut pixels,i)
+        } else if group != 0 {
+            let a = std.simd.u32x8.from_array([bytes[i].to_u32(),bytes[i+1].to_u32(),bytes[i+2].to_u32(),bytes[i+3].to_u32(),
+                bytes[i+4].to_u32(),bytes[i+5].to_u32(),bytes[i+6].to_u32(),bytes[i+7].to_u32()])
+            let dst = std.simd.u32x8.load_slice(pixels,i)
+            let src = scale_mask8(ink,a)
+            let out = src+scale_mask8(dst,std.simd.u32x8.splat(255)-a)
+            std.simd.u32x8.store_slice(out,mut pixels,i)
+        }
+        i += 8
+    }
+    for j in i..bytes.len() {
+        let a = bytes[j].to_u32()
+        if a != 0 { pixels[j] = premul(color,a)+scale_pixel(pixels[j],255-a) }
+    }
 }
 
 priv fn blit_alpha(mut pixels: [u32], bytes: [u8], color: u32, grid: bool = false) {

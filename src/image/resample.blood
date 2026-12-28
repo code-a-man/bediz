@@ -165,6 +165,47 @@ priv fn first_level(stride: u64, x: u32, y: u32, w: u32, h: u32, halve: bool,
     move mip
 }
 
+// A single box reduction followed by a Canvas draw needs only two mip
+// rows at a time. Keep them in alternating slots to reuse adjacent taps.
+@inline(always)
+priv fn reduced_scanlines(stride: u64, x: u32, y: u32, w: u32, h: u32, width: u32, height: u32,
+                          read: (u64,mut [u32]) -> ()) -> Vec<u8> {
+    let pitch = w.to_u64()/2
+    let rows = h.to_u64()/2
+    let n = width.to_u64()
+    let sx = 1.0f32/(width.to_f32()/pitch.to_f32())
+    let sy = 1.0f32/(height.to_f32()/rows.to_f32())
+    let coords = sample_columns(n,0.0,sx,0.0f32,pitch.to_u32())
+    let groups = sample_quads(coords,pitch)
+    let input = Vec.filled<u32>(4*pitch,0)
+    let mip = Vec.filled<u32>(2*pitch,0)
+    let tags = [rows;2]
+    let row = Vec.filled<u32>(n,0)
+    let out = Vec.filled<u8>(n*height.to_u64()*4,0)
+    for j in 0..height.to_u64() {
+        let v = sample_coord(((j.to_f32()+0.5f32)*sy).to_f64(),rows.to_u32())
+        let first = v >> 4
+        let second = std.num.min(first+1,rows-1)
+        for line in [first,second] {
+            let slot = line & 1
+            if tags[slot] == line { continue }
+            let offset = ((line*2+y.to_u64())*stride+x.to_u64())*4
+            for r in 0..2u64 {
+                let dst = input.slice_mut(r*2*pitch,(r+1)*2*pitch)
+                read(offset+r*stride*4,mut dst)
+            }
+            halve_row(input.view_of(),2*pitch,mut mip.slice_mut(slot*pitch,(slot+1)*pitch))
+            tags[slot] = line
+        }
+        let a = (first & 1)*pitch
+        let b = (second & 1)*pitch
+        let data = mip.view_of()
+        sample_scanlines(data[a..a+pitch],data[b..b+pitch],coords,groups,v,mut row.view_of_mut(),false)
+        write_rgba(row,mut out.slice_mut(j*n*4,(j+1)*n*4),.Png)
+    }
+    move out
+}
+
 // A decoded bitmap is reduced before destination clipping and compositing.
 // Its cropped source, mip levels and final interpolation are all premultiplied.
 pub fn ImageData.reduced(d: ImageData, x: u32, y: u32, w: u32, h: u32, levels: u32,
@@ -200,7 +241,6 @@ pub fn ImageData.canvas_reduced_rows(sw: u32, sh: u32, x: u32, y: u32, w: u32, h
     })?
 }
 
-@inline(always)
 priv fn reduce_rows(sw: u32, sh: u32, x: u32, y: u32, w: u32, h: u32, levels: u32,
                     width: u32, height: u32, canvas: bool, read: (u64,mut [u32]) -> ()) -> Vec<u8> fails { ImageDataError, image.Error } {
     if levels == 0 || levels > 32 || w == 0 || h == 0 || w > sw || h > sh ||
@@ -215,6 +255,10 @@ priv fn reduce_rows(sw: u32, sh: u32, x: u32, y: u32, w: u32, h: u32, levels: u3
         depth = 0
         while depth < levels && area/4 >= target && area >= 4 { area /= 4; depth += 1 }
     } else if (w.to_u64() >> depth) < width.to_u64() && (h.to_u64() >> depth) < height.to_u64() { depth -= 1 }
+    if canvas && levels == 1 && depth == 1 && w%2 == 0 && h%2 == 0 &&
+        width > 0 && width < w/2 && height > 0 && height < h/2 {
+        return reduced_scanlines(stride,x,y,w,h,width,height,{ at,mut dst => read(at,mut dst) })
+    }
     let mip = first_level(stride,x,y,w,h,depth > 0,{ offset,mut pixels => read(offset,mut pixels) })?
     if depth > 1 {
         let smaller = mip_image(mip, depth-1)

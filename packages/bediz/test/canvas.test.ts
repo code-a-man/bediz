@@ -236,14 +236,14 @@ test('native errors do not poison later operations', async () => {
   expect((await canvas.encode('png'))[0]).toBe(137)
 })
 
-test('shared canvas snapshots stay immutable across queued PNG jobs', async () => {
-  const bg = createCanvas(8, 8)
+test.each([8, 256])('shared %ipx canvas snapshots stay immutable across queued PNG jobs', async (size) => {
+  const bg = createCanvas(size, size)
   const c = createCanvas(8, 8)
   const draw = c.getContext('2d')
   const source = bg.getContext('2d')
   source.fillStyle = 'red'
   source.fillRect(0, 0, 8, 8)
-  draw.drawImage(bg, 0, 0, 8, 8)
+  draw.drawImage(bg, 0, 0, 8, 8, 0, 0, 8, 8)
   const pending = c.encode('png')
   source.fillStyle = 'blue'
   source.fillRect(0, 0, 8, 8)
@@ -256,6 +256,52 @@ test('shared canvas snapshots stay immutable across queued PNG jobs', async () =
   }
   expect(await read(pending)).toEqual([255, 0, 0, 255])
   expect(await read(second)).toEqual([0, 0, 255, 255])
+})
+
+test('shared backgrounds retain each overlay and source revision in the worker', async () => {
+  const bg = createCanvas(256, 256)
+  const source = bg.getContext('2d')
+  await bg.encode('jpeg')
+  const pending = []
+  const expected = []
+  for (const color of ['red', 'blue']) {
+    source.fillStyle = color
+    source.fillRect(0, 0, 256, 256)
+    for (let x = 0; x < 4; x++) {
+      const frame = createCanvas(256, 256)
+      const ctx = frame.getContext('2d')
+      ctx.drawImage(bg, 0, 0)
+      ctx.fillRect(x, 20, 10, 10)
+      expected.push(frame.toBuffer('image/png'))
+      pending.push(frame.encode('png'))
+    }
+  }
+  expect(await Promise.all(pending)).toEqual(expected)
+})
+
+test('repeated scaled sprites preserve alpha, clipping and overlap on sparse readback', () => {
+  const { render } = require(`../dist/bediz.${nativeTarget()}.node`)
+  const w = 13
+  const h = 11
+  const images = [0, 93].map((offset) =>
+    Buffer.from(Array.from({ length: 12 * 12 * 4 }, (_, i) => i * 17 + offset)),
+  )
+  const sprite = (id: number, x: number) => ({
+    op: 'drawImage',
+    args: [id, 12, 12, 0, 0, 12, 12, x, 1.25, 6.75, 7.5],
+    text: '',
+  })
+  for (const x of [7, 4.25]) {
+    const pair = [sprite(0, 0.25), sprite(1, x)]
+    for (const last of [x, x + 1]) {
+      const draw = (op: string, args: number[]) => {
+        const commands = [...pair, pair[0], sprite(1, last), { op, args, text: '' }]
+        const job = { w, h, commands, format: 'raw', level: 6, filters: 248 }
+        return render(Buffer.from(JSON.stringify(job)), [...images, Buffer.alloc(w * h * 4)])
+      }
+      expect(draw('readInto', [2])).toEqual(draw('read', [0, 0, w, h]))
+    }
+  }
 })
 
 test('native RGBA import validates dimensions and handles unaligned inputs and partial blocks', () => {

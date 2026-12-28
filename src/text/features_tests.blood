@@ -147,3 +147,14 @@ test "multiple substitution validates sequences before editing a run and skips i
     assert ids.len() == 5 && ids[0] == 3 && ids[1] == 4 && ids[2] == 3 && ids[3] == 4 && ids[4] == 2
     assert map.len() == 5 && map[0] == 0 && map[1] == 1 && map[2] == 0 && map[3] == 1 && map[4] == 0
 }
+
+test "standalone canvas spaces do not need substitution lookups" {
+    provide { std.sys.Host } {
+        let f = Font.parse(test_font_bytes()?)?
+        // The invalid table would fail if this run requested substitutions.
+        f.gsub = Table { start:0,end:1 }
+        let ids: Vec<u64> = []
+        let continuation = apply_features(f," \t\u{00a0}",mut ids)?
+        assert ids.len() == 0 && continuation.len() == 0
+    }
+}

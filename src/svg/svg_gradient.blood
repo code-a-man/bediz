@@ -116,6 +116,22 @@ priv struct SvgPaintTree {
     patterns: Vec<SvgPattern>
 }
 
+// A label can contain hundreds of small glyphs. Charge for the transformed
+// control bounds, including stroke joins and antialiased edge pixels.
+priv fn paint_work(path: Path, style: SvgPaintState, vp: svg.Viewport) -> u64 fails { InvalidSvg } {
+    let (b,_) = path.bounds()
+    let t = style.transform
+    let pad = if style.stroke == "none" { 0.0 } else { 4.0*std.num.max(0.0,style.width) }
+    let w = b[2]-b[0]+pad
+    let h = b[3]-b[1]+pad
+    let dx = t.a.abs()*w+t.c.abs()*h
+    let dy = t.b.abs()*w+t.d.abs()*h
+    if !dx.is_finite() || !dy.is_finite() { fail InvalidSvg {} }
+    let wide = std.num.min(vp.width.to_f64(),dx.ceil()+2.0).to_u64()
+    let high = std.num.min(vp.height.to_f64(),dy.ceil()+2.0).to_u64()
+    std.num.max(256u64,wide*high)
+}
+
 priv fn paint_events(tree: SvgPaintTree, from: u64, to: u64, vp: svg.Viewport,
                      mut budget: u64, mut c: Canvas) fails { InvalidSvg } {
     let stack: Vec<SvgPaintState> = [SvgPaintState { transform: vp.root_tf }]
@@ -149,11 +165,11 @@ priv fn paint_events(tree: SvgPaintTree, from: u64, to: u64, vp: svg.Viewport,
             continue
         }
         i = next
-        let work = vp.width*vp.height+1
-        if work > budget { fail InvalidSvg {} }
-        budget -= work
         let path = svg_fill_path(e,vp)?
         if !path.has_extent() || style.opacity == 0.0 { continue }
+        let work = paint_work(path,style,vp)?
+        if work > budget { fail InvalidSvg {} }
+        budget -= work
         let rule = if style.rule == "evenodd" { FillRule.EvenOdd } else { FillRule.NonZero }
         c.set_transform(ramp_matrix(style.transform))
         c.set_global_alpha(style.opacity*style.fill_alpha)
@@ -173,13 +189,13 @@ priv fn paint_events(tree: SvgPaintTree, from: u64, to: u64, vp: svg.Viewport,
                 }
             }
         } else if style.fill != "none" && e.tag != "line" {
-            c.fill_path(path,shape_color(style.fill)?,rule)
+            c.fill_path(path,paint_color(style.fill,style.color)?,rule)
         }
         if style.stroke != "none" && style.width > 0.0 {
             c.set_transform(ramp_matrix(style.transform))
             c.set_global_alpha(style.opacity*style.stroke_alpha)
             let outline = svg_fill_path(e,vp)?
-            let color = shape_color(style.stroke)?
+            let color = paint_color(style.stroke,style.color)?
             if style.dash == "none" {
                 svg_stroke(mut c,outline,color,style.width)?
             } else {

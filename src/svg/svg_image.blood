@@ -9,6 +9,7 @@ pub struct SvgImage {
     priv view: ImageRect = ImageRect { x: 0.0, y: 0.0, w: -1.0, h: -1.0 }
     priv align_x: f64 = 0.5
     priv align_y: f64 = 0.5
+    priv background: u32 = 0
     priv paint_servers: bool = false
     priv shapes: bool = false
     priv stretch: bool = false
@@ -36,6 +37,11 @@ priv fn svg_view(s: str) -> Option<ImageRect> {
 
 priv fn svg_root(token: xml.Token, buf: [u8], metrics: SvgFontMetrics) -> SvgImage {
     let doc = SvgImage {}
+    let bg = effect_value(buf,token,"background-color")
+    if bg.is_empty() { bg = effect_value(buf,token,"background") }
+    if !bg.is_empty() && effect_value(buf,token,"display") != "none" {
+        if (try shape_color(bg)) is .Ok(color) { doc.background = premul(color,255) }
+    }
     if token.attr(buf,"width") is .Some(a) { doc.width = intrinsic_length(a.value(buf),metrics) }
     if token.attr(buf,"height") is .Some(a) { doc.height = intrinsic_length(a.value(buf),metrics) }
     if token.attr(buf,"viewBox") is .Some(a) {
@@ -150,16 +156,24 @@ priv fn svg_raster(bytes: [u8], doc: SvgImage, w: u32, h: u32, device: svg.Trans
     let vp = svg.Viewport { width: width.to_u64(), height: height.to_u64(), root_tf: root, ref_w, ref_h }
     if doc.clips.layers.len() > 0 {
         svg_layers(bytes,doc.clips,vp,doc.paint_servers,mut canvas,mut budget)?
-        return move canvas
+    } else {
+        let painted = browser && doc.shapes && bytes.len() <= 65536 && (try svg_shapes(bytes,vp,mut canvas)) is .Ok(_)
+        if !painted && doc.paint_servers { painted = (try gradient_paths(bytes,vp,mut canvas)) is .Ok(_) }
+        if !painted {
+            let ctx = svg.svg_context_new()
+            svg.render_svg_into(bytes,vp,0,false,mut canvas,mut ctx)
+        }
     }
-    if browser && doc.shapes && bytes.len() <= 65536 {
-        if (try svg_shapes(bytes,vp,mut canvas)) is .Ok(_) { return move canvas }
+    // The CSS background belongs to the viewport, including viewBox margins.
+    // Composite behind the finished artwork so filters see transparent inputs.
+    if doc.background != 0 {
+        for i in 0..canvas.width*canvas.height {
+            let pixel = std.bytes.load_u32_be(canvas.pixels,i*4)
+            if pixel&255 != 255 {
+                std.bytes.store_u32_be_slice(mut canvas.pixels,i*4,composite(pixel,doc.background,.SourceOver))
+            }
+        }
     }
-    if doc.paint_servers {
-        if (try gradient_paths(bytes,vp,mut canvas)) is .Ok(_) { return move canvas }
-    }
-    let ctx = svg.svg_context_new()
-    svg.render_svg_into(bytes,vp,0,false,mut canvas,mut ctx)
     move canvas
 }
 

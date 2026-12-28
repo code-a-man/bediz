@@ -1,8 +1,7 @@
 import { color } from '../css/color.js'
 import { job, render } from '../native/binding.js'
-import { defaultFont, type FontStyle, getTextRenderer, type TextRenderer } from '../text/fonts.js'
-import { factor } from '../text/spacing.js'
-import { applyStyles } from './svg-style.js'
+import { defaultFont, getTextRenderer, type TextRenderer } from '../text/fonts.js'
+import { applyStyles, length } from './svg-style.js'
 
 type Event = { tag: string; attrs: string[]; text: string; close: boolean }
 export type Attrs = Record<string, string>
@@ -18,33 +17,14 @@ const paint = new Set(
   ),
 )
 const geometry = new Set(
-  'x y x1 y1 x2 y2 cx cy rx ry r fx fy width height viewBox preserveAspectRatio d points gradientTransform gradientUnits spreadMethod offset stop-color stop-opacity clipPathUnits maskUnits maskContentUnits filterUnits primitiveUnits stdDeviation in in2 result type values mode operator k1 k2 k3 k4 slope intercept amplitude exponent tableValues radius baseFrequency numOctaves seed stitchTiles dx dy patternTransform patternUnits patternContentUnits href xlink:href'.split(
+  'x y x1 y1 x2 y2 cx cy rx ry r fx fy fr width height viewBox preserveAspectRatio d points gradientTransform gradientUnits spreadMethod offset stop-color stop-opacity clipPathUnits maskUnits maskContentUnits filterUnits primitiveUnits stdDeviation in in2 result type values mode operator k1 k2 k3 k4 slope intercept amplitude exponent tableValues radius baseFrequency numOctaves seed stitchTiles dx dy patternTransform patternUnits patternContentUnits href xlink:href'.split(
     ' ',
   ),
 )
 
-const position = new Set('x y x1 y1 x2 y2 cx cy rx ry r fx fy width height'.split(' '))
-
-function attributes(fields: string[], root: boolean) {
+function attributes(fields: string[]) {
   const a: Attrs = Object.create(null)
-  const set = (key: string, value: string) => {
-    if (position.has(key) && !value.includes('%')) {
-      const n = length(value, defaultFont, 0)
-      if (n !== undefined && !/(?:em|ex|ch|cap|ic)$/i.test(value)) value = String(root ? Math.round(n) : n)
-      else if (root && (key === 'width' || key === 'height')) return
-    }
-    a[key] = value
-  }
-  for (let i = 0; i < fields.length; i += 2) {
-    const key = fields[i],
-      value = fields[i + 1]
-    set(key, value)
-    if (key === 'style')
-      for (const rule of value.split(';')) {
-        const j = rule.indexOf(':')
-        if (j > 0) set(rule.slice(0, j).trim().toLowerCase(), rule.slice(j + 1).trim())
-      }
-  }
+  for (let i = 0; i < fields.length; i += 2) a[fields[i]] = fields[i + 1]
   if (!a.href && !a['xlink:href']) {
     for (const key of Object.keys(a)) {
       if (key.startsWith('xmlns:') && a[key] === 'http://www.w3.org/1999/xlink') {
@@ -52,16 +32,6 @@ function attributes(fields: string[], root: boolean) {
         if (href !== undefined) a['xlink:href'] ??= href
       }
     }
-  }
-  if (root && a.width && a.height) {
-    if (
-      a.viewBox
-        ?.trim()
-        .split(/[\s,]+/)
-        .join(' ') === `0 0 ${a.width} ${a.height}`
-    )
-      delete a.viewBox
-    return { width: a.width, height: a.height, ...a }
   }
   return a
 }
@@ -71,10 +41,18 @@ export function open(tag: string, attrs: Attrs, text: boolean) {
   let result = `<${tag}`
   if (tag === 'svg')
     result += ' xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+  if (tag === 'svg' && attrs.display !== 'none' && attrs['background-color']) {
+    const bg = attrs['background-color']
+    const rgba = color(/^currentcolor$/i.test(bg) ? (attrs.color ?? 'black') : bg)
+    if (rgba !== undefined) result += ` style="background-color:#${rgba.toString(16).padStart(8, '0')}"`
+  }
   for (const [key, raw] of Object.entries(attrs)) {
     if (!paint.has(key) && (text || !geometry.has(key))) continue
     let value = raw
-    if (/^(?:fill|stroke|color|stop-color|flood-color)$/.test(key) && /^\s*hsla?\(/i.test(value)) {
+    if (
+      /^(?:fill|stroke|color|stop-color|flood-color)$/.test(key) &&
+      /^\s*(?:hsla?|color(?:-mix)?|oklch|oklab|lch|lab|hwb)\(/i.test(value)
+    ) {
       const rgba = color(value)
       if (rgba !== undefined) value = `#${rgba.toString(16).padStart(8, '0')}`
     }
@@ -113,7 +91,7 @@ export function svgMetadata(
   return render(job(w, h, commands, [data], format))
 }
 
-export function documentTree(data: Buffer) {
+export function documentTree(data: Buffer, embedded: (uri: string) => string) {
   const tokens: Event[] = JSON.parse(svgMetadata(data, 1, 1, 'svgEvents', getTextRenderer()).toString())
   const ids = new Map<string, Element>()
   const stack: Element[] = []
@@ -123,7 +101,13 @@ export function documentTree(data: Buffer) {
   for (const t of tokens) {
     if (t.close) stack.pop()
     else if (t.tag) {
-      const el: Element = { tag: t.tag, attrs: attributes(t.attrs, !root), children: [] }
+      const el: Element = { tag: t.tag, attrs: attributes(t.attrs), children: [] }
+      if (el.tag === 'image') {
+        for (const key of ['href', 'xlink:href']) {
+          const uri = el.attrs[key]
+          if (uri && /^data:image\/svg\+xml[;,]/i.test(uri)) el.attrs[key] = embedded(uri)
+        }
+      }
       root ??= el
       if (el.tag === 'use') hasUse = true
       stack.at(-1)?.children.push(el)
@@ -136,7 +120,18 @@ export function documentTree(data: Buffer) {
     }
   }
   if (!root) throw Error()
-  if (sheets.length) applyStyles(root, sheets)
+  const instanceStyle = applyStyles(root, sheets, hasUse)
+  const a = root.attrs
+  if (a.width && a.height) {
+    if (
+      a.viewBox
+        ?.trim()
+        .split(/[\s,]+/)
+        .join(' ') === `0 0 ${a.width} ${a.height}`
+    )
+      delete a.viewBox
+    root.attrs = { width: a.width, height: a.height, ...a }
+  }
   // The rasterizer applies transforms on child elements. Preserve the
   // viewport on the root and place its transform outside each child.
   const transform = root.attrs.transform
@@ -150,7 +145,7 @@ export function documentTree(data: Buffer) {
       }
   }
   if (root.attrs.display === 'none') root.children = []
-  return { root, ids, hasUse }
+  return { root, ids, hasUse, instanceStyle }
 }
 
 // Collapse chains of same-type gradients without recursively walking the
@@ -295,13 +290,4 @@ export function expansionGuard(root: Element, ids: Map<string, Element>) {
   for (const [el, n] of costs)
     if (el.tag === 'use' && (n.visits > visitLimit || n.work > limit)) blocked.add(el)
   return blocked
-}
-
-export function length(value: string | undefined, font: FontStyle, reference: number) {
-  const match = value?.trim().match(/^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)([a-z]*|%)$/i)
-  if (!match) return
-  const scale = match[2] === '%' ? reference / 100 : factor(match[2].toLowerCase() || 'px', font, true)
-  if (scale === undefined) return
-  const n = Number(match[1]) * scale
-  return Number.isFinite(n) ? n : undefined
 }

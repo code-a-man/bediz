@@ -30,16 +30,8 @@ Already using `@napi-rs/canvas`? Start by [changing the import](packages/bediz/R
 
 ## Drawing and PNG output
 
-On Apple M4, [Bediz 0.0.2](BENCHMARK.md#measured-build) encoded **873 PNGs/s** at default settings, compared with **125 PNGs/s** for `@napi-rs/canvas` 1.2.1. The test includes importing the same RGBA image into a fresh canvas for each export.
+Bediz 0.0.3 includes HarfBuzz on Linux and can use installed fonts for missing Japanese, Chinese and Korean glyphs. To control the appearance of text across systems, [register your own fonts](packages/bediz/README.md#installation).
 
-![Drawing and PNG operations per second](docs/assets/throughput.svg)
-
-## Real-world scenarios
-
-Each request draws a report, adds a watermark, resizes a thumbnail or builds a profile card, then encodes the result as a PNG.
-
-![PNG images per second for four real-world workloads](docs/assets/scenarios.svg)
-
-[See all benchmarks, Linux results, CPU time, memory use and sample images](BENCHMARK.md)
+The [0.0.3 benchmark report](BENCHMARK.md) covers 44 workloads on Apple M4 and Linux x64. Each timed profile card uses a different name, rank, level, XP value and avatar. The report includes the raw throughput from all four rounds and explains what the timers cover.
 
 [MPL-2.0](LICENSE) · [Copyright](NOTICE) · [Third-party notices](packages/bediz/vendor/) · [Space Grotesk license](assets/OFL.txt)

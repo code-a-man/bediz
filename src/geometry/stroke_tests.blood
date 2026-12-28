@@ -307,3 +307,75 @@ test "SVG path numbers retain small nonzero coordinates" {
     p.line_to(1.0,-0.000002384185791015625)
     assert p.to_svg() == "M0 0L1 -2.3841858e-06"
 }
+
+test "compound miter offsets match independent contours after failed curve fits" {
+    // The stationary cubic cannot supply a tangent after the first line.
+    let path = Path.from_svg("M2 4Q8 1 12 8L3 10Z M20 4H24C24 4 24 4 24 4H30Z M35 3Q42 7 35 11Z M38 14Q40 18 48 11")
+    let style = Stroke { width: 3.5, join: .Miter }
+    let tol = flatness(Matrix {})
+    let together = stroke_outline(path,style,tol,true)
+    let expected = Path.new()
+    for i in 0..path.contours.len() {
+        let part = stroke_outline(path,style,tol,true,i,i+1)
+        expected.append_path(move part,Matrix {})
+    }
+    assert together.equals(expected)
+}
+
+test "round strokes keep closed glyph outlines connected" {
+    let p = Path.from_svg("M8 8H24Q32 8 32 16V32H8Z M16 16H24V24H16Z")
+    let style = Stroke { width: 6.0, join: .Round }
+    for grid in [false, true] {
+        let shape = stroke_outline(p,style,flatness(Matrix {}),grid)
+        assert shape.contours.len() == 4
+        let c = Canvas.new(40,40)?
+        c.fill_path(shape,0xffffff80,.NonZero)
+        assert (c.pixel(5,5)&255) < 64 && c.pixel(6,6) == 0xffffff80
+        assert c.pixel(9,9) == 0xffffff80 && c.pixel(20,20) == 0
+        assert c.pixel(32,16) == 0xffffff80
+    }
+}
+
+test "acute round corners and reversals stay on the grid rasterizer" {
+    let style = Stroke { width: 8.0, join: .Round }
+    for data in ["M8 12L32 12L8 24Z", "M8 12H32Z", "M32 12H8Z"] {
+        let shape = stroke_outline(Path.from_svg(data),style,flatness(Matrix {}),true)
+        let c = Canvas.new(40,32,0,false,.Browser)?
+        let mask = Mask { bytes: [] }
+        assert grid_polygon(mut c,shape,0xffffff80,.NonZero,false,mut mask)
+        assert c.pixel(34,12) == 0xffffff80 && c.pixel(35,8) == 0
+        assert c.pixel(5,12) == 0xffffff80 && c.pixel(20,12) == 0xffffff80
+    }
+}
+
+test "closed bevel strokes avoid a separate box per flattened segment" {
+    let p = Path.from_svg("M-4 8H20Q32 8 32 20V32H-4Z")
+    let style = Stroke { width: 8.0, join: .Bevel }
+    let shape = stroke_outline(p, style, flatness(Matrix {}))
+    assert shape.contours.len() == 2
+    let c = Canvas.new(40,40)?
+    c.fill_path(shape,0xffffff80,.NonZero)
+    assert c.pixel(0,8) == 0xffffff80 && c.pixel(8,20) == 0
+    assert c.pixel(33,33) == 0xffffff80 && c.pixel(35,35) == 0
+}
+
+test "clipped gradient strokes share solid coverage across curves and round caps" {
+    let p = Path.from_svg("M-8 14H18Q32 14 32 30H-8Z M10 38H48")
+    let paint = Paint.linear(0.0,0.0,40.0,0.0)
+    paint.add_stop(0.0,0xff0000ff)?
+    paint.add_stop(1.0,0x0000ffff)?
+    for join in [Join.Round, Join.Bevel, Join.Miter] {
+        let style = Stroke { width: 6.0, cap: .Round, join }
+        let solid = Canvas.new(40,48,0,false,.Browser)?
+        let gradient = Canvas.new(40,48,0,false,.Browser)?
+        solid.stroke_path(p,0xffffffff,style)
+        gradient.stroke_paint(p,paint,style)
+        assert (gradient.pixel(0,14)&255) == 255
+        assert (gradient.pixel(8,38)&255) == 255 && gradient.pixel(6,38) == 0
+        for i in 0..solid.surface.pixels.len() {
+            let a = (solid.surface.pixels[i]&255).to_i64()
+            let b = (gradient.surface.pixels[i]&255).to_i64()
+            assert (a-b).abs() <= 1
+        }
+    }
+}

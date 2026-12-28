@@ -1,4 +1,5 @@
 // Measure full synchronous PNG output and compare decoded premultiplied pixels.
+import { unique } from './unique.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -23,7 +24,7 @@ function draw(api, blur, i) {
   const ctx = canvas.getContext('2d')
   if (avatar) {
     ctx.filter = 'grayscale('+(20+i%16*5)+'%)'+(blur?' blur('+blur+'px)':'')
-    ctx.drawImage(api.image,28,28)
+    ctx.drawImage(api.image,28+Math.floor(i/16),28)
     return pngSync(canvas,{ compressionLevel:1, filters:8 })
   }
   if (filtering) ctx.filter = 'grayscale(60%) contrast(1.2) blur('+blur+'px)'
@@ -38,7 +39,7 @@ function draw(api, blur, i) {
   ctx.shadowColor = '#15246088'
   ctx.fillStyle = '#f3fbff'
   ctx.beginPath()
-  ctx.roundRect(47,65,80+(i%16)*13,14,7)
+  ctx.roundRect(47,65,80+(i*37%112)*2,14,7)
   ctx.fill()
   return pngSync(canvas,{ compressionLevel:1, filters:8 })
 }
@@ -49,10 +50,12 @@ if (engines.includes(process.argv[2])) {
   for (let i=0;i<12;i++) draw(api,blur,i)
   const cpu = process.cpuUsage()
   const start = performance.now()
-  let bytes = 0
-  for (let i=0;i<frames;i++) bytes += draw(api,blur,i).length
+  const outputs = []
+  for (let i=0;i<frames;i++) outputs.push(draw(api,blur,i+12))
   const fps = frames*1000/(performance.now()-start)
   const used = process.cpuUsage(cpu)
+  unique(outputs,frames)
+  const bytes=outputs.reduce((n,p)=>n+p.length,0)
   console.log(JSON.stringify({fps,bytes:bytes/frames,cpuMs:(used.user+used.system)/1000,rss:process.resourceUsage().maxRSS/1024}))
 } else {
   const results = []
@@ -79,7 +82,7 @@ if (engines.includes(process.argv[2])) {
     const apis = [await load('bediz'), await load(other)]
     for (const {summary} of results) {
       let max = 0, error = 0, count = 0
-      for (let i=0;i<16;i++) {
+      for (let i=0;i<112;i++) {
         const [a,b] = apis.map((api,index) => {
           const bytes = draw(api,summary.blur,i)
           if (i === 0 && (index || other === 'napi')) {

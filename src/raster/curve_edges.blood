@@ -22,10 +22,12 @@ priv fn edge_point(p: Point) -> Point {
     Point { x: (p.x*256.0).floor()/256.0, y: (p.y*256.0).floor()/256.0 }
 }
 
+@inline(always)
+@overflow(trap)
 priv fn curve_rise(slope: i64, dx: i64, dy: i64) -> i64 {
     let rate = (slope >> 10).abs()
     if rate == 0 { return 0 }
-    if rate < 1024 { return 4194304/rate }
+    if rate < 1024 { return grid_recip(rate) }
     grid_ratio(dy,dx).abs()
 }
 

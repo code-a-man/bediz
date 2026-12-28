@@ -101,6 +101,10 @@ export class CanvasPattern {
 export type Style = string | CanvasGradient | CanvasPattern
 function paint(frame: Frame, style: Style, rgba: number) {
   if (typeof style === 'string') return [rgba]
+  return paintResource(frame, style)
+}
+
+function paintResource(frame: Frame, style: CanvasPattern | CanvasGradient) {
   const p = patterns.get(style as CanvasPattern)
   if (p) {
     let bitmap: Bitmap
@@ -350,13 +354,16 @@ export class Frame {
     // Collapse completed paints when source snapshots dwarf the target.
     // Replay the current path, clip and state stack over the saved pixels.
     if (this.bytes >= 32 * 1024 * 1024 && this.bytes > this.w * this.h * 8 && !this.empty && paints.has(op)) {
-      const half = this.colorType === 'float16'
-      const read = this.alpha || half ? undefined : [0, 0, this.w, this.h]
-      const pixels = render(
-        job(this.w, this.h, this.commands, this.resources, half ? 'data' : 'raw', undefined, read),
-      )
-      this.replacePixels(pixels, half)
+      this.#collapse()
     }
+  }
+  #collapse() {
+    const half = this.colorType === 'float16'
+    const read = this.alpha || half ? undefined : [0, 0, this.w, this.h]
+    const pixels = render(
+      job(this.w, this.h, this.commands, this.resources, half ? 'data' : 'raw', undefined, read),
+    )
+    this.replacePixels(pixels, half)
   }
   // A complete putImageData ignores the current clip and transform. Keep
   // drawing state and paths, but no earlier paint can affect these pixels.
@@ -378,20 +385,26 @@ export class Frame {
   fill() {
     return paint(this, this.state.fillStyle, this.state.rgba)
   }
-  pen() {
+  // Append fixed-size pen fields directly to a new command. Keep
+  // variable-length dashes and paint data out of function arguments.
+  pen(args: number[] = []) {
     const s = this.state
-    return [
+    args.push(
       s.lineWidth,
       caps.indexOf(s.lineCap),
       joins.indexOf(s.lineJoin),
       s.miterLimit,
       s.lineDashOffset,
       s.dash.length,
-      ...s.dash,
-    ]
+    )
+    return s.dash.length ? [...args, ...s.dash] : args
   }
-  stroke() {
-    return [...this.pen(), ...paint(this, this.state.strokeStyle, this.state.strokeRgba)]
+  stroke(prefix?: number[]) {
+    const args = this.pen(prefix)
+    const s = this.state
+    if (typeof s.strokeStyle !== 'string') return [...args, ...paintResource(this, s.strokeStyle)]
+    args.push(s.strokeRgba)
+    return args
   }
   resource(data: Buffer) {
     const index = this.resources.indexOf(data)
@@ -412,6 +425,23 @@ export class Frame {
     // Immutable and private. Repeated worker jobs can share the snapshot,
     // while further drawing invalidates it and allocates a new one.
     if (this.snapshot?.length !== this.w * this.h * (half ? 8 : 4)) {
+      // Write directly into the shared snapshot for large RGBA sources.
+      // Opaque and float canvases require the normal source conversion.
+      const area = this.w * this.h
+      if (
+        !half &&
+        this.alpha &&
+        this.colorType === 'unorm8' &&
+        !this.font &&
+        !this.vector &&
+        area >= 65536 &&
+        area <= 4194304
+      ) {
+        this.snapshot = render(
+          job(this.w, this.h, this.commands, this.resources, 'raw', undefined, 'snapshot'),
+        )
+        return this.snapshot
+      }
       const pixels = render(job(this.w, this.h, this.commands, this.resources, half ? 'data' : 'raw'))
       this.snapshot = Buffer.from(new SharedArrayBuffer(pixels.length))
       this.snapshot.set(pixels)

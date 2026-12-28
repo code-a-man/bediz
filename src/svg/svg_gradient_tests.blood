@@ -70,3 +70,10 @@ test "SVG radial gradients with zero radius paint the final stop" {
     c.draw_svg(data,[0.0,0.0])?
     assert c.pixel(6,6) == 0x0000ffff && c.pixel(2,7) == 0x0000ffff
 }
+
+test "SVG currentColor shapes retain adjacent radial paints" {
+    let data = b"<svg width='32' height='16' color='red'><defs><radialGradient id='g'><stop stop-color='blue'/><stop offset='1' stop-color='blue'/></radialGradient></defs><rect width='16' height='16' fill='url(#g)'/><rect x='16' width='16' height='16' fill='currentColor'/></svg>"
+    let bytes = svg_tile(data,32,16,32,16,false)?
+    assert std.bytes.load_u32_be(bytes,(8*32+8)*4) == 0x0000ffff
+    assert std.bytes.load_u32_be(bytes,(8*32+24)*4) == 0xff0000ff
+}

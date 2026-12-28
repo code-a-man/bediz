@@ -82,7 +82,9 @@ priv fn fit_offset(a: OffsetRay, mid: OffsetRay, b: OffsetRay, tolerance: f64) -
     for _ in 0..16 {
         let t = (lo+hi)*0.5
         let delta = delta_point(quad_at(a.p,q,b.p,t,t),mid.p)
-        if delta.x.hypot(delta.y) <= tolerance*(1.0-(2.0*t-1.0).abs()) { return .Some(q) }
+        // Reject outside the tolerance square before computing the exact distance.
+        let limit = tolerance*(1.0-(2.0*t-1.0).abs())
+        if delta.x.abs() <= limit && delta.y.abs() <= limit && delta.x.hypot(delta.y) <= limit { return .Some(q) }
         if delta.x*(b.p.x-a.p.x)+delta.y*(b.p.y-a.p.y) < 0.0 { lo = t } else { hi = t }
     }
     .None
@@ -100,8 +102,8 @@ priv fn parallel_curve(mut pieces: Vec<ParallelSegment>, src: OffsetSource, radi
     let center = midpoint(a.p,b.p)
     // A cubic inflection can hide at the chord midpoint. Its middle
     // tangent must also be parallel before collapsing it to a line.
-    if (mid.p.x-center.x).hypot(mid.p.y-center.y) <= tolerance && cross32(a.tangent,b.tangent) == 0.0 &&
-        cross32(a.tangent,mid.tangent) == 0.0 && dot32(a.tangent,mid.tangent) > 0.0 {
+    if cross32(a.tangent,b.tangent) == 0.0 && cross32(a.tangent,mid.tangent) == 0.0 &&
+        dot32(a.tangent,mid.tangent) > 0.0 && (mid.p.x-center.x).hypot(mid.p.y-center.y) <= tolerance {
         pieces.push(ParallelSegment { a: a.p,b: b.p })
         return true
     }

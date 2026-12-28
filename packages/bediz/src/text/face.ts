@@ -120,7 +120,7 @@ export function descriptors(input?: FontFaceDescriptors): Selection | undefined 
   if (w && wd && a) return { weight: w, width: wd, angle: a }
 }
 
-export function readFace(source: Buffer): Face | undefined {
+export function readFace(source: Buffer, registered = false): Face | undefined {
   try {
     let data = source
     const signature = source.readUInt32BE(0)
@@ -132,7 +132,8 @@ export function readFace(source: Buffer): Face | undefined {
       const tables = brotliDecompressSync(packed, { maxOutputLength: info.readUInt32BE(8) })
       data = render(job(1, 1, [], [source, tables], 'woff2'))
     }
-    const u = render(job(1, 1, [], [data], 'font'))
+    const commands = registered ? [{ op: 'registerFont', args: [], text: '' }] : []
+    const u = render(job(1, 1, commands, [data], 'font'))
     const ic = u.readDoubleBE(24)
     const units = {
       ex: u.readDoubleBE(0),

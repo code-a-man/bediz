@@ -352,6 +352,29 @@ function matchFace(style: FontStyle) {
   syncFonts()
   const cached = resolved.get(style)
   if (cached?.revision === revision) return cached.face
+  // A single registered face needs no CSS ranking, system fallback or
+  // feature expansion. Keep the same revision check as the general matcher.
+  if (
+    renderer === 'portable' &&
+    style.settings === defaults &&
+    style.adjust === undefined &&
+    !style.localFace &&
+    style.names.length === 1
+  ) {
+    const name = style.names[0]
+    const entries = families.get(name.startsWith('"') ? name.slice(1, -1) : name)?.entries
+    if (entries?.length === 1 && !entries[0].installed) {
+      const face = entries[0].face
+      const flags = synthesis(style, face, false)
+      const candidates = [{ face, flags, size: style.size, installed: false, tracking: 0 }]
+      resolved.set(style, { revision, face, candidates })
+      return face
+    }
+  }
+  return matchFamilies(style)
+}
+
+function matchFamilies(style: FontStyle) {
   const candidates: Match[] = []
   const features = fontFeatures(style.settings)
   function include(face: Face, installed: boolean, directory = false) {
@@ -471,12 +494,24 @@ export function fontUnits(style: FontStyle) {
   }
   return units
 }
-export const complexScript = /[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Devanagari}]/u
+const complexScript =
+  /[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Devanagari}\p{Script=Grantha}\p{Script=Tai_Tham}]/u
+
+// Skip Unicode property expansion for Latin, Greek, Cyrillic and CJK
+// ranges that cannot belong to any of the contextual scripts above.
+export function needsShaping(text: string) {
+  return /[\u0590-\u2fff\ua000-\uabff\ud7a4-\uffff]/.test(text) && complexScript.test(text)
+}
 
 export function resolveFont(style: FontStyle, measuring = false, text?: string, face = matchFace(style)) {
   if (!face) throw new Error('No usable OpenType font. Register a font with GlobalFonts.')
   // Contextual shaping can select outlines missing from a compact instance.
-  if (text && complexScript.test(text)) return face.data
+  if (!measuring && !face.axes.length && face.data.length <= 1048576) return face.data
+  if (text && needsShaping(text)) return face.data
+  return resolveInstance(style, measuring, text, face)
+}
+
+function resolveInstance(style: FontStyle, measuring: boolean, text: string | undefined, face: Face) {
   if (face.axes.length) {
     const current = instance(face, style, text ?? '')
     if (current) return current.data

@@ -251,6 +251,27 @@ test "gradient rectangles match the general path for scaled, clipped and short r
     }
 }
 
+test "axis ramps match scalar dithering at hard stops and partial blocks" {
+    for vertical in [false,true] {
+        let g = if vertical { Paint.linear(0.0,2.5,0.0,14.5) } else { Paint.linear(4.5,0.0,28.5,0.0) }
+        g.add_stop(0.0,0x112233ff)?
+        g.add_stop(0.5,0xb0a091ff)?
+        g.add_stop(0.5,0xff0011ff)?
+        g.add_stop(1.0,0x778899ff)?
+        g.set_dither(true)
+        let c = Canvas.new(39,18)?
+        c.fill_paint_rect(3.0,0.0,35.0,18.0,g)
+        for y in 0..18u64 {
+            for x in 0..39u64 {
+                let expected = if x < 3 || x >= 38 { 0u32 } else {
+                    sample(g,x.to_f64()+0.5,y.to_f64()+0.5,x,y)
+                }
+                assert c.surface.pixels[y*39+x] == expected
+            }
+        }
+    }
+}
+
 test "ordered gradient dithering has no alpha noise, repeats at eight and averages to the exact midpoint" {
     let g = Paint.linear(0.0, 0.0, 1.0, 0.0)
     g.add_stop(0.0, 0x000000ff)?
@@ -436,6 +457,27 @@ test "vector gradient clamps match scalar sampling at repeated stops and overflo
         for y in 0..7u64 {
             for x in 0..65u64 {
                 assert c.surface.pixels[y*65+x] == sample(g,x.to_f64()+0.5,y.to_f64()+0.5,x,y)
+            }
+        }
+    }
+}
+
+test "wide linear and reflected radial rows preserve dither across block boundaries" {
+    for kind in 0..3u32 {
+        let g = match kind {
+            0 => Paint.linear(0.0,0.0,520.0,17.0),
+            1 => Paint.radial(4.5,4.0,0.0,4.5,4.0,520.0)?,
+            _ => Paint.radial(6.0,4.5,520.0,6.0,4.5,0.0)?
+        }
+        g.add_stop(0.0,0x131c41ff)?
+        g.add_stop(0.55,0xef6c3fff)?
+        g.add_stop(1.0,0xffd985ff)?
+        g.set_dither(true)
+        let c = Canvas.new(521,9)?
+        c.fill_paint_rect(1.0,0.0,519.0,9.0,g)
+        for y in 0..9u64 {
+            for x in 1..520u64 {
+                assert c.surface.pixels[y*521+x] == sample(g,x.to_f64()+0.5,y.to_f64()+0.5,x,y)
             }
         }
     }

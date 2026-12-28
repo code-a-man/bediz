@@ -234,3 +234,54 @@ test('SVG export serializes absolute paths and one translated outline for each v
   expect(output).toContain('<path transform="translate(10 40)" d="M')
   expect(output).toMatch(/<path transform="translate\([\d.]+ 40\)" d=""\/>/)
 })
+
+test('SVG font shorthand and a later longhand select the registered outline and size', () => {
+  const draw = (style: string) =>
+    convertSVGTextToPath(`<svg width="200" height="60"><text x="5" y="40" style="${style}">AV</text></svg>`)
+  const standard = draw('font-family:Kart;font-size:32px;font-weight:700')
+  expect(draw('--label:700 32px/1.25 Kart;font:var(--label)')).toEqual(standard)
+  expect(draw('font:700 18px Kart;font-size:32px')).toEqual(standard)
+})
+
+test('middle baseline applies half the x-height once to each glyph and tspan', () => {
+  const svg = convertSVGTextToPath(
+    doc('<g style="dominant-baseline:middle"><text x="5" y="25">a<tspan>b</tspan></text></g>'),
+  )
+  const ys = [...svg.toString().matchAll(/translate\([^ ]+ ([^)]+)\)/g)].map((m) => Number(m[1]))
+  expect(ys).toHaveLength(2)
+  expect(ys[0]).toBeGreaterThan(31)
+  expect(ys[0]).toBeLessThan(36)
+  expect(ys[1]).toBe(ys[0])
+})
+
+test('a label-heavy chart keeps radial gradients at large output sizes', async () => {
+  const chart = Buffer.from(`<svg width="1440" height="810" style="background:white">
+    <defs><radialGradient id="ink"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient></defs>
+    <rect width="200" height="200" fill="url(#ink)"/>
+    <text x="20" y="300" style="font:18px Kart">${'Revenue '.repeat(12)}</text>
+  </svg>`)
+  const image = new Image()
+  image.src = chart
+  await image.decode()
+  const ctx = createCanvas(1440, 810).getContext('2d')
+  ctx.drawImage(image, 0, 0, 1440, 810)
+  const data = ctx.getImageData(100, 100, 1, 1).data
+  expect(data[0]).toBeGreaterThan(240)
+  expect(data[1]).toBe(0)
+  expect(data[2]).toBeLessThan(15)
+})
+
+test('central baseline and text edges use the selected font metrics', () => {
+  const ctx = createCanvas(200, 60).getContext('2d')
+  ctx.font = '32px Kart'
+  const m = ctx.measureText('M')
+  const y = (baseline: string) =>
+    Number(
+      convertSVGTextToPath(doc(`<text dominant-baseline="${baseline}" y="25">M</text>`))
+        .toString()
+        .match(/translate\([^ ]+ ([^)]+)\)/)?.[1],
+    )
+  expect(y('central')).toBeCloseTo(25 + (m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2)
+  expect(y('text-before-edge')).toBeCloseTo(25 + m.fontBoundingBoxAscent)
+  expect(y('text-after-edge')).toBeCloseTo(25 - m.fontBoundingBoxDescent)
+})

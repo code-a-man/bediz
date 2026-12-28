@@ -213,11 +213,18 @@ priv fn span(mut s: Surface, y: u64, start: u64, end: u64, color: u32, coverage:
             for pixel in mut run { pixel = src }
         } else {
             let buf = s.pixels.view_of_mut()
-            let source = word4(src)
-            let alpha = word4(keep)
-            while i+4 <= stop {
+            let source = std.simd.u32x8.splat(src)
+            let alpha = std.simd.u32x8.splat(keep)
+            while i+8 <= stop {
+                let dst = std.simd.u32x8.load_slice(buf,i)
+                // A translucent span on a blank backdrop needs no destination scaling.
+                let out = if (dst != 0u32).bitmask() == 0 { source } else { source+scale_mask8(dst,alpha) }
+                std.simd.u32x8.store_slice(out,mut buf,i)
+                i += 8
+            }
+            if i+4 <= stop {
                 let dst = std.simd.u32x4.load_slice(buf, i)
-                std.simd.u32x4.store_slice(source + scale4(dst, alpha), mut buf, i)
+                std.simd.u32x4.store_slice(word4(src) + scale4(dst, word4(keep)), mut buf, i)
                 i += 4
             }
             while i < stop {

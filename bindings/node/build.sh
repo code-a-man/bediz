@@ -27,6 +27,16 @@ if ! cmp -s build-avif.sh "$avif/recipe" || [ ! -f "$avif/lib/libavif.a" ] || [ 
   cp build-avif.sh "$avif/recipe"
 fi
 
+hb=../../.build/harfbuzz-$target
+if [ "${target#linux-}" != "$target" ] && [ "${BEDIZ_SYSTEM_HARFBUZZ:-0}" != 1 ]; then
+  if ! cmp -s build-harfbuzz.sh "$hb/recipe" || [ ! -f "$hb/harfbuzz.o" ] || [ ! -f "$hb/include/hb.h" ]; then
+    sh build-harfbuzz.sh "$hb"
+    cp build-harfbuzz.sh "$hb/recipe"
+  fi
+else
+  hb=
+fi
+
 out=../../packages/bediz/dist
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.build.XXXXXXXX")
@@ -44,6 +54,9 @@ else
   blood build addon --emit staticlib --opt 3 -o "$tmp/bediz.a"
 fi
 
+if [ -n "$hb" ]; then
+  set -- -DBEDIZ_BUNDLED_HARFBUZZ -I"$hb/include"
+fi
 for src in avif text_layout system_font; do
   cc "$@" -std=c11 -O2 -fPIC -I"$avif/include" -c "$src.c" -o "$tmp/$src.o"
 done
@@ -69,7 +82,9 @@ case "$target" in
   linux-*)
     # A worker can release the last Node handle before Blood's thread-local
     # destructors run. Keep their code mapped until process exit.
-    cc -shared -Wl,-z,nodelete -Wl,--whole-archive "$tmp/bediz.a" -Wl,--no-whole-archive \
+    set --
+    if [ -n "$hb" ]; then set -- "$hb/harfbuzz.o" -Wl,--gc-sections; fi
+    cc -shared "$@" -Wl,-z,nodelete -Wl,--whole-archive "$tmp/bediz.a" -Wl,--no-whole-archive \
       "$tmp/system_font.o" "$tmp/text_layout.o" "$tmp/avif.o" -Wl,--exclude-libs,libavif.a:libaom.a \
       "$avif/lib/libavif.a" "$avif/lib/libaom.a" -lm -lpthread -o "$tmp/bediz.node"
     # Drop absolute NASM source paths while retaining function symbols.

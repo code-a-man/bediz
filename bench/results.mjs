@@ -26,7 +26,7 @@ function metrics(samples) {
   const latency = key => samples[0][key] == null ? '' : mid(s => s[key]) / (profile ? 1000 : 1)
   const rates = samples.map(s => s.fps)
   assert(rates.every(v => v > 0))
-  const bytes = s => profile ? s.sizes.reduce((a,b) => a+b, 0) / s.sizes.length : s.bytes ?? s.size
+  const bytes = s => profile && s.bytes == null ? s.sizes.reduce((a,b) => a+b, 0) / s.sizes.length : s.bytes ?? s.size
   return {
     fps: median(rates), min_fps: Math.min(...rates), max_fps: Math.max(...rates), rounds: samples.length,
     p50_ms: latency(samples[0].p50ms == null ? 'p50' : 'p50ms'), p99_ms: latency('p99'),

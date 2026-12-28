@@ -31,27 +31,126 @@ priv fn full_image(a: [f64], w: u32, h: u32) -> bool {
     a[7] == 0.0 && a[8] == 0.0 && a[9] == a[1] && a[10] == a[2]
 }
 
+priv fn store_mask(input: Inputs, slot: u32, move mask: Vec<u8>, mut recorded: u64) needs { Node } fails { Invalid } {
+    if mask.len() == 0 || mask.len() > 1048576-recorded { return }
+    recorded += mask.len()
+    if input.snapshot != 0 { return save_update(input,slot,move mask)? }
+    let value = 0u64
+    if Node.buffer(input.env,mask.len(),mask,.None,mut value) != 0 ||
+        Node.set_element(input.env,input.resources,slot,Handle { raw:value }) != 0 { fail Invalid {} }
+}
+
+priv fn same_face(env: Handle, ref: u64, obj: Handle) -> bool needs { Node } {
+    let old = 0u64
+    let same = 0u8
+    ref != 0 && Node.deref(env,ref,mut old) == 0 && old != 0 &&
+        Node.equal(env,Handle { raw:old },obj,mut same) == 0 && same != 0
+}
+
+// One owned, validated font per isolate. Its weak key refers only to the
+// immutable registration snapshot, never the caller's original buffer.
+priv fn remember_face(env: Handle, mut enc: Encoders, face: u64, move fonts: Vec<bediz.GlyphCache>) needs { Node } {
+    if face == 0 || fonts.len() != 1 || fonts[0].font_data().len() > 16777216 { return }
+    let ref = 0u64
+    if Node.pin(env,Handle { raw:face },0,mut ref) != 0 { return }
+    if enc.read_face != 0 { let _ = Node.unpin(env,enc.read_face) }
+    enc.read_face = ref
+    enc.read_fonts = move fonts
+}
+
+// A single untransformed face with only solid glyph paints can start
+// with a small band of rows. These estimates only size the scratch buffer.
+// The tile and outline paths verify the actual mask bounds before painting.
+priv fn text_rows(req: Request) -> (u32,u32) {
+    let n = req.commands.len()
+    let full = (0u32,req.h)
+    if n < 3 || n > 18 || req.commands[0].op != "font" || req.commands[0].args.len() != 1 { return full }
+    let top = req.h.to_f64()
+    let bottom = 0.0
+    for cmd in req.commands.view_of()[1..n-1] {
+        let a = cmd.args.view_of()
+        let pad = 2.0
+        if cmd.op == "strokeText" && a.len() == 16 && a[11] == 1.0 && a[14] == 0.0 && a[9] > 0.0 && a[9] <= 64.0 {
+            pad += a[9]*0.5
+        } else if ((cmd.op == "recordStrokeText" && a.len() == 17) || (cmd.op == "strokeText" && a.len() == 16)) &&
+            a[10] == 0.0 && a[11] == 0.0 &&
+            a[14] == 0.0 && a[9] > 0.0 && a[9] <= 64.0 {
+            pad += a[9]
+        } else if cmd.op != "fillText" || a.len() != 10 { return full }
+        if !(a[2] > 0.0 && a[2] <= 192.0 && a[3] == 0.0 && a[5] == 0.0) || (a[8].to_u32()&38) != 0 { return full }
+        top = std.num.min(top,a[1]-a[2]-pad)
+        bottom = std.num.max(bottom,a[1]+a[2]*0.5+pad)
+    }
+    let first = std.num.clamp(top.floor(),0.0,req.h.to_f64()).to_u32()
+    let end = std.num.clamp(bottom.ceil(),0.0,req.h.to_f64()).to_u32()
+    if first >= end || end-first >= req.h-req.h/4 { return full }
+    (first,end-first)
+}
+
+priv fn finish_text_read(input: Inputs, target: u32, move pixels: bediz.Readback, mut result: u64,
+                         start: u64, total: u64, recycle: bool, read_face: u64, move fonts: Vec<bediz.GlyphCache>, slot: u32) needs { Node, std.Unsafe } fails { Invalid } {
+    sparse_result(input,target,pixels,start,total,mut result)?
+    let enc = std.hot.box_take<Encoders>(input.encoder)
+    if recycle { enc.read_pixels = move pixels }
+    if slot == 0 { remember_face(input.env,mut enc,read_face,move fonts) }
+    std.hot.box_put(input.encoder,move enc)
+}
+
+priv fn check_avif(options: [f64]) fails { Invalid } {
+    if options.len() != 5 || !(options[0] >= 0.0 && options[0] <= 100.0 && options[1] >= 0.0 &&
+        options[1] <= 100.0 && options[2] >= 0.0 && options[2] <= 10.0 && options[3] >= 1.0 &&
+        options[3] <= 64.0 && options[4] >= 0.0 && options[4] <= 3.0) { fail Invalid {} }
+}
+
 priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfDocument, scale: f64) -> Vec<u8> needs { Node, std.Unsafe } fails {
     Invalid, bediz.InvalidStop, bediz.DashError, bediz.PathOpError, image.Error, bediz.InvalidRadius, bediz.FontError, bediz.ImageDataError
 } {
     if req.format == "raw" && direct_read(req,input,mut result)? { return [] }
-    if (req.format == "png" || req.format == "jpeg") && req.commands.len() == 1 {
+    let single = (req.format == "png" || req.format == "jpeg") && req.commands.len() == 1
+    let codec = (req.format == "webp" || req.format == "avif") && req.commands.len() == 2 && req.commands[1].op == "codec"
+    if single || codec {
         let op = req.commands[0].op
         let a = req.commands[0].args.view_of()
         let put = op == "putImageData" && a.len() == 9 && a[1] == req.w.to_f64() && a[2] == req.h.to_f64() &&
             a[3] == 0.0 && a[4] == 0.0 && a[5] == 0.0 && a[6] == 0.0 && a[7] == a[1] && a[8] == a[2]
         if put || (op == "drawImage" && full_image(a,req.w,req.h)) {
             let addr = rgba_address(input,a)?
-            if req.format == "jpeg" {
-                // Opaque input is already in the JPEG encoder's byte order.
-                // Translucent pixels still need the canvas black matte.
+            if req.format != "png" {
+                // Opaque RGBA is already in encoder order. Translucent input
+                // still needs canvas rounding, or the JPEG black matte.
                 let n = req.w.to_u64()*req.h.to_u64()
                 if n > 0 && n <= image.MAX_RASTER_PIXELS && opaque_rgba(addr,n) {
-                    let data = Vec.filled<u8>(n*4,0)
+                    if req.format == "avif" {
+                        let options = req.commands[1].args.view_of()
+                        check_avif(options)?
+                        // The synchronous encoder reads the checked buffer
+                        // before any further call into Node.
+                        let size = 0u64
+                        let out = Node.avif_encode_rgba(addr,req.w,req.h,options[0].to_u32(),options[1].to_u32(),
+                            options[2].to_u32(),options[3].to_u32(),options[4].to_u32(),0,mut size)
+                        avif_result(input.env,out,size,mut result)?
+                        return []
+                    }
+                    if req.format == "webp" {
+                        let options = req.commands[1].args.view_of()
+                        if options.len() != 1 { fail Invalid {} }
+                        let data = Vec.filled<u8>(n*4,0)
+                        let _ = Node.copy(mut data,addr,n*4)
+                        return bediz.webp_encode(image.Image { w:req.w,h:req.h,pixels:move data },options[0])?
+                    }
+                    // Refill the entire JPEG input on every request. The encoder
+                    // only borrows it, so we can retain bounded scratch space.
+                    let enc = std.hot.box_take<Encoders>(input.encoder)
+                    defer std.hot.box_put(input.encoder,move enc)
+                    let data = move enc.rgba_source
+                    enc.rgba_source = []
+                    data.resize_u8(n*4,0)
                     let _ = Node.copy(mut data,addr,n*4)
                     let src = image.Image { w:req.w,h:req.h,pixels:move data }
-                    if req.level == 100 { return image.jpeg_encode(src,100)? }
-                    return image.jpeg_encode_420(src,req.level.to_u32())?
+                    let encoded = if req.level == 100 { image.jpeg_encode(src,100)? }
+                        else { image.jpeg_encode_420(src,req.level.to_u32())? }
+                    if n*4 <= 4194304 { enc.rgba_source = move src.pixels }
+                    return move encoded
                 }
             } else {
                 let enc = std.hot.box_take<Encoders>(input.encoder)
@@ -101,10 +200,21 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
         if end <= offset || req.commands[end-1].op != "codec" { fail Invalid {} }
         end -= 1
     }
+    let sparse = req.format == "raw" && input.snapshot == 0 && end > 0 && req.commands[end-1].op == "readInto"
     let opaque = req.commands.len() > 0 && req.commands[0].op == "opaque"
     let marker = if opaque { 1u64 } else { 0u64 }
     let half = !vector && end > marker && req.commands[marker].op == "float16"
-    let c = if vector { bediz.Canvas.new(1,1)? } else {
+    let recycle = sparse && !opaque && !half && background == 0 && req.w.to_u64()*req.h.to_u64() <= 1048576
+    let sprite_rows = if recycle { repeated_sprite_rows(req) } else { 0u32 }
+    let (first_row,rows) = if sprite_rows != 0 { (0u32,sprite_rows) }
+        else if recycle { text_rows(req) } else { (0u32,req.h) }
+    let c = if recycle {
+        let enc = std.hot.box_take<Encoders>(input.encoder)
+        let pixels = bediz.Readback.new()
+        std.mem.swap(mut pixels,mut enc.read_pixels)
+        std.hot.box_put(input.encoder,move enc)
+        bediz.Canvas.recycle_readback(req.w,rows,move pixels)?
+    } else if vector { bediz.Canvas.new(1,1)? } else {
         bediz.Canvas.new((req.w.to_f64()*factor).ceil().to_u32(),(req.h.to_f64()*factor).ceil().to_u32(),background,opaque,.Browser,
             if half { bediz.ColorType.Float16 } else { .Unorm8 })?
     }
@@ -113,6 +223,7 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
     let path = bediz.Path.new()
     let saved: Vec<bediz.Path> = []
     let fonts: Vec<bediz.GlyphCache> = []
+    let read_face = 0u64
     let slot = 0u32
     let recorded = 0u64
     // A resource is immutable for this replay. Import a sprite sheet once
@@ -127,13 +238,24 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
                  .SoftLight, .ColorDodge, .ColorBurn, .Hue, .Saturation, .Color, .Luminosity]
     let p3 = false
     let pristine = offset == 0
-    for cmd in req.commands.view_of()[offset..end] {
+    // A stroke followed by a fill often uses exactly the same glyph run.
+    // The request owns the text and all commands for the entire replay.
+    let layout = bediz.TextLayout {}
+    let shaped_at = end
+    let filled_at = end
+    for command_id in offset..end {
+        if sprite_rows != 0 && command_id >= end/2 && command_id+1 != end { continue }
+        let cmd = req.commands[command_id]
         let first = pristine
         pristine = false
         if vector && (req.w == 0 || req.h == 0) { break }
         let a = cmd.args.view_of()
         let n = a.len()
         let op = cmd.op
+        // Readback exits from inside the loop, before the export epilogue.
+        if op == "read" && slot != 0 && fonts[0].masks_changed() {
+            store_cache(input, slot, fonts[0].save_masks())?
+        }
         if op == "opaque" {
             if svg && vector { doc.rect(c,0.0,0.0,req.w.to_f64(),req.h.to_f64(),bediz.Paint.solid(255))? }
         } else if paper && (op == "url" || op == "destination" || op == "link") { pdf.annotate(op,a,cmd.text) }
@@ -237,12 +359,7 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
                 continue
             }
             let mask = c.record_fill(path,color,rule)
-            if mask.len() > 0 && mask.len() <= 1048576-recorded {
-                recorded += mask.len()
-                let value = 0u64
-                if Node.buffer(input.env,mask.len(),mask,.None,mut value) != 0 ||
-                    Node.set_element(input.env,input.resources,a[1].to_u32(),Handle { raw: value }) != 0 { fail Invalid {} }
-            }
+            store_mask(input,a[1].to_u32(),move mask,mut recorded)?
         } else if op == "replayFill" && n >= 2 && n <= 129 {
             let start = a[0].to_u32()
             for i in 1..n {
@@ -401,13 +518,37 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
             axes = if n == 3 { asset(input,a[2].to_u32())? } else { [] }
             face = a[0].to_u32()
             if vector { family = "${cmd.text}" }
-            let font = bediz.Font.for_drawing(asset(input, a[0].to_u32())?)?
+            shaped_at = end
             fonts.clear()
-            let cache = bediz.GlyphCache.new(move font, 1048576)
+            // Recorded faces are private immutable snapshots. Keep a weak
+            // reference to their identity, never a borrowed pointer to JS data.
+            read_face = 0
+            let bytes = if sparse && op == "font" && n == 1 {
+                if Node.element(input.env,input.resources,input.base+face,mut read_face) != 0 { fail Invalid {} }
+                let obj = Handle { raw:read_face }
+                let enc = std.hot.box_take<Encoders>(input.encoder)
+                let ref = enc.read_face
+                enc.read_face = 0
+                std.mem.swap(mut fonts,mut enc.read_fonts)
+                std.hot.box_put(input.encoder,move enc)
+                if ref != 0 {
+                    let hit = same_face(input.env,ref,obj)
+                    let _ = Node.unpin(input.env,ref)
+                    if hit && fonts.len() == 1 { slot = 0; continue }
+                }
+                let (addr,length) = buffer_info(input.env,obj)?
+                fonts.clear()
+                let data = Vec.filled<u8>(length,0)
+                let _ = Node.copy(mut data,addr,length)
+                move data
+            } else { asset(input,face)? }
+            let font = bediz.Font.for_drawing(move bytes)?
+            let cache = bediz.GlyphCache.new(move font, if sparse { 2097152u64 } else { 1048576u64 })
             slot = if op == "font" && n == 2 { a[1].to_u32() } else { 0u32 }
             if slot != 0 { cache.load_masks(c, asset(input, slot)?) }
             fonts.push(move cache)
-        } else if (op == "fillText" || op == "strokeText") && n >= 10 && fonts.len() == 1 {
+        } else if (op == "fillText" || op == "strokeText" || (op == "recordStrokeText" && n == 17 && !vector)) && n >= 10 && fonts.len() == 1 {
+            if command_id == filled_at { continue }
             let size = a[2]
             let flags = a[8].to_u32()
             let synthesis = bediz.FontSynthesis { italic: (flags&2) != 0, bold: (flags&4) != 0 }
@@ -416,10 +557,53 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
             fonts[0].set_spacing(spacing)
             let features = flags>>7
             fonts[0].set_features(if features == 0 { [] } else { asset(input,features-1)? })?
-            let layout = text_layout(fonts[0].font_data(),cmd.text,size,spacing.rtl,spacing.letter)
+            if shaped_at == end || req.commands[shaped_at].args[2] != size ||
+                req.commands[shaped_at].args[6] != spacing.letter || req.commands[shaped_at].args[8] != a[8] ||
+                req.commands[shaped_at].text != cmd.text {
+                layout = bediz.TextLayout {}
+                if std.os.target() is .MacOs && spacing.rtl && spacing.letter == 0.0 && spacing.word == 0.0 &&
+                    features == 0 && size > 0.0 && size <= 16384.0 {
+                    if (try fonts[0].plain_rtl_layout(cmd.text,size)) is .Ok(run) { layout = move run }
+                }
+                if layout.glyphs.len() == 0 {
+                    layout = text_layout(fonts[0].font_data(),cmd.text,size,spacing.rtl,spacing.letter)
+                }
+                shaped_at = if layout.glyphs.len() != 0 { command_id } else { end }
+            }
             let positioned = layout.glyphs.len() != 0
             let pos = fonts[0].place_text(cmd.text, size, a[0], a[1], alignment(a[4])?, baseline(a[5])?, a[3],layout)?
             let x = pos.x
+            if rows != req.h {
+                if op == "recordStrokeText" || (op == "strokeText" && a[11] == 0.0) {
+                    let mask = fonts[0].record_line(mut c,cmd.text,x,pos.y,size,paint_color(a[15],p3),
+                        pen(a[9..15])?,layout,first_row,req.h)?
+                    if mask.len() != 0 {
+                        if op == "recordStrokeText" { store_mask(input,a[16].to_u32(),move mask,mut recorded)? }
+                        continue
+                    }
+                } else {
+                    let width = if op == "strokeText" { a[9] } else { 0.0 }
+                    // Adjacent solid paints share the face and all nine placement and shaping arguments.
+                    let fill: Option<u32> = .None
+                    if op == "strokeText" && n == 16 && command_id+1 < end {
+                        let next = req.commands[command_id+1]
+                        let b = next.args.view_of()
+                        if next.op == "fillText" && b.len() == 10 && a[0..9].eq(b[0..9]) && next.text == cmd.text {
+                            fill = .Some(paint_color(b[9],p3))
+                        }
+                    }
+                    let color = paint_color(a[n-1],p3)
+                    if fill.is_some() && fonts[0].draw_tiles(mut c,cmd.text,layout,x,pos.y,size,color,width,first_row,req.h,fill)? {
+                        filled_at = command_id+1
+                        continue
+                    }
+                    // If both sets of masks do not fit together, try each paint independently.
+                    if fonts[0].draw_tiles(mut c,cmd.text,layout,x,pos.y,size,color,width,first_row,req.h)? { continue }
+                }
+                c.expand_text_rows(first_row,req.h)?
+                first_row = 0
+                rows = req.h
+            }
             if !positioned && !vector && features == 0 && platform.len() > 0 && (flags&16) != 0 && op == "fillText" && n == 10 && pos.scale_x == 1.0 &&
                 system_fill(mut c,platform.view_of(),axes.view_of(),cmd.text,a,pos.y,paint_color(a[9],p3),req.w,req.h) { continue }
             if pos.scale_x != 1.0 {
@@ -439,6 +623,18 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
                     let letters = fonts[0].svg_outline(cmd.text,x,pos.y,size)?
                     doc.path(c,letters,brush,.NonZero,style)?
                 } else { doc.text(c,cmd.text,x,pos.y,size,family,spacing,brush,style)? }
+            } else if (flags&6) == 0 && op == "fillText" && n == 10 &&
+                fonts[0].draw_tiles(mut c,cmd.text,layout,x,pos.y,size,paint_color(a[9],p3),0.0)? {
+                // All glyphs have been composited in visual order.
+            } else if (flags&6) == 0 && ((op == "strokeText" && n == 16) || (op == "recordStrokeText" && n == 17)) &&
+                a[9] > 0.0 && a[11] == 1.0 && a[14] == 0.0 &&
+                fonts[0].draw_tiles(mut c,cmd.text,layout,x,pos.y,size,paint_color(a[15],p3),a[9])? {
+                // The per-glyph cache replaces recording a full line mask.
+            } else if sparse && op == "recordStrokeText" && (flags&6) == 0 {
+                let ink = paint_color(a[15],p3)
+                let style = pen(a[9..15])?
+                let mask = fonts[0].record_line(mut c,cmd.text,x,pos.y,size,ink,style,layout)?
+                store_mask(input,a[16].to_u32(),move mask,mut recorded)?
             } else if !positioned && op == "fillText" && n == 10 && (flags&6) == 0 {
                 fonts[0].fill_text(mut c, cmd.text, x, pos.y, size, paint_color(a[9], p3))?
             } else {
@@ -446,9 +642,20 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
                 if op == "fillText" && n == 10 && (flags&20) == 20 && c.accepts_glyph_mask() {
                     c.fill_bold_text(letters,paint_color(a[9],p3))
                 } else if op == "fillText" { c.fill_paint(letters, paint(input, p3, a[9..n],true)?, .NonZero) }
-                else { stroke(mut c, input, p3, letters, a[9..n],true)? }
+                else if op == "recordStrokeText" {
+                    let ink = paint_color(a[15],p3)
+                    let style = pen(a[9..15])?
+                    let mask = if sparse { fonts[0].record_stroke(mut c,move letters,ink,style) }
+                        else { c.record_text_stroke(letters,ink,style) }
+                    store_mask(input,a[16].to_u32(),move mask,mut recorded)?
+                } else { stroke(mut c, input, p3, letters, a[9..n],true)? }
             }
             if pos.scale_x != 1.0 { c.restore() }
+        } else if op == "readInto" && sparse && !half && n == 1 {
+            let pixels = c.readback_le(sprite_rows != 0)
+            finish_text_read(input,a[0].to_u32(),move pixels,mut result,
+                req.w.to_u64()*first_row.to_u64(),req.w.to_u64()*req.h.to_u64(),recycle,read_face,move fonts,slot)?
+            return []
         } else if op == "read" && half && n >= 4 && n <= 6 {
             let source: Option<bediz.ColorSpace> = if n > 4 && a[4] != 0.0 { .Some(if p3 { .DisplayP3 } else { .SRGB }) } else { .None }
             return c.read_float16(a[0].to_i32(),a[1].to_i32(),a[2].to_i32(),a[3].to_i32(),
@@ -486,9 +693,7 @@ priv fn replay(req: Request, input: Inputs, mut result: u64, mut pdf: bediz.PdfD
     if end < req.commands.len() {
         let options = req.commands[end].args.view_of()
         if req.format == "avif" {
-            if options.len() != 5 || !(options[0] >= 0.0 && options[0] <= 100.0 && options[1] >= 0.0 &&
-                options[1] <= 100.0 && options[2] >= 0.0 && options[2] <= 10.0 && options[3] >= 1.0 &&
-                options[3] <= 64.0 && options[4] >= 0.0 && options[4] <= 3.0) { fail Invalid {} }
+            check_avif(options)?
             let pixels = c.into_readback_le()
             let size = 0u64
             let addr = Node.avif_encode(pixels,req.w,req.h,options[0].to_u32(),options[1].to_u32(),

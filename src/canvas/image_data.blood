@@ -180,15 +180,69 @@ priv fn readback(p: u32) -> u32 {
     color
 }
 
-// Reuse the finished surface as straight RGBA for little-endian consumers.
-// Opaque contexts already store the channels returned by getImageData.
+// A reusable RGBA buffer. Keep the dirty span private so a host can
+// never cause a later canvas to expose uninitialized or stale pixels.
+pub struct Readback {
+    priv pixels: Vec<u32> = []
+    priv start: u64 = 0, end: u64 = 0
+}
+
+pub fn Readback.new() -> Readback { Readback {} }
+pub fn Readback.len(r: Readback) -> u64 { r.pixels.len() }
+pub fn Readback.offset(r: Readback) -> u64 { r.start }
+pub fn Readback.span(r: Readback) -> [u32] { r.pixels.view_of()[r.start..r.end] }
+
 pub fn Canvas.into_readback_le(move c: Canvas) -> Vec<u32> {
+    let result = c.readback_le()
+    move result.pixels
+}
+
+// Discover the nonblank span while converting the finished surface.
+// Opaque contexts already store the channels returned by getImageData.
+pub fn Canvas.readback_le(move c: Canvas, twice: bool = false) -> Readback {
     if c.half.len() != 0 { c.finish_float16(true) }
-    if c.opaque { return c.into_rgba_le() }
+    if c.opaque {
+        let data = c.into_rgba_le()
+        let end = data.len()
+        return Readback { pixels: move data,end }
+    }
+    let start = 0u64
+    let end = 0u64
     let pixels = c.surface.pixels.view_of_mut()
     let i = 0u64
     while i+8 <= pixels.len() {
-        let (a,b) = rgba8(pixels,i,.Canvas)
+        let a = std.simd.u32x4.load_slice(pixels,i)
+        let b = std.simd.u32x4.load_slice(pixels,i+4)
+        if !opaque4(a & b) {
+            // Transparent black needs no byte swap. Skip the rest of a blank
+            // span without dirtying its pages or inspecting each pixel.
+            if ((a | b) != 0u32).bitmask() == 0 {
+                i += 8
+                while i+32 <= pixels.len() {
+                    let lo = std.simd.u32x8.load_slice(pixels,i) | std.simd.u32x8.load_slice(pixels,i+8)
+                    let hi = std.simd.u32x8.load_slice(pixels,i+16) | std.simd.u32x8.load_slice(pixels,i+24)
+                    if ((lo | hi) != 0u32).bitmask() != 0 { break }
+                    i += 32
+                }
+                continue
+            }
+            // Composite the same premultiplied source over itself before
+            // converting back to straight RGBA. Opaque pixels are unchanged.
+            if twice {
+                a += scale4(a,word4(255)-(a & word4(255)))
+                b += scale4(b,word4(255)-(b & word4(255)))
+            }
+            // Only nonopaque pixels with RGB need unpremultiplication.
+            // Mixed runs of solid ink and transparent gaps can be swapped directly.
+            let ca = std.simd.u32x4.select((a & word4(255)) == 255u32,word4(0),a)
+            let cb = std.simd.u32x4.select((b & word4(255)) == 255u32,word4(0),b)
+            if (((ca | cb) & word4(0xffffff00)) != 0u32).bitmask() != 0 {
+                a = readback4(a)
+                b = readback4(b)
+            }
+        }
+        if end == 0 { start = i }
+        end = i+8
         let bytes = [0u8;32]
         store_rgba(a,mut bytes,0)
         store_rgba(b,mut bytes,16)
@@ -197,10 +251,15 @@ pub fn Canvas.into_readback_le(move c: Canvas) -> Vec<u32> {
         i += 8
     }
     while i < pixels.len() {
-        pixels[i] = readback(pixels[i]).swap_bytes()
+        if pixels[i] != 0 {
+            if end == 0 { start = i }
+            end = i+1
+            if twice { pixels[i] = composite(pixels[i],pixels[i],.SourceOver) }
+            pixels[i] = readback(pixels[i]).swap_bytes()
+        }
         i += 1
     }
-    move c.surface.pixels
+    Readback { pixels: move c.surface.pixels,start,end }
 }
 
 pub fn Canvas.get_image_data(c: Canvas, x: i32, y: i32, width: i32, height: i32) -> ImageData fails { ImageDataError } {

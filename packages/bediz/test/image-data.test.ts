@@ -5,8 +5,57 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pathToFileURL } from 'node:url'
-import { createCanvas, Image, ImageData, loadImage } from '@code-a-man/bediz'
+import { clearAllCache, createCanvas, Image, ImageData, loadImage } from '@code-a-man/bediz'
 import { expect, test } from 'vitest'
+
+test('repeated writes snapshot the exact view, including changes to its last pixel', () => {
+  const pixels = new Uint8ClampedArray(128 * 128 * 4 + 12).subarray(8, -4)
+  pixels.fill(255)
+  const input = new ImageData(pixels, 128, 128)
+  const write = () => {
+    const ctx = createCanvas(128, 128).getContext('2d')
+    ctx.putImageData(input, 0, 0)
+    return ctx
+  }
+  const first = write()
+  const second = write()
+  pixels[pixels.length - 2] = 33
+  const changed = write()
+  pixels.fill(0)
+  clearAllCache()
+  for (const ctx of [first, second]) expect(ctx.getImageData(127, 127, 1, 1).data[2]).toBe(255)
+  expect(changed.getImageData(127, 127, 1, 1).data[2]).toBe(33)
+})
+
+test('reloaded PNGs keep independent state and detect rewritten input bytes', async () => {
+  const make = (color: string) => {
+    const canvas = createCanvas(128, 128)
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = color
+    ctx.fillRect(0, 0, 128, 128)
+    return canvas.encodeSync('png', { compressionLevel: 0, filters: 8 })
+  }
+  const bytes = make('red')
+  const first = await loadImage(bytes)
+  const second = await loadImage(bytes)
+  first.width = 64
+  expect(second.width).toBe(128)
+  const blue = make('blue')
+  expect(blue.length).toBe(bytes.length)
+  bytes.set(blue)
+  const changed = await loadImage(bytes)
+  bytes.fill(0)
+  await expect(loadImage(bytes)).rejects.toThrow()
+  clearAllCache()
+  const ctx = createCanvas(1, 1).getContext('2d')
+  const pixel = (image: Image) => {
+    ctx.drawImage(image, 0, 0)
+    return [...ctx.getImageData(0, 0, 1, 1).data]
+  }
+  expect(pixel(first)).toEqual([255, 0, 0, 255])
+  expect(pixel(second)).toEqual([255, 0, 0, 255])
+  expect(pixel(changed)).toEqual([0, 0, 255, 255])
+})
 
 test('large RGBA writes keep independent pixels across reads and async encodes', async () => {
   const width = 960

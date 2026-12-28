@@ -23,3 +23,26 @@ test "positioned glyphs preserve cluster advances and vertical mark offsets" {
         assert c.pixel(7,85) != 0 && c.pixel(27,85) == 0 && c.pixel(27,75) != 0
     }
 }
+
+test "shaped readback retains nonzero winding across joining outlines and offset marks" {
+    provide { std.sys.Host } {
+        let f = Font.parse(test_font_bytes()?)?
+        let id = f.glyph_id(79)?
+        let cache = GlyphCache.new(move f,2097152)
+        let style = Stroke { width:10.0,join:.Round }
+        for lift in [0.0f64,-12.0] {
+            let layout = TextLayout { width:360.0,glyphs:[] }
+            for i in 0..8u64 {
+                layout.glyphs.push(PositionedGlyph { id,x:45.0*i.to_f64(),y:if i == 3 { lift } else { 0.0 } })
+            }
+            let a = Canvas.new(500,180,0,false,.Browser)?
+            let b = Canvas.new(500,180,0,false,.Browser)?
+            let path = layout_path(cache.font,layout,38.125,120.0,62.5)?
+            let mask = a.record_text_stroke(path,0xff4057ff,style)
+            a.fill_path(path,0x985624ab,.NonZero)
+            let (bytes,frame) = cache.read_layout(move b,layout,38.125,120.0,62.5,0xff4057ff,style,0x985624ab)?
+            assert bytes.len() > 0 && bytes.view_of().eq(mask.view_of())
+            assert frame.pixels.view_of().eq(a.into_readback_le().view_of())
+        }
+    }
+}

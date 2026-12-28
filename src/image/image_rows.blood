@@ -151,8 +151,11 @@ priv fn sample_rows(src: Surface, coords: [u64], groups: [QuadSamples], v: u64, 
     let at = (v >> 4)*w
     let next = std.num.min(at+w,src.pixels.len()-w)
     let data = src.pixels.view_of()
-    let a = data[at..at+w]
-    let b = data[next..next+w]
+    sample_scanlines(data[at..at+w],data[next..next+w],coords,groups,v,mut row,over)
+}
+
+@inline(always)
+priv fn sample_scanlines(a: [u32], b: [u32], coords: [u64], groups: [QuadSamples], v: u64, mut row: [u32], over: bool) {
     sample_blocks(a,b,groups,v & 15,mut row,over)
     for x in groups.len()*4..coords.len() {
         let u = coords[x]

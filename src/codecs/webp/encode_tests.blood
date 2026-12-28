@@ -1,5 +1,20 @@
 namespace bediz
 
+test "flat VP8 chroma residuals match the full coefficient quantizer" {
+    for step in [4i32,9,37,117] {
+        let q = vp8_quant(step,step)
+        for i in 0..511i32 {
+            let value = (i-255)*8
+            let t = [0i32;16]
+            t[0] = value
+            let full = vp8_quantize(t,q,0)
+            let level = vp8_quantize_dc(value,q)
+            assert full.coeff[0] == level
+            assert full.end == (if level == 0 { 0u32 } else { 1u32 })
+        }
+    }
+}
+
 test "lossy WebP preserves alpha across partial macroblocks" {
     for w in [1u32,9,16,17,47] {
         let c = Canvas.new(w,19)?

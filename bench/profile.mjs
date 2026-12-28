@@ -1,5 +1,6 @@
 // Compare native Bediz with napi-rs, or three Node packages with --node or --async.
 // Each process handles exactly one request at a time. Neither process is pinned.
+import { unique } from './unique.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -29,14 +30,19 @@ async function reference(mode, engine) {
   const { paint, levelCard } = await import('./card.mjs')
   hooks.deregister()
   const { createCanvas, loadImage } = await import(specifier)
-  const bytes = readFileSync(large ? 'out/avatar-512.png' : 'out/avatar.png')
+  const varied = node && !large
+  const profiles = varied ? JSON.parse(readFileSync('out/profiles.json')) : scene.profiles
+  const avatars = varied ? profiles.map((_,i) => readFileSync('out/avatar-' + i + '.png'))
+    : [readFileSync(large ? 'out/avatar-512.png' : 'out/avatar.png')]
+  const outputs = []
   const now = process.hrtime.bigint
   const samples = []
   let start
   for (let i = 0; i < 310; i++) {
     const t = now()
     if (i === 10) start = t
-    const profile = scene.profiles[i % scene.profiles.length]
+    const profile = profiles[i % profiles.length]
+    const bytes = avatars[i % avatars.length]
     let png
     if (asyncMode) png = await levelCard(profile, bytes, modes[mode])
     else {
@@ -46,11 +52,18 @@ async function reference(mode, engine) {
     }
     const end = now()
     if (i < 10) writeFileSync('out/' + tag + engine + '-profile-' + i + '.png', png)
-    else samples.push(Number(end - t))
+    else {
+      samples.push(Number(end - t))
+      outputs.push(png)
+    }
   }
   const elapsed = Number(now() - start)
+  if (varied) {
+    unique(outputs, 300)
+    console.log('Mean bytes ' + outputs.reduce((n,p) => n+p.length,0)/outputs.length)
+  }
   if (node && !asyncMode) {
-    const asyncPng = await levelCard(scene.profiles[0], bytes, modes[mode])
+    const asyncPng = await levelCard(profiles[0], avatars[0], modes[mode])
     assert.deepEqual(PNG.sync.read(asyncPng).data, PNG.sync.read(readFileSync('out/' + tag + engine + '-profile-0.png')).data)
     const fox = await levelCard(scene.profiles[0], undefined, modes[mode])
     assert.equal(PNG.sync.read(fox).width, 960)
@@ -76,6 +89,7 @@ function run(engine, mode) {
   const phases = result.stdout.match(/text (\d+) us, PNG (\d+) us/)
   const stats = { fps: +fps, p50: +p50, p99: +p99, cpuSeconds: +user + +sys, rss: rss * (mac ? 1 : 1024) }
   if (phases) Object.assign(stats, { drawUs: +phases[1], pngUs: +phases[2] })
+  if (node && !large) stats.bytes = Number(result.stdout.match(/Mean bytes ([\d.]+)/)[1])
   return stats
 }
 

@@ -447,3 +447,54 @@ test('a dash spanning a corner keeps its exact single-precision vertex', () => {
   p.dash(100, 5, 0)
   expect(p.toSVGString()).toContain('L1.2 0L')
 })
+
+test('packing consecutive fills preserves the current path across reads, strokes and clips', () => {
+  function draw(close: boolean) {
+    const canvas = createCanvas(96, 48)
+    const ctx = canvas.getContext('2d')
+    for (let i = 0; i < 10; i++) {
+      ctx.beginPath()
+      ctx.moveTo(8 * i, 4)
+      ctx.lineTo(8 * i + 19, 21)
+      ctx.lineTo(8 * i, 43)
+      // Filling closes the contour implicitly. An open contour keeps
+      // the reference drawing out of the closed polygon batch.
+      if (close || i === 9) ctx.closePath()
+      ctx.fillStyle = i % 2 ? '#f0781180' : '#4080ff'
+      ctx.fill()
+    }
+    const before = canvas.data()
+    ctx.stroke()
+    ctx.clip()
+    ctx.fillStyle = '#22aa55'
+    ctx.fillRect(0, 0, 96, 48)
+    return [before, canvas.data()]
+  }
+  expect(draw(true)).toEqual(draw(false))
+})
+
+test('a polygon snapshot keeps its last fill and leaves the source path available', () => {
+  function draw(close: boolean) {
+    const source = createCanvas(256, 256)
+    const ctx = source.getContext('2d')
+    for (let x = 0; x < 220; x += 22) {
+      ctx.beginPath()
+      ctx.moveTo(x, 12)
+      ctx.lineTo(x + 32, 90)
+      ctx.lineTo(x, 90)
+      ctx.lineTo(x + 25, 12)
+      if (close) ctx.closePath()
+      ctx.fillStyle = x % 44 ? '#1fa5ac80' : '#f74655'
+      ctx.fill(x % 44 ? 'evenodd' : 'nonzero')
+    }
+    const copy = createCanvas(256, 256)
+    copy.getContext('2d').drawImage(source, 0, 0)
+    if (!close) ctx.closePath()
+    ctx.stroke()
+    return [copy.data(), source.data()]
+  }
+  const expected = draw(false)
+  const actual = draw(true)
+  expect(actual[0].equals(expected[0])).toBe(true)
+  expect(actual[1].equals(expected[1])).toBe(true)
+})

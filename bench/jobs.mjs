@@ -1,4 +1,6 @@
 // End-to-end Node jobs. Each child loads one engine and handles one request at a time.
+import { createHash } from 'node:crypto'
+import { unique } from './unique.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -20,7 +22,7 @@ const options = { compressionLevel: 6, filters: 248 }
 const series = Array.from({ length: 2 }, (_, line) => Array.from({ length: 168 }, (_, hour) =>
   377 + 76 * line - 0.8 * hour - 58 * Math.sin(hour * Math.PI / 12) - 19 * Math.cos(hour * 1.7 + line)))
 
-function report(ctx) {
+function report(ctx, frame) {
   ctx.fillStyle = '#101117'
   ctx.fillRect(0, 0, 1200, 630)
   ctx.fillStyle = '#ffffff'
@@ -39,8 +41,8 @@ function report(ctx) {
     ctx.strokeStyle = ctx.fillStyle = i ? '#6ad6de' : '#ff5268'
     ctx.fillText(i ? 'Previous week' : 'This week', 780 + i * 175, 80)
     ctx.beginPath()
-    ctx.moveTo(115, points[0])
-    for (let j = 1; j < points.length; j++) ctx.lineTo(115 + j * 6, points[j])
+    ctx.moveTo(115, points[frame])
+    for (let j = 1; j < points.length; j++) ctx.lineTo(115 + j * 6, points[(frame + j) % points.length])
     ctx.lineWidth = 3
     ctx.stroke()
   }
@@ -50,11 +52,11 @@ async function renderer(engine) {
   const api = await import(packages[engine])
   if (api.GlobalFonts) assert.ok(api.GlobalFonts.registerFromPath(font, 'Report'))
   else api.registerFont(font, { family: 'Report', weight: 'bold' })
-  return async (job, source) => {
+  return async (job, source, frame) => {
     const [width, height] = job === 'thumbnail' ? [400, 210] : [1200, 630]
     const canvas = api.createCanvas(width, height)
     const ctx = canvas.getContext('2d')
-    if (job === 'report') report(ctx)
+    if (job === 'report') report(ctx, frame)
     else ctx.drawImage(await api.loadImage(source), 0, 0, width, height)
     if (job === 'watermark') {
       ctx.globalAlpha = 0.55
@@ -70,23 +72,25 @@ async function renderer(engine) {
 
 async function measure(engine, job) {
   const render = await renderer(engine)
-  const source = job === 'report' ? undefined : readFileSync('out/source.png')
+  const inputs = job === 'report' ? [] : Array.from({length: 35}, (_, i) => readFileSync(`out/input-${i}.png`))
   let output
-  for (let i = 0; i < 5; i++) output = await render(job, source)
-  const times = []
+  for (let i = 0; i < 5; i++) output = await render(job, inputs[i], i)
+  const times = [], outputs = []
   const cpu = process.cpuUsage()
   const start = performance.now()
   for (let i = 0; i < 30; i++) {
     const before = performance.now()
-    output = await render(job, source)
+    output = await render(job, inputs[i + 5], i + 5)
     times.push(performance.now() - before)
+    outputs.push(output)
   }
   const ms = performance.now() - start
   const { user, system } = process.cpuUsage(cpu)
   const peakMiB = process.resourceUsage().maxRSS / 1024
+  unique(outputs, 30)
   times.sort((a, b) => a - b)
   writeFileSync(`out/${job}-${engine}.${format}`, output)
-  return { fps: 30000 / ms, p50ms: (times[14] + times[15]) / 2, cpuMs: (user + system) / 1000, peakMiB, bytes: output.length }
+  return { fps: 30000 / ms, p50ms: (times[14] + times[15]) / 2, cpuMs: (user + system) / 1000, peakMiB, bytes: outputs.reduce((sum, p) => sum + p.length, 0) / outputs.length }
 }
 
 if (engine) {
@@ -97,7 +101,14 @@ if (engine) {
   const napi = await import(packages.napi)
   if (format === 'png') {
     const render = await renderer('napi')
-    writeFileSync('out/source.png', await render('report'))
+    const inputs = new Set()
+    for (let i = 0; i < 35; i++) {
+      const png = await render('report', undefined, i)
+      inputs.add(createHash('sha256').update(PNG.sync.read(png).data).digest('hex'))
+      writeFileSync(`out/input-${i}.png`, png)
+      if (i === 34) writeFileSync('out/source.png', png)
+    }
+    assert.equal(inputs.size, 35)
   } else {
     // Use the same PNG source and lossless references across formats.
     const inputs = ['source', ...jobs.flatMap(job => engines.map(id => job + '-' + id))]

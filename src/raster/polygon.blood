@@ -3,51 +3,166 @@ namespace bediz
 @derive(Copy)
 priv struct GridEdge { x: i64, top: i64, end: i64, slope: i64, rise: i64, winding: i64, chain: u64 = 0, dy: i64 = 0 }
 
+// Keep the full geometry stationary during a sweep. Crossings only move
+// the current x coordinate and its index in the edge array.
+@derive(Copy)
+priv struct ActiveEdge { x: i64, id: u64 }
+
+// Truncated 22-bit reciprocals for short edges. Entry zero is unused.
+priv const GRID_RECIP: [i32; 1024] = [
+    0,4194304,2097152,1398101,1048576,838860,699050,599186,524288,466033,419430,381300,349525,322638,299593,279620,
+    262144,246723,233016,220752,209715,199728,190650,182361,174762,167772,161319,155344,149796,144631,139810,135300,
+    131072,127100,123361,119837,116508,113359,110376,107546,104857,102300,99864,97541,95325,93206,91180,89240,
+    87381,85598,83886,82241,80659,79137,77672,76260,74898,73584,72315,71089,69905,68759,67650,66576,
+    65536,64527,63550,62601,61680,60787,59918,59074,58254,57456,56679,55924,55188,54471,53773,53092,
+    52428,51781,51150,50533,49932,49344,48770,48210,47662,47127,46603,46091,45590,45100,44620,44150,
+    43690,43240,42799,42366,41943,41527,41120,40721,40329,39945,39568,39199,38836,38479,38130,37786,
+    37449,37117,36792,36472,36157,35848,35544,35246,34952,34663,34379,34100,33825,33554,33288,33026,
+    32768,32513,32263,32017,31775,31536,31300,31068,30840,30615,30393,30174,29959,29746,29537,29330,
+    29127,28926,28728,28532,28339,28149,27962,27776,27594,27413,27235,27060,26886,26715,26546,26379,
+    26214,26051,25890,25731,25575,25420,25266,25115,24966,24818,24672,24528,24385,24244,24105,23967,
+    23831,23696,23563,23431,23301,23172,23045,22919,22795,22671,22550,22429,22310,22192,22075,21959,
+    21845,21732,21620,21509,21399,21290,21183,21076,20971,20867,20763,20661,20560,20460,20360,20262,
+    20164,20068,19972,19878,19784,19691,19599,19508,19418,19328,19239,19152,19065,18978,18893,18808,
+    18724,18641,18558,18477,18396,18315,18236,18157,18078,18001,17924,17848,17772,17697,17623,17549,
+    17476,17403,17331,17260,17189,17119,17050,16980,16912,16844,16777,16710,16644,16578,16513,16448,
+    16384,16320,16256,16194,16131,16070,16008,15947,15887,15827,15768,15709,15650,15592,15534,15477,
+    15420,15363,15307,15252,15196,15141,15087,15033,14979,14926,14873,14820,14768,14716,14665,14614,
+    14563,14513,14463,14413,14364,14315,14266,14217,14169,14122,14074,14027,13981,13934,13888,13842,
+    13797,13751,13706,13662,13617,13573,13530,13486,13443,13400,13357,13315,13273,13231,13189,13148,
+    13107,13066,13025,12985,12945,12905,12865,12826,12787,12748,12710,12671,12633,12595,12557,12520,
+    12483,12446,12409,12372,12336,12300,12264,12228,12192,12157,12122,12087,12052,12018,11983,11949,
+    11915,11881,11848,11814,11781,11748,11715,11683,11650,11618,11586,11554,11522,11491,11459,11428,
+    11397,11366,11335,11305,11275,11244,11214,11184,11155,11125,11096,11066,11037,11008,10979,10951,
+    10922,10894,10866,10837,10810,10782,10754,10727,10699,10672,10645,10618,10591,10564,10538,10512,
+    10485,10459,10433,10407,10381,10356,10330,10305,10280,10255,10230,10205,10180,10155,10131,10106,
+    10082,10058,10034,10010,9986,9962,9939,9915,9892,9868,9845,9822,9799,9776,9754,9731,
+    9709,9686,9664,9642,9619,9597,9576,9554,9532,9510,9489,9467,9446,9425,9404,9383,
+    9362,9341,9320,9300,9279,9258,9238,9218,9198,9177,9157,9137,9118,9098,9078,9058,
+    9039,9020,9000,8981,8962,8943,8924,8905,8886,8867,8848,8830,8811,8793,8774,8756,
+    8738,8719,8701,8683,8665,8648,8630,8612,8594,8577,8559,8542,8525,8507,8490,8473,
+    8456,8439,8422,8405,8388,8371,8355,8338,8322,8305,8289,8272,8256,8240,8224,8208,
+    8192,8176,8160,8144,8128,8112,8097,8081,8065,8050,8035,8019,8004,7989,7973,7958,
+    7943,7928,7913,7898,7884,7869,7854,7839,7825,7810,7796,7781,7767,7752,7738,7724,
+    7710,7695,7681,7667,7653,7639,7626,7612,7598,7584,7570,7557,7543,7530,7516,7503,
+    7489,7476,7463,7449,7436,7423,7410,7397,7384,7371,7358,7345,7332,7319,7307,7294,
+    7281,7269,7256,7244,7231,7219,7206,7194,7182,7169,7157,7145,7133,7121,7108,7096,
+    7084,7073,7061,7049,7037,7025,7013,7002,6990,6978,6967,6955,6944,6932,6921,6909,
+    6898,6887,6875,6864,6853,6842,6831,6820,6808,6797,6786,6775,6765,6754,6743,6732,
+    6721,6710,6700,6689,6678,6668,6657,6647,6636,6626,6615,6605,6594,6584,6574,6563,
+    6553,6543,6533,6523,6512,6502,6492,6482,6472,6462,6452,6442,6432,6423,6413,6403,
+    6393,6384,6374,6364,6355,6345,6335,6326,6316,6307,6297,6288,6278,6269,6260,6250,
+    6241,6232,6223,6213,6204,6195,6186,6177,6168,6159,6150,6141,6132,6123,6114,6105,
+    6096,6087,6078,6069,6061,6052,6043,6034,6026,6017,6009,6000,5991,5983,5974,5966,
+    5957,5949,5940,5932,5924,5915,5907,5899,5890,5882,5874,5866,5857,5849,5841,5833,
+    5825,5817,5809,5801,5793,5785,5777,5769,5761,5753,5745,5737,5729,5722,5714,5706,
+    5698,5691,5683,5675,5667,5660,5652,5645,5637,5629,5622,5614,5607,5599,5592,5584,
+    5577,5570,5562,5555,5548,5540,5533,5526,5518,5511,5504,5497,5489,5482,5475,5468,
+    5461,5454,5447,5440,5433,5426,5418,5412,5405,5398,5391,5384,5377,5370,5363,5356,
+    5349,5343,5336,5329,5322,5315,5309,5302,5295,5289,5282,5275,5269,5262,5256,5249,
+    5242,5236,5229,5223,5216,5210,5203,5197,5190,5184,5178,5171,5165,5159,5152,5146,
+    5140,5133,5127,5121,5115,5108,5102,5096,5090,5084,5077,5071,5065,5059,5053,5047,
+    5041,5035,5029,5023,5017,5011,5005,4999,4993,4987,4981,4975,4969,4963,4957,4951,
+    4946,4940,4934,4928,4922,4917,4911,4905,4899,4894,4888,4882,4877,4871,4865,4860,
+    4854,4848,4843,4837,4832,4826,4821,4815,4809,4804,4798,4793,4788,4782,4777,4771,
+    4766,4760,4755,4750,4744,4739,4733,4728,4723,4718,4712,4707,4702,4696,4691,4686,
+    4681,4675,4670,4665,4660,4655,4650,4644,4639,4634,4629,4624,4619,4614,4609,4604,
+    4599,4593,4588,4583,4578,4573,4568,4563,4559,4554,4549,4544,4539,4534,4529,4524,
+    4519,4514,4510,4505,4500,4495,4490,4485,4481,4476,4471,4466,4462,4457,4452,4447,
+    4443,4438,4433,4429,4424,4419,4415,4410,4405,4401,4396,4391,4387,4382,4378,4373,
+    4369,4364,4359,4355,4350,4346,4341,4337,4332,4328,4324,4319,4315,4310,4306,4301,
+    4297,4293,4288,4284,4279,4275,4271,4266,4262,4258,4253,4249,4245,4240,4236,4232,
+    4228,4223,4219,4215,4211,4206,4202,4198,4194,4190,4185,4181,4177,4173,4169,4165,
+    4161,4156,4152,4148,4144,4140,4136,4132,4128,4124,4120,4116,4112,4108,4104,4100,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn grid_recip(n: i64) -> i64 { GRID_RECIP[n.to_u64()].to_i64() }
+
 // The browser edge grid divides 26.6 deltas using a truncated reciprocal
 // for short edges. The order of rounding affects long diagonals.
+@inline(always)
+@overflow(wrap)
 priv fn grid_ratio(a: i64, b: i64) -> i64 {
     if b.abs() >= 8 && b.abs() < 1024 && a.abs() < 4096 {
-        return (a*(4194304/b)) >> 6
+        // Both operands and the product fit in i32 here.
+        let v = GRID_RECIP[b.abs().to_u64()]
+        let reciprocal = if b < 0 { -v } else { v }
+        return ((a.to_i32()*reciprocal) >> 6).to_i64()
     }
     a*UNIT_X/b
 }
 
+// Grid coordinates fit in 24 signed bits. Adding an exact integer to
+// 2^52 leaves the displacement in the low bits for positive values.
+// Bias first to include negative coordinates in the same exponent.
+@inline(always)
+@overflow(wrap)
+priv fn grid_floor(v: f64) -> i64 {
+    (v.floor()+4503599644147712.0).to_bits().to_i64()-0x4330000001000000i64
+}
+
+// Line coordinates are bounded to 32767 before conversion. All fixed
+// point products here fit in 64 bits.
+@overflow(wrap)
+@inline(always)
 priv fn grid_edge(mut edges: Vec<GridEdge>, a: Point, b: Point) {
     let up = a.y > b.y
     let p = if up { b } else { a }
     let q = if up { a } else { b }
-    let top = (p.y*4.0+0.5).floor().to_i64()
-    let end = (q.y*4.0+0.5).floor().to_i64()
+    let top = grid_floor(p.y*4.0+0.5)
+    let end = grid_floor(q.y*4.0+0.5)
     if top == end { return }
-    let x = (p.x*256.0).floor().to_i64()
-    let dx = ((q.x*256.0).floor().to_i64()-x) >> 2
+    let x = grid_floor(p.x*256.0)
+    let dx = (grid_floor(q.x*256.0)-x) >> 2
     let dy = (end-top)*16
     let slope = grid_ratio(dx,dy)
-    let rise = if dx == 0 || slope == 0 { 0i64 } else if slope.abs() < 1024 { 4194304/slope.abs() } else { grid_ratio(dy,dx).abs() }
+    let rise = if slope == 0 { 0i64 } else if slope.abs() < 1024 { grid_recip(slope.abs()) } else { grid_ratio(dy,dx).abs() }
     edges.push(GridEdge { x: x*256, top, end, slope, rise, winding: if up { -1i64 } else { 1i64 } })
 }
 
+@inline(always)
+@overflow(trap)
 priv fn grid_x(x: i64, convex: bool) -> i64 {
     if convex { ((x+2048) >> 12)*4096 } else { x }
 }
 
 @overflow(wrap)
-priv fn grid_band(mut row: Vec<u16>, origin: i64, active: [GridEdge], rule: FillRule,
-                  step: i64, convex: bool) {
+priv fn grid_band(mut row: Vec<u16>, origin: i64, mut active: [ActiveEdge], edges: [GridEdge], rule: FillRule,
+                  step: i64, convex: bool, bottom: i64, mut ends: [i64]) -> (u64,i64,bool) {
+    let kept = 0u64
+    let next_end = std.i64.MAX
+    let ordered = true
     let height = (255*step+2)/4
     let winding = 0i64
-    let first = 0u64
     let previous = 0i64
+    let a = 0i64
+    let c = 0i64
+    let rise = 0i64
+    // Advance every edge while it is already hot. Only the opening
+    // edge of a filled span needs to survive until winding returns to 0.
     for i in 0..active.len() {
-        let r = active[i]
-        if winding == 0 { first = i }
-        winding = match rule { .NonZero => winding+r.winding, .EvenOdd => 1-winding }
+        let x = active[i].x
+        let edge = edges[active[i].id]
+        let next = x+((edge.slope*step) >> 2)
+        // Retire finished edges as they advance. The compacted prefix
+        // never reaches the next, still unread edge of the current band.
+        if edge.end > bottom {
+            next_end = std.num.min(next_end,edge.end)
+            if kept > 0 && active[kept-1].x >= next { ordered = false }
+            active[kept] = ActiveEdge { x:next,id:active[i].id }
+            kept += 1
+        } else if edge.chain != 0 { ends[edge.chain-1] = next }
+        if winding == 0 {
+            a = grid_x(x,convex)
+            c = grid_x(next,convex)
+            rise = edge.rise
+        }
+        winding = match rule { .NonZero => winding+edge.winding, .EvenOdd => 1-winding }
         if winding != 0 { continue }
-        let l = active[first]
-        let a = grid_x(l.x,convex)
-        let b = grid_x(r.x,convex)
-        let c = grid_x(l.x+((l.slope*step) >> 2),convex)
-        let d = grid_x(r.x+((r.slope*step) >> 2),convex)
+        let b = grid_x(x,convex)
+        let d = grid_x(next,convex)
         if c > d {
             // Fold an intersection inside this band into one shared endpoint.
             c = (std.num.max(std.num.min(a,c),std.num.min(b,d))+
@@ -55,20 +170,23 @@ priv fn grid_band(mut row: Vec<u16>, origin: i64, active: [GridEdge], rule: Fill
             d = c
         }
         if a == b && c == d { continue }
-        let left = Ramp { lo: std.num.min(a,c), hi: std.num.max(a,c), rise: l.rise }
-        let right = Ramp { lo: std.num.min(b,d), hi: std.num.max(b,d), rise: r.rise }
-        let near = i+1 < active.len() && d+UNIT_X >= active[i+1].x-active[i+1].slope.abs()
-        let shared = height < 255 || previous > (left.lo >> 16) || near
+        let left = Ramp { lo: std.num.min(a,c), hi: std.num.max(a,c), rise }
+        let right = Ramp { lo: std.num.min(b,d), hi: std.num.max(b,d), rise: edge.rise }
+        let shared = height < 255 || previous > (left.lo >> 16) ||
+            (i+1 < active.len() && d+UNIT_X >= active[i+1].x-edges[active[i+1].id].slope.abs())
         coverage_span(mut row,origin,left,right,height,shared)
         previous = (right.hi+UNIT_X-1) >> 16
     }
+    (kept,next_end,ordered)
 }
 
 // At a crossing, keep incoming edges in their previous order. Edges
 // starting on this band use their outgoing slopes instead.
-@inline
-priv fn grid_before(a: GridEdge, b: GridEdge, y: i64) -> bool {
-    if a.x != b.x { return a.x < b.x }
+@inline(always)
+priv fn grid_before(left: ActiveEdge, right: ActiveEdge, y: i64, edges: [GridEdge]) -> bool {
+    if left.x != right.x { return left.x < right.x }
+    let a = edges[left.id]
+    let b = edges[right.id]
     if a.top == y && b.top == y { return a.slope < b.slope }
     if a.top == y || b.top == y { return a.top < b.top }
     a.slope > b.slope
@@ -76,19 +194,20 @@ priv fn grid_before(a: GridEdge, b: GridEdge, y: i64) -> bool {
 
 // Adjacent bands usually differ by just a few crossings or new edges.
 // Bound the insertion work when many contours cross on the same band.
-priv fn order_grid(mut active: Vec<GridEdge>, y: i64) {
+@overflow(wrap)
+priv fn order_grid(mut active: Vec<ActiveEdge>, y: i64, edges: [GridEdge]) {
     let moved = 0u64
     for i in 1..active.len() {
-        if !grid_before(active[i],active[i-1],y) { continue }
-        if moved >= active.len() {
+        if !grid_before(active[i],active[i-1],y,edges) { continue }
+        if moved >= 4*active.len() {
             active.sort_by { a,b =>
-                if grid_before(a,b,y) { .Less } else if grid_before(b,a,y) { .Greater } else { .Equal }
+                if grid_before(a,b,y,edges) { .Less } else if grid_before(b,a,y,edges) { .Greater } else { .Equal }
             }
             return
         }
         let edge = active[i]
         let j = i
-        while j > 0 && grid_before(edge,active[j-1],y) {
+        while j > 0 && grid_before(edge,active[j-1],y,edges) {
             active[j] = active[j-1]
             j -= 1
         }
@@ -97,10 +216,213 @@ priv fn order_grid(mut active: Vec<GridEdge>, y: i64) {
     }
 }
 
+// A stroked line of text has many edges starting on the same quarter
+// rows, already roughly left to right. Bucket their indices by row, then
+// correct local inversions without permuting the geometry.
+@overflow(wrap)
+priv fn bucket_grid(edges: Vec<GridEdge>) -> Vec<u64> {
+    let n = edges.len()
+    if n < 64 || n > 65536 { return [] }
+    let lo = edges[0].top
+    let hi = lo
+    for e in edges {
+        lo = std.num.min(lo,e.top)
+        hi = std.num.max(hi,e.top)
+    }
+    if hi-lo > (4*n).to_i64() { return [] }
+    let ends = Vec.filled<u64>((hi-lo+1).to_u64(),0)
+    for e in edges { ends[(e.top-lo).to_u64()] += 1 }
+    let offset = 0u64
+    for count in mut ends {
+        let next = offset+count
+        count = offset
+        offset = next
+    }
+    let indices = Vec.filled<u64>(n,0)
+    for i in 0..n {
+        let row = (edges[i].top-lo).to_u64()
+        indices[ends[row]] = i
+        ends[row] += 1
+    }
+    let start = 0u64
+    let moved = 0u64
+    for end in ends {
+        for i in start+1..end {
+            let index = indices[i]
+            let x = edges[index].x
+            let j = i
+            while j > start && x < edges[indices[j-1]].x {
+                indices[j] = indices[j-1]
+                j -= 1
+            }
+            indices[j] = index
+            moved += i-j
+            // The input is still intact if a disordered row needs a full sort.
+            if moved > 4*n { return [] }
+        }
+        start = end
+    }
+    move indices
+}
+
+@inline(always)
+priv fn start_index(order: [u64], i: u64) -> u64 {
+    if order.len() == 0 { i } else { order[i] }
+}
+
+// New edges interleaved with survivors can exhaust the insertion budget
+// even if both lists are individually sorted. Merge from the right, with
+// the later list winning ties there to preserve the stable input order.
+priv fn merge_grid(mut active: Vec<ActiveEdge>, mut incoming: Vec<ActiveEdge>, y: i64, edges: [GridEdge], ordered: bool = false) {
+    if !ordered { order_grid(mut active,y,edges) }
+    order_grid(mut incoming,y,edges)
+    let i = active.len()
+    let j = incoming.len()
+    active.append_copy(incoming)
+    while j > 0 {
+        if i > 0 && grid_before(incoming[j-1],active[i-1],y,edges) {
+            i -= 1
+            active[i+j] = active[i]
+        } else {
+            j -= 1
+            active[i+j] = incoming[j]
+        }
+    }
+    incoming.clear()
+}
+
+// Once sorted edges invert under projection, inserting more edges cannot
+// restore their order. Detect the short step before merging the two lists.
+@inline(always)
+@overflow(wrap)
+priv fn grid_crossing(active: [ActiveEdge], edges: [GridEdge]) -> bool {
+    let last = std.i64.MIN
+    for key in active {
+        let x = key.x+edges[key.id].slope
+        if x < last { return true }
+        last = x
+    }
+    false
+}
+
+// On a forced quarter band the next event is already known, and every
+// span uses shared coverage. Consume both sorted lists while advancing
+// the edges, repairing local crossings directly in the output buffer.
+@overflow(wrap)
+priv fn quarter_band(mut row: Vec<u16>, origin: i64, old: [ActiveEdge], fresh: [ActiveEdge],
+                     edges: [GridEdge], bottom: i64, mut ends: [i64], mut output: [ActiveEdge]) -> (u64,i64,bool) {
+    let i = 0u64
+    let j = 0u64
+    let n = 0u64
+    let moved = 0u64
+    let stop = std.i64.MAX
+    let winding = 0i64
+    let a = 0i64
+    let c = 0i64
+    let rise = 0i64
+    let budget = 4*output.len()
+    let last = std.i64.MIN
+    // Most active edges survive several bands. Advance the incoming
+    // threshold only when consuming a new edge, with old edges first on ties.
+    let incoming = if fresh.len() == 0 { std.i64.MAX } else { fresh[0].x }
+    for _ in 0..old.len()+fresh.len() {
+        let key = if i < old.len() && old[i].x <= incoming {
+            i += 1
+            old[i-1]
+        } else {
+            j += 1
+            incoming = if j == fresh.len() { std.i64.MAX } else { fresh[j].x }
+            fresh[j-1]
+        }
+        let edge = edges[key.id]
+        let x = key.x
+        let next = x+(edge.slope >> 2)
+        if edge.end > bottom {
+            stop = std.num.min(stop,edge.end)
+            let slot = n
+            // All survivors started above the next band. Break ties by
+            // descending slope, without fetching their starting rows.
+            if next <= last && moved < budget {
+                while slot > 0 {
+                    let prev = output[slot-1]
+                    if prev.x < next || (prev.x == next && edges[prev.id].slope >= edge.slope) { break }
+                    output[slot] = prev
+                    slot -= 1
+                }
+                moved += n-slot
+            }
+            if slot == n { last = next }
+            output[slot] = ActiveEdge { x:next,id:key.id }
+            n += 1
+        } else if edge.chain != 0 { ends[edge.chain-1] = next }
+        if winding == 0 { a = x; c = next; rise = edge.rise }
+        winding += edge.winding
+        if winding != 0 { continue }
+        let d = next
+        if c > d {
+            c = (std.num.max(std.num.min(a,c),std.num.min(x,d))+
+                 std.num.min(std.num.max(a,c),std.num.max(x,d))) >> 1
+            d = c
+        }
+        if a == x && c == d { continue }
+        // Both sides usually stay within their respective pixels. In a
+        // quarter band the two successive area shifts reduce to one.
+        let first = a >> 16
+        let last_pixel = x >> 16
+        if (c >> 16) == first && (d >> 16) == last_pixel && first < last_pixel &&
+            first >= origin && last_pixel < origin+row.len().to_i64() {
+            let l = (first-origin).to_u64()
+            let r = (last_pixel-origin).to_u64()
+            let al = (((first+1) << 17)-a-c) >> 11
+            let ar = (x+d-(last_pixel << 17)) >> 11
+            row[l] = add_coverage(row[l],al,true)
+            if x != last_pixel*UNIT_X || x != d { row[r] = add_coverage(row[r],ar,true) }
+            coverage_interior(mut row.slice_mut(l+1,r),64,true)
+            continue
+        }
+        let left = Ramp { lo:std.num.min(a,c),hi:std.num.max(a,c),rise }
+        let right = Ramp { lo:std.num.min(x,d),hi:std.num.max(x,d),rise:edge.rise }
+        coverage_span(mut row,origin,left,right,64,true)
+    }
+    (n,stop,moved < budget)
+}
+
+// Quarter and half bands set the snap bit on every nonempty sample.
+// No interpolation flags are possible on such rows.
+@overflow(wrap)
+priv fn shared_row(mut mask: Mask, mut row: [u16], y: i64) {
+    let base = (y.to_u64()-mask.y0)*row.len()
+    let dst = mask.bytes.slice_mut(base,base+row.len())
+    for i in 0..row.len() {
+        let a = row[i]&255
+        dst[i] = if a < 8 { 0u8 } else if a > 247 { 255u8 } else { a.to_u8() }
+        row[i] = 0
+    }
+}
+
+// A fresh A8 mask without interpolation metadata owns the entire row.
+// Store its samples directly instead of finding runs of equal coverage.
+@overflow(wrap)
+priv fn mask_row(mut mask: Mask, mut row: [u16], y: i64, compact: bool) {
+    let base = (y.to_u64()-mask.y0)*row.len()
+    let dst = mask.bytes.slice_mut(base,base+row.len())
+    for i in 0..row.len() {
+        let v = row[i]
+        let a = v&255
+        let snap = !compact && v&256 != 0
+        dst[i] = if snap && a < 8 { 0u8 } else if snap && a > 247 { 255u8 } else { a.to_u8() }
+        row[i] = 0
+    }
+}
+
 priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge>, bounds: Rect,
-                   color: u32, rule: FillRule, convex: bool, force_runs: bool = false, interpolate_pairs: bool = false) {
-    edges.sort_by { a,b =>
-        if a.top == b.top { std.Ord.cmp(a.x,b.x) } else { std.Ord.cmp(a.top,b.top) }
+                   color: u32, rule: FillRule, convex: bool, force_runs: bool = false, interpolate_pairs: bool = false, probe: bool = false, split: i64 = 0, stop_at: i64 = std.i64.MAX, resume: i64 = 0, mask_only: bool = false) {
+    let indices = bucket_grid(edges)
+    let order = indices.view_of()
+    if order.len() == 0 {
+        edges.sort_by { a,b =>
+            if a.top == b.top { std.Ord.cmp(a.x,b.x) } else { std.Ord.cmp(a.top,b.top) }
+        }
     }
     let origin = bounds.left.floor().to_i64()
     let width = bounds.right.ceil().to_i64()-origin
@@ -109,38 +431,39 @@ priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge
     let interpolate = interpolate_pairs && !compact && color&255 == 255 && color != 255
     mask.grid_blend = !compact
     let row = Vec.filled<u16>(width.to_u64(),0)
-    let active: Vec<GridEdge> = []
+    let skipped: Vec<u16> = []
+    let active: Vec<ActiveEdge> = []
+    let incoming: Vec<ActiveEdge> = []
+    let spare: Vec<ActiveEdge> = []
+    let dense = resume == 0 && !probe && split == 0 && !compact && !convex && rule is .NonZero && edges.len() >= 256
     let ends: Vec<i64> = []
     for e in edges {
         if e.chain != 0 { ends = Vec.filled<i64>(edges.len(),0); break }
     }
     let cursor = 0u64
-    let y = edges[0].top
+    let y = edges[start_index(order,0)].top
+    if probe {
+        mask.first_band = y
+        mask.last_band = y
+    }
     let next_end = std.i64.MAX
-    while cursor < edges.len() || active.len() > 0 {
-        // Preserve the incoming order between edge events. Most bands
-        // only advance x and never need to compact the active list.
-        if y >= next_end {
-            next_end = std.i64.MAX
-            let kept = 0u64
-            for i in 0..active.len() {
-                let e = active[i]
-                if e.end > y {
-                    next_end = std.num.min(next_end,e.end)
-                    if kept != i { active[kept] = e }
-                    kept += 1
-                } else if e.chain > 0 { ends[e.chain-1] = e.x }
-            }
-            active.truncate(kept)
-        }
+    let sorted = true
+    loop {
+        if y >= stop_at { return }
         let count = active.len()
         if count == 0 && cursor == edges.len() {
             if y%4 != 0 { coverage_row(mut surface,mut mask,mut row,origin,y/4,color,compact,interpolate) }
             break
         }
-        if count == 0 && y%4 == 0 { y = edges[cursor].top }
-        while cursor < edges.len() && edges[cursor].top <= y {
-            let e = edges[cursor]
+        if count == 0 && y%4 == 0 { y = edges[start_index(order,cursor)].top }
+        if y >= stop_at { return }
+        // Merge batches of 3..1024 edges. Keep the existing in-place path
+        // for tiny lists and bound the extra buffer on very wide contours.
+        let merge = (dense && count >= 8) || count >= 12 && cursor+2 < edges.len() && edges[start_index(order,cursor+2)].top <= y &&
+            (cursor+1024 >= edges.len() || edges[start_index(order,cursor+1024)].top > y)
+        while cursor < edges.len() && edges[start_index(order,cursor)].top <= y {
+            let id = start_index(order,cursor)
+            let e = edges[id]
             if e.dy != 0 {
                 let x = ends[e.chain-1]
                 if e.dy > 0 {
@@ -149,19 +472,56 @@ priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge
                     e.rise = curve_rise(e.slope,dx,e.dy)
                 }
                 e.x = x
+                edges[id] = e
             }
             next_end = std.num.min(next_end,e.end)
-            active.push(e)
+            let key = ActiveEdge { x:e.x,id }
+            if merge { incoming.push(key) } else { active.push(key) }
             cursor += 1
         }
-        order_grid(mut active,y)
+        let step = if y < resume || split > 0 { 1i64 } else { 4-y%4 }
+        if cursor < edges.len() { step = std.num.min(step,edges[start_index(order,cursor)].top-y) }
+        step = std.num.min(step,next_end-y)
+        // A three-quarter gap takes a single quarter on the winding grid.
+        if step == 3 && !convex && !probe { step = 1 }
+        let checked = false
+        if dense && merge && sorted && step > 1 {
+            if grid_crossing(active.view_of(),edges.view_of()) { step = 1 }
+            checked = incoming.len() == 0
+        }
+        if dense && merge && step == 1 {
+            if !sorted { order_grid(mut active,y,edges.view_of()) }
+            if incoming.len() > 1 { order_grid(mut incoming,y,edges.view_of()) }
+            let total = count+incoming.len()
+            if spare.len() < total {
+                spare.reserve(total-spare.len())
+                while spare.len() < total { spare.push(ActiveEdge { x:0,id:0 }) }
+            }
+            let out = spare.view_of_mut()
+            let stops = ends.view_of_mut()
+            let (n,stop,ordered) = quarter_band(mut row,origin,active.view_of(),incoming.view_of(),
+                edges.view_of(),y+1,mut stops,mut out[0..total])
+            spare.truncate(n)
+            std.mem.swap(mut active,mut spare)
+            incoming.clear()
+            next_end = stop
+            sorted = ordered
+            y += 1
+            if y%4 == 0 {
+                if mask.bytes.len() > 0 { shared_row(mut mask,mut row.view_of_mut(),(y-1)/4) }
+                else { coverage_row(mut surface,mut mask,mut row,origin,(y-1)/4,color,compact,interpolate) }
+            }
+            continue
+        }
+        if merge { merge_grid(mut active,mut incoming,y,edges.view_of(),sorted) }
+        else if !sorted || active.len() > count { order_grid(mut active,y,edges.view_of()) }
         // Between two vertical pixel boundaries every complete row has
         // identical coverage. Stop at the next edge event, even for holes.
-        if active.len() == 2 && y%4 == 0 && active[0].slope == 0 && active[1].slope == 0 &&
+        if y >= resume && !probe && split == 0 && active.len() == 2 && y%4 == 0 && edges[active[0].id].slope == 0 && edges[active[1].id].slope == 0 &&
             active[0].x%UNIT_X == 0 && active[1].x%UNIT_X == 0 &&
-            (rule is .EvenOdd || active[0].winding != active[1].winding) {
-            let last = std.num.min(active[0].end,active[1].end)
-            if cursor < edges.len() { last = std.num.min(last,edges[cursor].top) }
+            (rule is .EvenOdd || edges[active[0].id].winding != edges[active[1].id].winding) {
+            let last = std.num.min(edges[active[0].id].end,edges[active[1].id].end)
+            if cursor < edges.len() { last = std.num.min(last,edges[start_index(order,cursor)].top) }
             let start = std.num.max(origin,active[0].x >> 16)
             let stop = std.num.min(origin+width,active[1].x >> 16)
             let rows = (last-y)/4
@@ -176,31 +536,65 @@ priv fn grid_sweep(mut surface: Surface, mut mask: Mask, mut edges: Vec<GridEdge
                     }
                 }
                 y += 4*rows
+                if y >= next_end {
+                    next_end = std.i64.MAX
+                    let kept = 0u64
+                    for i in 0..2u64 {
+                        let key = active[i]
+                        let edge = edges[key.id]
+                        if edge.end > y {
+                            active[kept] = key
+                            next_end = edge.end
+                            kept += 1
+                        } else if edge.chain > 0 { ends[edge.chain-1] = key.x }
+                    }
+                    active.truncate(kept)
+                }
+                sorted = true
                 continue
             }
         }
-        let step = 4-y%4
         // A batch straddling the active edges can also cross the next
         // incoming edge. Resolve that transition on the quarter grid.
-        if !convex && count > 0 && active.len() > count && cursor < edges.len() {
+        if !probe && !convex && count > 0 && active.len() > count && cursor < edges.len() {
             let last = active[active.len()-1]
-            let next = edges[cursor]
-            if active[0].top == y && active[0].dy == 0 && last.top == y && last.dy == 0 &&
-                next.dy == 0 && last.x+last.slope > next.x+next.slope { step = 1 }
+            let next = edges[start_index(order,cursor)]
+            if edges[active[0].id].top == y && edges[active[0].id].dy == 0 && edges[last.id].top == y && edges[last.id].dy == 0 &&
+                next.dy == 0 && last.x+edges[last.id].slope > next.x+next.slope { step = 1 }
         }
-        if cursor < edges.len() { step = std.num.min(step,edges[cursor].top-y) }
-        if active.len() > 0 { step = std.num.min(step,next_end-y) }
-        if !convex && step > 1 {
-            for i in 1..active.len() {
-                if active[i-1].x+active[i-1].slope > active[i].x+active[i].slope { step = 1; break }
+        if !convex && step > 1 && !checked && grid_crossing(active.view_of(),edges.view_of()) { step = 1 }
+        // A prefix is independent only when its own events and crossings
+        // force every quarter step, without relying on the outermost edges
+        // in the batch test above. Verify separation after edge snapping.
+        if probe {
+            let winding = 0i64
+            let limit = mask.x1.to_i64()*UNIT_X
+            for e in active {
+                winding += edges[e.id].winding
+                if e.x >= limit || e.x+(edges[e.id].slope >> 2) > limit { mask.last_band = 0; return }
+            }
+            if step != 1 || y != mask.last_band || active.len() == 0 || winding != 0 {
+                mask.last_band = 0
+                return
+            }
+            mask.last_band += 1
+        } else if split > 0 {
+            for e in active {
+                if e.x < split || e.x+(edges[e.id].slope >> 2) < split { mask.grid_blend = false; return }
             }
         }
-        if step == 3 && !convex { step = 1 }
-        grid_band(mut row,origin,active.view_of(),rule,step,convex)
-        for e in mut active { e.x += (e.slope*step) >> 2 }
+        let band = active.view_of_mut()
+        let stops = ends.view_of_mut()
+        let (kept,stop,ordered) = if y < resume {
+            grid_band(mut skipped,origin,mut band,edges.view_of(),rule,step,convex,y+step,mut stops)
+        } else { grid_band(mut row,origin,mut band,edges.view_of(),rule,step,convex,y+step,mut stops) }
+        active.truncate(kept)
+        next_end = stop
+        sorted = ordered
         y += step
         if y%4 == 0 {
-            coverage_row(mut surface,mut mask,mut row,origin,(y-1)/4,color,compact,interpolate)
+            if mask_only { mask_row(mut mask,mut row.view_of_mut(),(y-1)/4,compact) }
+            else { coverage_row(mut surface,mut mask,mut row,origin,(y-1)/4,color,compact,interpolate) }
         }
     }
 }
@@ -213,23 +607,40 @@ priv fn grid_polygon(mut c: Canvas, path: Path, color: u32, rule: FillRule, capt
 }
 
 priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: FillRule, capture: bool,
-                        mut mask: Mask, matrix: Matrix, clip: Rect) -> bool {
+                        mut mask: Mask, matrix: Matrix, clip: Rect, limit_mask: bool = true, keep_pairs: bool = false) -> bool {
     if clip.left >= clip.right || clip.top >= clip.bottom ||
         clip.left.floor() != clip.left || clip.top.floor() != clip.top ||
         clip.right.floor() != clip.right || clip.bottom.floor() != clip.bottom { return false }
 
     let edges: Vec<GridEdge> = []
+    let shape = grid_bounds(clip)
+    if !grid_geometry(mut edges,mut shape,path,matrix,clip) { return false }
+    paint_grid(mut surface,mut edges,shape,color,rule,capture,mut mask,clip,limit_mask,keep_pairs)
+}
+
+@derive(Copy)
+priv struct GridBounds {
+    left: f64, top: f64, right: f64, bottom: f64
+    convex: bool = true, diagonal: bool = false, conic: bool = false
+    contained: bool = true, horizontal_clip: bool = false
+}
+
+priv fn grid_bounds(clip: Rect) -> GridBounds {
+    GridBounds { left: clip.right, top: clip.bottom, right: clip.left, bottom: clip.top }
+}
+
+priv fn grid_geometry(mut edges: Vec<GridEdge>, mut shape: GridBounds, path: Path, matrix: Matrix, clip: Rect) -> bool {
     let points: Vec<Point> = []
     let tmp: Vec<Point> = []
-    let left = clip.right
-    let top = clip.bottom
-    let right = clip.left
-    let bottom = clip.top
-    let convex = true
-    let diagonal = false
-    let conic = false
-    let contained = true
-    let horizontal_clip = false
+    let left = shape.left
+    let top = shape.top
+    let right = shape.right
+    let bottom = shape.bottom
+    let convex = shape.convex
+    let diagonal = shape.diagonal
+    let conic = shape.conic
+    let contained = shape.contained
+    let horizontal_clip = shape.horizontal_clip
     let turn = 0.0
     for part in path.contours {
         if part.points.len() < 3 && part.curves.len() == 0 {
@@ -271,10 +682,12 @@ priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: Fill
         for i in 0..points.len() {
             if edges.len() >= 1048576 { return false }
             let b = points[i]
-            let next = points[(i+1)%points.len()]
-            let det = (b.x-a.x)*(next.y-b.y)-(b.y-a.y)*(next.x-b.x)
-            if det*turn < 0.0 { convex = false }
-            if det != 0.0 { turn = det }
+            if convex {
+                let next = points[(i+1)%points.len()]
+                let det = (b.x-a.x)*(next.y-b.y)-(b.y-a.y)*(next.x-b.x)
+                if det*turn < 0.0 { convex = false }
+                if det != 0.0 { turn = det }
+            }
             if a.y != b.y {
                 if direction*(b.y-a.y) < 0.0 { reversals += 1 }
                 direction = b.y-a.y
@@ -293,8 +706,10 @@ priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: Fill
                     .Arc { center,rx,ry,rotation,start,sweep } => {
                         conic = true
                         let svg = part.curves[curve].svg_arc
-                        if !svg && sweep.abs() > std.f64.PI*0.5 { return false }
-                        let count = std.num.clamp((sweep.abs()/(2.0*std.f64.PI/3.0)).ceil().to_u64(),1u64,3u64)
+                        // Round caps and obtuse joins need two quadrants on the grid.
+                        if !svg && sweep.abs() > std.f64.PI { return false }
+                        let sector = if svg { 2.0*std.f64.PI/3.0 } else { std.f64.PI*0.5 }
+                        let count = std.num.clamp((sweep.abs()/sector).ceil().to_u64(),1u64,3u64)
                         let step = sweep/count.to_f64()
                         let (sin,cos) = rotation.sin_cos()
                         let w = (step*0.5).cos()
@@ -336,15 +751,31 @@ priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: Fill
                 bottom = box[3]
                 curve += 1
             } else if !same(a,b) {
-                for p in [a,b] {
-                    if p.x < clip.left || p.x > clip.right || p.y < clip.top || p.y > clip.bottom { return false }
-                }
-                grid_edge(mut edges,a,b)
+                if a.x < clip.left || a.x > clip.right || a.y < clip.top || a.y > clip.bottom ||
+                    b.x < clip.left || b.x > clip.right || b.y < clip.top || b.y > clip.bottom {
+                    // A midpoint control clips the line with the same boundary winding as a curve.
+                    if !quad_strip(mut edges,a,midpoint(a,b),b,!convex,clip) { return false }
+                } else { grid_edge(mut edges,a,b) }
             }
             a = b
         }
         if reversals > 2 { convex = false }
     }
+    shape = GridBounds { left,top,right,bottom,convex,diagonal,conic,contained,horizontal_clip }
+    true
+}
+
+priv fn paint_grid(mut surface: Surface, mut edges: Vec<GridEdge>, shape: GridBounds, color: u32,
+                   rule: FillRule, capture: bool, mut mask: Mask, clip: Rect, limit_mask: bool, keep_pairs: bool) -> bool {
+    let left = shape.left
+    let top = shape.top
+    let right = shape.right
+    let bottom = shape.bottom
+    let convex = shape.convex
+    let diagonal = shape.diagonal
+    let conic = shape.conic
+    let contained = shape.contained
+    let horizontal_clip = shape.horizontal_clip
     horizontal_clip = horizontal_clip || left < clip.left || right > clip.right
     left = std.num.max(left,clip.left)
     top = std.num.max(top,clip.top)
@@ -354,9 +785,10 @@ priv fn grid_polygon_at(mut surface: Surface, path: Path, color: u32, rule: Fill
     if convex && (conic || !contained) { smooth_grid_joins(mut edges) }
     let bounds = Rect { left,top,right,bottom }
     if capture {
-        if (right.ceil()-left.floor())*(bottom.ceil()-top.floor()) > 131072.0 { return true }
+        if limit_mask && (right.ceil()-left.floor())*(bottom.ceil()-top.floor()) > 131072.0 { return true }
         mask = new_mask(bounds,false)
+        if keep_pairs { mask.pairs = Vec.filled<u8>((mask.bytes.len()+7)/8,0) }
     }
-    grid_sweep(mut surface,mut mask,mut edges,bounds,color,rule,convex,false,!horizontal_clip)
+    grid_sweep(mut surface,mut mask,mut edges,bounds,color,rule,convex,false,!horizontal_clip,false,0,std.i64.MAX,0,capture && !keep_pairs)
     true
 }

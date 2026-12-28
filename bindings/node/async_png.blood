@@ -1,0 +1,172 @@
+namespace addon
+
+// Only private copies cross to libuv. The encoder owns its reusable
+// storage and each additional Node buffer stays pinned until completion.
+@derive(Copy)
+priv struct Region { addr: u64, len: u64, pin: u64 }
+priv struct Update { slot: u32, data: Vec<u8> }
+priv struct Snapshot { assets: Vec<Region>, updates: Vec<Update> }
+priv struct PngJob {
+    commands: Vec<u8>
+    snapshot: Snapshot
+    output: Vec<u8>
+    resources: u64
+    deferred: u64
+    work: u64
+    owner: u64
+    encoder: u64 = 0
+}
+
+priv fn snapshot_region(input: Inputs, index: u32, limit: u64) -> (u64,u64) fails { Invalid } {
+    let s = std.hot.box_take<Snapshot>(input.snapshot)
+    defer std.hot.box_put(input.snapshot,move s)
+    if index.to_u64() >= s.assets.len() { fail Invalid {} }
+    let r = s.assets[index.to_u64()]
+    if r.len > limit { fail Invalid {} }
+    (r.addr,r.len)
+}
+
+priv fn save_update(input: Inputs, slot: u32, move data: Vec<u8>) fails { Invalid } {
+    let s = std.hot.box_take<Snapshot>(input.snapshot)
+    defer std.hot.box_put(input.snapshot,move s)
+    if slot.to_u64() >= s.assets.len() { fail Invalid {} }
+    s.updates.push(Update { slot,data:move data })
+}
+
+priv fn release_png(env: Handle, job: PngJob) needs { Node } {
+    // At most one idle PNG scratch buffer per isolate. The owner might
+    // already be gone if a worker terminated with outstanding async work.
+    if job.encoder != 0 {
+        let saved = std.hot.try_with_box_mut<Encoders,bool>(job.owner,{ mut enc =>
+            if enc.spare != 0 { false } else { enc.spare = job.encoder; true }
+        })
+        if !(saved ?? false) { std.hot.box_drop<Encoders>(job.encoder) }
+    }
+    for r in job.snapshot.assets {
+        if r.pin != 0 { let _ = Node.unpin(env,r.pin) }
+    }
+    if job.resources != 0 { let _ = Node.unpin(env,job.resources) }
+    if job.work != 0 { let _ = Node.delete_work(env,job.work) }
+}
+
+priv fn snapshot_png(env: Handle, resources: Handle, mut job: PngJob) needs { Node } fails { Invalid } {
+    let count = 0u32
+    let pin = 0u64
+    if Node.length(env,resources,mut count) != 0 || Node.pin(env,resources,1,mut pin) != 0 { fail Invalid {} }
+    job.resources = pin
+    for i in 0..count {
+        let v = 0u64
+        if Node.element(env,resources,i,mut v) != 0 { fail Invalid {} }
+        let (addr,n) = buffer_info(env,Handle { raw:v },256*1024*1024)?
+        // A canvas background is often the largest asset. Reuse its storage,
+        // never its pixels. This job owns the encoder until libuv completes,
+        // so the destination returned by memcpy stays valid throughout replay.
+        if i == 0 && n >= 65536 && n <= 4194304 {
+            let enc = std.hot.box_take<Encoders>(job.encoder)
+            if enc.rgba_source.len() != n { enc.rgba_source = Vec.filled<u8>(n,0) }
+            let dst = Node.copy(mut enc.rgba_source,addr,n)
+            std.hot.box_put(job.encoder,move enc)
+            job.snapshot.assets.push(Region { addr:dst,len:n,pin:0 })
+            continue
+        }
+        let copy = 0u64
+        let ptr = 0u64
+        if Node.snapshot(env,n,addr,mut ptr,mut copy) != 0 ||
+            Node.pin(env,Handle { raw:copy },1,mut pin) != 0 { fail Invalid {} }
+        job.snapshot.assets.push(Region { addr:ptr,len:n,pin })
+    }
+}
+
+@c_fn("bediz_png_queue")
+pub fn queue_png(env: Handle, info: Handle) -> Option<Handle> {
+    provide { Node } {
+        let argc = 2u64
+        let args = [0u64;2]
+        let data = 0u64
+        if Node.args(env,info,mut argc,mut args,.None,mut data) != 0 || argc != 2 { return failure(env) }
+        let .Ok(commands) = try bytes(env,Handle { raw:args[0] }) else { return failure(env) }
+        let job = PngJob { commands:move commands, snapshot:Snapshot { assets:[],updates:[] },
+            resources:0,deferred:0,work:0,output:[],owner:data }
+        let owner = std.hot.box_take<Encoders>(data)
+        job.encoder = owner.spare
+        owner.spare = 0
+        std.hot.box_put(data,move owner)
+        if job.encoder == 0 {
+            job.encoder = std.hot.box_new_shared(Encoders { png:bediz.PngEncoder.new(),streams:Map.new() })
+        }
+        let name = 0u64
+        let promise = 0u64
+        let deferred = 0u64
+        if (try snapshot_png(env,Handle { raw:args[1] },mut job)) is .Err(_) ||
+            Node.string(env,c"BedizPNG",8,mut name) != 0 || Node.promise(env,mut deferred,mut promise) != 0 {
+            release_png(env,job)
+            return failure(env)
+        }
+        job.deferred = deferred
+        let handle = std.hot.box_new_shared(move job)
+        let work = 0u64
+        if Node.create_work(env,.None,Handle { raw:name },Node.png_run(),Node.png_done(),handle,mut work) != 0 {
+            release_png(env,std.hot.box_into_inner<PngJob>(handle))
+            return failure(env)
+        }
+        let pending = std.hot.box_take<PngJob>(handle)
+        pending.work = work
+        std.hot.box_put(handle,move pending)
+        if Node.queue_work(env,work) != 0 {
+            release_png(env,std.hot.box_into_inner<PngJob>(handle))
+            return failure(env)
+        }
+        .Some(Handle { raw:promise })
+    }
+}
+
+@c_fn("bediz_png_run")
+pub fn run_png(_env: Handle, handle: u64) {
+    let job = std.hot.box_take<PngJob>(handle)
+    defer std.hot.box_put(handle,move job)
+    let .Ok(json) = try std.text.from_utf8(job.commands) else { return }
+    let .Ok(req) = try std.json.decode<Request>(json) else { return }
+    if req.format != "png" { return }
+    for cmd in req.commands { if cmd.op == "read" { return } }
+    let encoder = job.encoder
+    let snapshot = std.hot.box_new(move job.snapshot)
+    let input = Inputs { env:Handle { raw:0 },resources:Handle { raw:0 },encoder,snapshot }
+    let pdf = bediz.PdfDocument.new()
+    let result = 0u64
+    provide { Node, std.Unsafe } {
+        let encoded: Option<Vec<u8>> = try replay(req,input,mut result,mut pdf,1.0)
+        if encoded is .Some(output) { job.output = move output }
+    }
+    job.snapshot = std.hot.box_into_inner<Snapshot>(snapshot)
+}
+
+priv fn finish_png(env: Handle, job: PngJob) -> Handle needs { Node } fails { Invalid } {
+    let resources = 0u64
+    let value = 0u64
+    if job.output.len() == 0 || Node.deref(env,job.resources,mut resources) != 0 { fail Invalid {} }
+    for update in job.snapshot.updates {
+        if Node.buffer(env,update.data.len(),update.data,.None,mut value) != 0 ||
+            Node.set_element(env,Handle { raw:resources },update.slot,Handle { raw:value }) != 0 { fail Invalid {} }
+    }
+    if Node.buffer(env,job.output.len(),job.output,.None,mut value) != 0 { fail Invalid {} }
+    Handle { raw:value }
+}
+
+@c_fn("bediz_png_done")
+pub fn complete_png(env: Handle, status: i32, handle: u64) {
+    let job = std.hot.box_into_inner<PngJob>(handle)
+    provide { Node } {
+        defer release_png(env,job)
+        if status == 0 {
+            if (try finish_png(env,job)) is .Ok(value) {
+                let _ = Node.resolve(env,job.deferred,value)
+                return
+            }
+        }
+        let msg = 0u64
+        let error = 0u64
+        let _ = Node.string(env,c"Bediz PNG encode failed",23,mut msg)
+        let _ = Node.make_error(env,.None,Handle { raw:msg },mut error)
+        let _ = Node.reject(env,job.deferred,Handle { raw:error })
+    }
+}

@@ -1,3 +1,5 @@
+import {unique} from './unique.mjs'
+import {PNG} from 'pngjs'
 import {mkdirSync,writeFileSync} from 'node:fs'
 import {landscape,fox,stats,outlines,demo,alphabet} from './scene.mjs'
 mkdirSync('out',{recursive:true})
@@ -18,3 +20,23 @@ const ctx=icon.getContext('2d')
 ctx.translate(-40,-36)
 draw(ctx,avatar)
 writeFileSync('out/avatar.png',icon.toBuffer('image/png'))
+
+// The Node suite uses disjoint warmup and timed profiles. Keep the native fixtures intact.
+const profiles=Array.from({length:310},(_,i)=>({
+  ...variants[i%variants.length],
+  name:variants[i%variants.length].name+'_'+String(i).padStart(3,'0'),
+  level:1+i*37%317,rank:1+i*13%331,xp:500+i*7919%9101,
+}))
+writeFileSync('out/profiles.json',JSON.stringify(profiles))
+const portrait=PNG.sync.read(icon.toBuffer('image/png'))
+const portraits=[]
+for(let i=0;i<profiles.length;i++){
+  const data=Buffer.from(portrait.data)
+  for(let j=0;j<data.length;j+=4){
+    data[j]=Math.round(data[j]*(.5+(i%20)/40))
+    data[j+2]=Math.round(data[j+2]*(.5+Math.floor(i/20)/32))
+  }
+  portraits.push(data)
+  writeFileSync('out/avatar-'+i+'.png',PNG.sync.write({...portrait,data}))
+}
+unique(portraits,profiles.length)

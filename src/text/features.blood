@@ -91,6 +91,10 @@ priv fn selected_lookups(b: [u8], features: [u8], spaced: bool, compose: bool) -
 
 priv fn apply_features(f: Font, text: str, mut ids: Vec<u64>) -> Vec<u8> fails { FontError } {
     if f.gsub.end == 0 { return [] }
+    // canvas_glyph resolves every normalized space directly from cmap.
+    // A standalone spacing run needs no contextual substitution tables.
+    let spaces = for code in text.chars() { if !canvas_space(code) { break false } } else { true }
+    if spaces { return [] }
     let b = f.bytes.view_of()[f.gsub.start..f.gsub.end]
     let compose = for c in text.chars() { if c >= 0x300 { break true } } else { false }
     let lookups = selected_lookups(b,f.features.view_of(),f.spacing.letter != 0.0,compose)?

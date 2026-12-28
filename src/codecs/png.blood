@@ -122,13 +122,12 @@ priv fn adaptive_row(current: [u8], previous: [u8], mask: u8, hint: u8, mut dst:
     let i = 0u64
     while i+32 <= row.len() {
         let end = std.num.min(i+255*32,row.len())
-        let t0 = std.simd.u16x16.splat(0)
-        let t1 = t0; let t2 = t0; let t3 = t0; let t4 = t0
+        let t1 = std.simd.u16x16.splat(0)
+        let t2 = t1; let t3 = t1; let t4 = t1
         while i+32 <= end {
             let x = std.simd.u8x32.load(row,i)
             let left = std.simd.u8x32.load(current,i)
             let up = std.simd.u8x32.load(above,i)
-            if (mask & 8) != 0 { t0 = score32(t0,x) }
             let emit = std.simd.u8x32.splat(0)
             if (((x^left)|(x^up)) != 0u8).bitmask() != 0 {
                 let sub = x-left
@@ -147,10 +146,9 @@ priv fn adaptive_row(current: [u8], previous: [u8], mask: u8, hint: u8, mut dst:
                     if hint == 4 { emit = pa }
                 }
             }
-            std.simd.u8x32.store(if hint == 0 { x } else { emit },mut dst,i+1)
+            std.simd.u8x32.store(emit,mut dst,i+1)
             i += 32
         }
-        scores[0] += image.png.sum_u16x16(t0).to_u64()
         scores[1] += image.png.sum_u16x16(t1).to_u64()
         scores[2] += image.png.sum_u16x16(t2).to_u64()
         scores[3] += image.png.sum_u16x16(t3).to_u64()
@@ -158,7 +156,7 @@ priv fn adaptive_row(current: [u8], previous: [u8], mask: u8, hint: u8, mut dst:
     }
     let winner = 0u8
     let best = std.u64.MAX
-    for tag in 0..5u8 {
+    for tag in 1..5u8 {
         if (mask & (8u8 << tag)) == 0 { continue }
         let cost = scores[tag.to_u64()]
         for j in i..row.len() {
@@ -168,8 +166,15 @@ priv fn adaptive_row(current: [u8], previous: [u8], mask: u8, hint: u8, mut dst:
         }
         if cost < best { best = cost; winner = tag }
     }
+    // Flat spans cost nothing for the predictors. Score unfiltered bytes
+    // last so we can stop as soon as they lose. Filter zero wins ties.
+    if (mask & 8) != 0 && filter_pass(row,above,0,best+1,false,mut dst) <= best {
+        winner = 0
+        for j in 0..row.len() { dst[j+1] = row[j] }
+    } else if winner != hint {
+        let _ = filter_pass(row,above,winner,std.u64.MAX,true,mut dst)
+    }
     dst[0] = winner
-    if winner != hint { let _ = filter_pass(row,above,winner,std.u64.MAX,true,mut dst) }
     winner
 }
 
@@ -182,6 +187,31 @@ priv fn emit_row(current: [u8], previous: [u8], y: u64, mask: u8, hint: u8, mut 
     if mask == 248 { return image.png.filter_row_hint(row,prev,false,hint,mut dst) }
     filter_subset(row,prev,mask,mut dst)
     hint
+}
+
+// A drawn backdrop can make a whole row opaque even on a transparent
+// canvas. Reduce alpha once per scanline so
+// the straight RGBA writer can pack it as a vectorized byte swap.
+priv fn png_row_target(pixels: [u32], target: RgbaTarget) -> RgbaTarget {
+    if target is .Stored || pixels.len() < 32 || (pixels[0] & 255) != 255 { return target }
+    let alpha = std.simd.u32x8.splat(255)
+    let bits = alpha
+    let i = 0u64
+    while i+32 <= pixels.len() {
+        let a = std.simd.u32x8.load_slice(pixels,i) & std.simd.u32x8.load_slice(pixels,i+8)
+        let b = std.simd.u32x8.load_slice(pixels,i+16) & std.simd.u32x8.load_slice(pixels,i+24)
+        bits = bits & a & b
+        i += 32
+    }
+    while i+8 <= pixels.len() {
+        bits = bits & std.simd.u32x8.load_slice(pixels,i)
+        i += 8
+    }
+    if (bits != alpha).bitmask() != 0 { return target }
+    for j in i..pixels.len() {
+        if (pixels[j] & 255) != 255 { return target }
+    }
+    .Stored
 }
 
 priv fn png_rows(mut enc: PngEncoder, s: Surface, mask: u8, opaque: bool, first: u64, rows: u64, rounding: PngRounding = .HalfUp) {
@@ -200,14 +230,15 @@ priv fn png_rows(mut enc: PngEncoder, s: Surface, mask: u8, opaque: bool, first:
     }
     for y in 0..rows {
         let src = pixels[width*(first+y)..width*(first+y+1)]
+        let packed = png_row_target(src,target)
         let dst = enc.raw.slice_mut(pitch*y, pitch*(y+1))
         if mask == 8 {
             dst[0] = 0
-            write_rgba(src, mut dst[1..pitch], target)
+            write_rgba(src, mut dst[1..pitch], packed)
             continue
         }
         let row = enc.row.slice_mut(4,pitch+3)
-        write_rgba(src, mut row, target)
+        write_rgba(src, mut row, packed)
         hint = emit_row(enc.row,enc.above,first+y,mask,hint,mut dst)
         std.mem.swap(mut enc.row, mut enc.above)
     }
@@ -284,10 +315,18 @@ pub fn PngEncoder.rgba_rows(mut enc: PngEncoder, w: u32, h: u32, options: PngOpt
 priv fn normalize_png_row(mut row: [u8], opaque_only: bool, rounding: PngRounding) -> bool {
     let target = if rounding == .Canvas { RgbaTarget.Canvas } else { RgbaTarget.Png }
     let n = row.len()
-    let alpha = std.simd.u32x4.splat(0xff000000)
+    let alpha = std.simd.u32x8.splat(0xff000000)
     let i = 0u64
+    // Opaque input is already straight RGBA. Test 32 pixels at once, then
+    // normalize only the mixed groups and the final partial block.
+    while i+128 <= n {
+        let a = std.simd.u32x8.load(row,i) & std.simd.u32x8.load(row,i+32)
+        let b = std.simd.u32x8.load(row,i+64) & std.simd.u32x8.load(row,i+96)
+        if ((a & b & alpha) != alpha).bitmask() != 0 { break }
+        i += 128
+    }
     while i+32 <= n {
-        let v = std.simd.u32x4.load(row,i) & std.simd.u32x4.load(row,i+16)
+        let v = std.simd.u32x8.load(row,i)
         if ((v & alpha) != alpha).bitmask() != 0 {
             if opaque_only { return false }
             let pixels = [0u32;8]

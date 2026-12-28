@@ -1,0 +1,378 @@
+namespace bediz
+
+// Repeated glyphs often differ by a fixed-point translation. Keep the
+// unscanned edges, including continuation links, so neighboring glyphs
+// still participate in the same winding and band decisions.
+priv struct CellStroke {
+    id: u64, x: f64, box: [f64;4], edges: Vec<GridEdge>, diagonal: bool = true
+    trace: CellTrace = CellTrace {}, attempted: bool = false
+}
+
+@derive(Copy)
+priv struct CellSlot {
+    source: u64, shift: i64, x: f64, left: f64, right: f64
+    min_x: f64 = 1.0, max_x: f64 = 0.0
+}
+
+priv struct CellCache {
+    positions: Vec<CellSlot> = []
+    victim: u64 = 0, shaped: bool = false, leading: u64 = std.u64.MAX, first_row: u32 = 0
+    size: f64 = 0.0, y: f64 = 0.0, width: f64 = 0.0, miter: f64 = 0.0
+    w: u32 = 0, h: u32 = 0
+    used: u64 = 0, pitch: f64 = 0.0
+    entries: Vec<CellStroke> = []
+}
+
+// A translation is reusable only after snapping and conic subdivision.
+// Comparing the fixed-point data also catches a changed f32 rounding
+// decision near a power-of-two boundary.
+priv fn same_cell(g: CellStroke, edges: Vec<GridEdge>, box: [f64;4], delta: i64, integral: bool) -> bool {
+    if g.edges.len() != edges.len() ||
+        (integral && (g.box[0].floor()+(delta >> 16).to_f64() != box[0].floor() ||
+        g.box[2].ceil()+(delta >> 16).to_f64() != box[2].ceil())) ||
+        g.box[1].floor() != box[1].floor() || g.box[3].ceil() != box[3].ceil() { return false }
+    for i in 0..edges.len() {
+        let a = edges[i]
+        let b = g.edges[i]
+        if a.x != b.x+delta || a.top != b.top || a.end != b.end || a.winding != b.winding ||
+            a.slope != b.slope || a.rise != b.rise || a.chain != b.chain || a.dy != b.dy { return false }
+    }
+    true
+}
+
+priv fn position_cell(mut cells: CellCache, slot: CellSlot) -> CellSlot {
+    if cells.positions.len() < 384 { cells.positions.push(slot) }
+    else {
+        cells.positions[cells.victim] = slot
+        cells.victim = (cells.victim+1)%384
+    }
+    slot
+}
+
+priv fn trace_cost(trace: CellTrace) -> u64 {
+    trace.hits.cap()*24+trace.ink.cap()+trace.ticks.cap()*24
+}
+
+// Reclaim the oldest unpinned entries in batches. The same source can
+// have several positions, including multiple uses in the current line.
+priv fn trim_cells(mut cells: CellCache, mut line: Vec<CellSlot>) {
+    let n = cells.entries.len()
+    let map = Vec.filled<u64>(n,0)
+    for i in line { map[i.source] = 1 }
+    let kept = 0u64
+    for i in 0..n {
+        if map[i] == 0 && (cells.used > 15728640 || n-i+kept > 384) {
+            let g = cells.entries[i]
+            cells.used -= g.edges.len()*64+trace_cost(g.trace)
+            continue
+        }
+        if kept != i { cells.entries.swap(i,kept) }
+        kept += 1
+        map[i] = kept
+    }
+    cells.entries.truncate(kept)
+    for slot in mut line { slot.source = map[slot.source]-1 }
+    let live = 0u64
+    for i in 0..cells.positions.len() {
+        let slot = cells.positions[i]
+        if map[slot.source] == 0 { continue }
+        slot.source = map[slot.source]-1
+        cells.positions[live] = slot
+        live += 1
+    }
+    cells.positions.truncate(live)
+    cells.victim = 0
+}
+
+// The edge grid snaps coordinates at 1/256 px. Up to 32767 px that step
+// also spans an even number of f32 units. Translating within one exponent
+// interval therefore preserves nearest-even rounding, including ties.
+priv fn miter_origins(path: Path, rim: Path, x: f64, width: f64, box: [f64;4], right: f64) -> (f64,f64) {
+    let reject = (1.0f64,0.0f64)
+    if x*512.0 != (x*512.0).floor() || x < 1.0 || x >= 32767.0 || rim.contours.len() != 2*path.contours.len() { return reject }
+    let base = std.f64.from_bits(x.to_bits() & 0x7ff0000000000000u64)
+    let low = box[0]
+    let high = box[2]
+    for i in 0..path.contours.len() {
+        let part = path.contours[i]
+        if !part.closed || part.points.len() < 2 { return reject }
+        for p in part.points {
+            low = std.num.min(low,p.x-width)
+            high = std.num.max(high,p.x+width)
+        }
+        if part.curves.len() == 0 { continue }
+        // A failed parallel offset falls back to flattening. Only reuse
+        // contours whose offset actually retained quadratic segments.
+        if rim.contours[2*i].curves.len()+rim.contours[2*i+1].curves.len() == 0 { return reject }
+        for curve in part.curves {
+            let .Quad { control } = curve.bend else { return reject }
+            let a = part.points[curve.index-1]
+            let b = part.points[curve.index]
+            // Every candidate accepted by fit_offset lies in the disk
+            // with the two endpoints as diameter. Enclose all such disks
+            // and the intermediate 2*control-b used by offset_axis.
+            let dy = std.num.max(a.y,std.num.max(b.y,control.y))-std.num.min(a.y,std.num.min(b.y,control.y))
+            let reach = width+dy*0.5
+            low = std.num.min(low,std.num.min(a.x,std.num.min(b.x,control.x))-reach)
+            high = std.num.max(high,std.num.max(a.x,std.num.max(b.x,control.x))+reach)
+            high = std.num.max(high,2.0*control.x-b.x)
+        }
+    }
+    // Leave a full pixel at both ends for intermediate rounding.
+    if low < base+1.0 || high > 2.0*base-1.0 { return reject }
+    (x+base+1.0-low,x+std.num.min(2.0*base,right)-1.0-high)
+}
+
+priv fn cell_edges(mut cache: GlyphCache, c: Canvas, id: u64, x: f64, y: f64, size: f64, style: Stroke,
+                   mut outline: Outline, mut line: Vec<CellSlot>, mut misses: u64) -> Option<CellSlot> fails { FontError } {
+    let count = cache.cells.entries.len()
+    for pos in cache.cells.positions {
+        if pos.x == x && cache.cells.entries[pos.source].id == id { return .Some(pos) }
+    }
+    if style.join == .Miter {
+        // Count a new position once even when it can reuse the geometry.
+        // Only repeated positions justify building full scanline traces.
+        misses += 1
+        let fixed = cache.cells.pitch > 0.0
+        for pos in cache.cells.positions {
+            if x < pos.min_x || x > pos.max_x || cache.cells.entries[pos.source].id != id { continue }
+            let dx = x-pos.x
+            // A fixed-pitch trace also contains a pixel-aligned coverage plane.
+            let steps = if fixed { dx } else { dx*256.0 }
+            if steps != steps.floor() { continue }
+            let slot = CellSlot { source:pos.source,shift:pos.shift+(dx*65536.0).to_i64(),
+                x,left:pos.left+dx,right:pos.right+dx }
+            if fixed { return .Some(position_cell(mut cache.cells,slot)) }
+            return .Some(slot)
+        }
+    }
+    let path = Path.new()
+    place_outline(cache.font,id,mut outline,mut path,x,y,size/cache.font.units.to_f64())?
+    let clip = c.state.clip
+    let box = [clip.right,clip.bottom,0.0f64,0.0f64]
+    let edges: Vec<GridEdge> = []
+    if path.contours.len() == 0 { return .None }
+    let diagonal = true
+    let (min_x,max_x) = (1.0f64,0.0f64)
+    if style.join == .Miter {
+        // Keep the original absolute coordinates and offset curves. Combining
+        // independent A8 tiles would change the winding at overlapping joins.
+        let rim = stroke_outline(path,style,flatness(c.state.matrix),true)
+        let points = 0u64
+        for part in rim.contours { points += part.points.len() }
+        // Bound the offset budget across all 64 glyphs as in stroke_outline.
+        if points > 4096 { return .None }
+        // Snap in full-canvas coordinates before translating the grid.
+        let top = cache.cells.first_row
+        clip.top = top.to_f64()
+        clip.bottom += clip.top
+        let bounds = grid_bounds(clip)
+        if !grid_geometry(mut edges,mut bounds,rim,c.state.matrix,clip) || !bounds.contained ||
+            bounds.left < 0.0 || bounds.top < clip.top || bounds.right > clip.right || bounds.bottom > clip.bottom {
+            return .None
+        }
+        if top != 0 {
+            for edge in mut edges {
+                edge.top -= 4*top.to_i64()
+                edge.end -= 4*top.to_i64()
+            }
+        }
+        box = [bounds.left,bounds.top-clip.top,bounds.right,bounds.bottom-clip.top]
+        diagonal = bounds.diagonal
+        if size <= 192.0 && cache.font.cff.table.end == 0 && cache.font.coords.len() == 0 {
+            let (lo,hi) = miter_origins(path,rim,x,style.width,box,clip.right)
+            min_x = lo
+            max_x = hi
+        }
+    } else if !round_geometry(mut edges,mut box,c,path,style.width) { return .None }
+    if edges.len() == 0 || edges.len() > 4096 { return .None }
+    let fixed = cache.cells.pitch > 0.0
+    for i in 0..count {
+        let g = cache.cells.entries[i]
+        if g.id != id || g.diagonal != diagonal { continue }
+        let dx = x-g.x
+        let delta = edges[0].x-g.edges[0].x
+        if fixed && dx != dx.floor() { continue }
+        if (dx*65536.0-delta.to_f64()).abs() > (if fixed { 0.0 } else { 1024.0 }) { continue }
+        if same_cell(g,edges,box,delta,fixed) {
+            return .Some(position_cell(mut cache.cells,CellSlot { source:i,shift:delta,x,min_x,max_x,left:box[0],right:box[2] }))
+        }
+    }
+    // Share the 20 MiB allowance between raw edges and scanline data.
+    let cost = edges.len()*64
+    if cache.cells.used+cost > 20971520 || count >= 512 {
+        trim_cells(mut cache.cells,mut line)
+        count = cache.cells.entries.len()
+        if cache.cells.used+cost > 20971520 || count >= 512 { return .None }
+    }
+    cache.cells.used += cost
+    if style.join != .Miter { misses += 1 }
+    cache.cells.entries.push(CellStroke { id,x,box,diagonal,edges:edges.view_of().to_vec() })
+    .Some(position_cell(mut cache.cells,CellSlot { source:count,shift:0,x,min_x,max_x,left:box[0],right:box[2] }))
+}
+
+// When most outlines are new, scanning the whole line once is cheaper
+// than building every trace and then merging them. Promote the saved
+// geometry only after the line shows substantial reuse.
+priv fn prepare_traces(mut cache: GlyphCache, indices: Vec<CellSlot>, scale: f64) -> bool {
+    let fixed = cache.cells.pitch > 0.0
+    let margin = if fixed { 0.0 } else if cache.cells.shaped { 0.5+cache.cells.size/30.0 } else { 0.5 }
+    let guard = if cache.cells.miter > 0.0 { cache.cells.width.ceil() } else { (cache.cells.width*0.5).ceil()+margin }
+    for i in indices {
+        let g = cache.cells.entries[i.source]
+        if g.attempted {
+            if g.trace.ticks.len() == 0 { return false }
+            continue
+        }
+        let pitch = if fixed { cache.cells.pitch } else { advance(cache.font,g.id)*scale }
+        let trace = trace_cell(g.edges,g.box,g.x,pitch,guard,fixed)
+        let cost = trace_cost(trace)
+        if cache.cells.used+cost > 20971520 { return false }
+        cache.cells.entries[i.source].attempted = true
+        if trace.ticks.len() == 0 { return false }
+        cache.cells.used += cost
+        cache.cells.entries[i.source].trace = move trace
+    }
+    true
+}
+
+priv fn cell_line(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: f64, size: f64,
+                   color: u32, style: Stroke, layout: TextLayout = TextLayout {}, first_row: u32 = 0) -> Vec<u8> fails { FontError } {
+    let scale = size/cache.font.units.to_f64()
+    let pen = if layout.glyphs.len() == 0 { canvas_pen(cache.font,text,scale)? } else { Pen {} }
+    let run: Vec<PositionedGlyph> = []
+    let cursor = 0u64
+    let gap = false
+    let pitch = 0.0f64
+    let fixed = true
+    loop {
+        let (id,origin) = if layout.glyphs.len() == 0 {
+            let .Some(pair) = next_glyph(mut pen,cache.font,text,scale)? else { break }
+            pair
+        } else {
+            if cursor == layout.glyphs.len() { break }
+            let g = layout.glyphs[cursor]
+            if g.id >= cache.font.glyphs || g.y != 0.0 { return [] }
+            (g.id,g.x)
+        }
+        cursor += 1
+        if cursor > 64 { return [] }
+        // Zero-length TrueType outlines contribute only their advance.
+        // Measure pitch across adjacent ink, never across a word gap.
+        if cache.font.cff.table.end == 0 {
+            let range = glyph_range(cache.font,id)?
+            if range.start == range.end { gap = true; continue }
+        }
+        if !gap && run.len() > 0 {
+            let dx = origin-run[run.len()-1].x
+            if pitch == 0.0 { pitch = dx }
+            if dx != pitch || dx <= 0.0 { fixed = false }
+        }
+        gap = false
+        run.push(PositionedGlyph { id,x:origin,y })
+    }
+    if run.len() < 4 || pitch <= 0.0 { return [] }
+    let width = style.width
+    let miter = if style.join == .Miter { style.miter_limit } else { 0.0 }
+    // Even across gaps the next cell must respect the separation used
+    // when recording interior spans. Keep tight positioning on the sweep.
+    for i in 1..run.len() {
+        let dx = run[i].x-run[i-1].x
+        if fixed && dx < pitch { return [] }
+        if miter == 0.0 && !fixed && dx < advance(cache.font,run[i-1].id)*scale-0.25 { return [] }
+    }
+    if !fixed {
+        // At finer phases most edge profiles are unique.
+        if miter == 0.0 && (scale*1024.0).floor() != scale*1024.0 { return [] }
+        pitch = 0.0
+    }
+    let shaped = layout.glyphs.len() != 0
+    if cache.cells.miter != miter || cache.cells.shaped != shaped || cache.cells.pitch != pitch ||
+        cache.cells.size != size || cache.cells.y != y || cache.cells.width != width ||
+        cache.cells.first_row != first_row || cache.cells.w != c.surface.width || cache.cells.h != c.surface.height {
+        cache.cells = CellCache { size,y,width,miter,pitch,shaped,first_row,w:c.surface.width,h:c.surface.height }
+    }
+    if !fixed && miter > 0.0 {
+        // With at most two phases on the 1/256 grid, also retain isolated
+        // glyphs in changing proportional labels. Finer scales rely on
+        // shared leading glyphs, as in an incrementing counter.
+        let previous = cache.cells.leading
+        cache.cells.leading = run[0].id
+        if previous != run[0].id && (scale*512.0 != (scale*512.0).floor() ||
+            x*512.0 != (x*512.0).floor() || cache.font.spacing.letter != 0.0 || cache.font.spacing.word != 0.0) { return [] }
+    }
+    let indices: Vec<CellSlot> = []
+    let count = 0u64
+    let misses = 0u64
+    let outline = Outline { points:[],flags:[],ends:[] }
+    let box = [c.state.clip.right,c.state.clip.bottom,0.0f64,0.0f64]
+    let diagonal = false
+    for g in run {
+        let .Some(i) = cell_edges(mut cache,c,g.id,x+g.x,y,size,style,mut outline,mut indices,mut misses)? else { return [] }
+        let cell = cache.cells.entries[i.source]
+        diagonal = diagonal || cell.diagonal
+        count += cell.edges.len()
+        if count > 65536 { return [] }
+        extend_box(mut box,Point { x:i.left,y:cell.box[1] })
+        extend_box(mut box,Point { x:i.right,y:cell.box[3] })
+        indices.push(i)
+    }
+    if !diagonal { return [] }
+    if (miter == 0.0 || fixed) && (!fixed || misses*2 <= indices.len()) && prepare_traces(mut cache,indices,scale) {
+        let mask = paint_cells(mut c,cache.cells,indices,box,color)
+        if mask.len() > 0 { return move mask }
+    }
+    let edges = Vec.with_capacity<GridEdge>(count)
+    for i in indices {
+        let base = edges.len()
+        edges.append_copy(cache.cells.entries[i.source].edges)
+        let added = edges.slice_mut(base,edges.len())
+        for e in mut added {
+            e.x += i.shift
+            if e.chain != 0 { e.chain += base }
+        }
+    }
+    paint_round(mut c,mut edges,box,color)
+}
+
+priv fn can_trace(cache: GlyphCache, c: Canvas, color: u32, style: Stroke, size: f64) -> bool {
+    let m = c.state.matrix
+    cacheable_fill(c) && c.browser_coverage && !c.opaque && color&255 == 255 &&
+        (style.join == .Round || (style.join == .Miter && style.miter_limit > 0.0 && style.miter_limit.is_finite())) &&
+        style.cap == .Butt && style.width >= 0.02 && style.width <= 1024.0 &&
+        m.a == 1.0 && m.d == 1.0 && m.b == 0.0 && m.c == 0.0 && m.e == 0.0 && m.f == 0.0 &&
+        !cache.font.spacing.grid_fit && size > 0.0 && size.is_finite()
+}
+
+pub fn GlyphCache.record_line(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: f64, size: f64,
+                              color: u32, style: Stroke, layout: TextLayout = TextLayout {},
+                              first_row: u32 = 0, full_height: u32 = 0) -> Vec<u8> fails { FontError } {
+    if first_row > full_height || (full_height != 0 && c.surface.height > full_height-first_row) { return [] }
+    let strip = full_height > c.surface.height
+    let eligible = can_trace(cache,c,color,style,size)
+    if strip && (!eligible || style.join != .Miter) { return [] }
+    let bytes = if eligible { cell_line(mut cache,mut c,text,x,y,size,color,style,layout,first_row)? } else { [] }
+    if bytes.len() == 0 {
+        let path = if layout.glyphs.len() == 0 { cache.text_outline(text,x,y,size)? }
+            else { layout_path(cache.font,layout,x,y,size)? }
+        if !strip { return cache.record_stroke(mut c,move path,color,style) }
+        let rim = stroke_outline(path,style,flatness(c.state.matrix),true)
+        let clip = c.state.clip
+        clip.bottom = full_height.to_f64()
+        let mask = Mask { bytes: [] }
+        if !grid_polygon_at(mut c.surface,rim,color,.NonZero,true,mut mask,c.state.matrix,clip,true,true) ||
+            mask.bytes.len() == 0 || !mask.grid_blend || mask.y0 < first_row.to_u64() ||
+            mask.y1 > (first_row+c.surface.height).to_u64() { return [] }
+        mask.y0 -= first_row.to_u64()
+        mask.y1 -= first_row.to_u64()
+        bytes = stroke_bytes(mut c,mask,color)
+    }
+    // The line cache can replay the result on an unrestricted surface.
+    if first_row != 0 {
+        for i in [4u64,12] {
+            let row = std.bytes.load_u32_be(bytes,i)
+            std.bytes.store_u32_be_slice(mut bytes,i,row+first_row)
+        }
+    }
+    move bytes
+}

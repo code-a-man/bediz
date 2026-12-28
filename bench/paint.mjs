@@ -1,4 +1,5 @@
 // Same CPU-only JS calls and RGBA8 PNG settings, including canvas allocation.
+import { unique } from './unique.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -14,7 +15,7 @@ const settings = {compressionLevel:1,filters:8}
 
 function draw(c, name, i) {
   const ctx=c.getContext('2d')
-  const n=i%17
+  const n=i*37%70
   const g=name==='radial' ? ctx.createRadialGradient(256,128,0,256,128,320+n) :
     name==='conic' ? ctx.createConicGradient(n/30,320,128) :
     ctx.createLinearGradient(0,0,name==='vertical'?0:w+n,name==='horizontal'?0:h+n)
@@ -51,7 +52,7 @@ function draw(c, name, i) {
 async function compare(name, other) {
   const apis = [await import('bediz'),await import(packages[other])]
   let changed=0,large=0,sum=0,max=0
-  for(let i=0;i<17;i++) {
+  for(let i=0;i<70;i++) {
     const [a,b]=apis.map(api=>{
       const c=api.createCanvas(w,h)
       draw(c,name,i)
@@ -69,25 +70,27 @@ async function compare(name, other) {
       if(peak>32) large++
     }
   }
-  return {pixels:17*w*h,changed,large,max,mae:sum/(17*w*h*4)}
+  return {pixels:70*w*h,changed,large,max,mae:sum/(70*w*h*4)}
 }
 
 function measure(api,name) {
   const samples=[]
   const now=process.hrtime.bigint
-  let bytes
+  const outputs=[]
+  let bytes,total=0
   for(let i=0;i<70;i++) {
     const t=now()
     const c=api.createCanvas(w,h)
     draw(c,name,i)
     bytes=pngSync(c,settings)
-    if(i>=10) samples.push(Number(now()-t)/1e6)
+    if(i>=10) { samples.push(Number(now()-t)/1e6); total+=bytes.length; outputs.push(bytes) }
   }
+  unique(outputs,60)
   writeFileSync('out/paint-'+process.argv[2]+'-'+name+'.png',bytes)
   samples.sort((a,b)=>a-b)
   const cpu=process.cpuUsage()
   return {fps:Math.round(60000/samples.reduce((a,b)=>a+b)),p50:samples[29],p99:samples[59],
-    size:bytes.length,rss:process.resourceUsage().maxRSS/1024,cpu:(cpu.user+cpu.system)/1e6}
+    size:total/60,rss:process.resourceUsage().maxRSS/1024,cpu:(cpu.user+cpu.system)/1e6}
 }
 
 if (process.argv[2]) {

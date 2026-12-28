@@ -4,6 +4,17 @@ This audit checks how existing Node.js code behaves when its import changes from
 
 ## Open differences
 
+The 0.0.3 release candidate passed all 391 signature checks and 14 functional rendering checks on both hosts. The [deep audit](../bench/compat/deep/index.mjs) also checks pixel and value differences against `@napi-rs/canvas` 1.2.1. It covers the same 811 cases on each platform.
+
+| Platform | Node.js | Exact | Different values | Other pixel differences | One level |
+| --- | --- | ---: | ---: | ---: | ---: |
+| macOS arm64 | 24.15.0 | 425 | 48 | 295 | 43 |
+| Linux x64 | 24.21.0 | 405 | 53 | 305 | 48 |
+
+No case produced a blank Bediz image where the reference contained ink. The suite includes platform-specific text metrics and deliberate edge cases. It does not estimate an application's compatibility rate.
+
+### Historical results for 0.0.2
+
 The [deep audit](../bench/compat/deep/index.mjs) compared the [0.0.2 candidate](../BENCHMARK.md#measured-build) with `@napi-rs/canvas` 1.2.1 on Node.js 24.15.0. We repeated the macOS run with the scoped import from the local 0.0.2 npm archive and reproduced all 811 case results.
 
 | Platform | Cases | Exact | Different values | Blank Bediz images | Other pixel differences | One level | Same after premultiplication |

@@ -11,6 +11,7 @@ export interface Command {
   text: string
 }
 export interface Job {
+  png?: boolean
   commands: Buffer
   resources: Buffer[]
   face?: number
@@ -58,7 +59,6 @@ export type Format =
   | 'font'
   | 'bidiOrder'
   | 'emoji'
-  | 'fontCoverage'
   | 'fontPages'
   | 'fontInstance'
   | 'woff'
@@ -83,13 +83,16 @@ function writePoints(view: DataView, offset: number, commands: Command[], start:
   return offset
 }
 
-// Only consume complete, isolated Path2D fills. A stroke on the same
-// geometry, a second contour or a non-solid paint keeps the original path.
+// Path2D fills restore the previous path. A current path is disposable
+// only if the next command clears it before any stroke, clip or query.
 function polygonRun(commands: Command[], start: number) {
+  const path = commands[start].op
+  const isolated = path === 'pushPath'
+  const stride = isolated ? 3 : 2
   const ends: number[] = []
   let bytes = 0
   let i = start
-  while (commands[i]?.op === 'pushPath' && commands[i + 1]?.op === 'moveTo') {
+  while (commands[i]?.op === path && commands[i + 1]?.op === 'moveTo') {
     let j = i + 2
     while (commands[j]?.op === 'lineTo') j++
     if (
@@ -99,12 +102,13 @@ function polygonRun(commands: Command[], start: number) {
       commands[j + 1].args.length !== 1 ||
       // A 32-bit polygon header cannot carry the Display P3 color tag.
       commands[j + 1].args[0] > 0xffffffff ||
-      commands[j + 2]?.op !== 'popPath'
+      commands[j + 2]?.op !== (isolated ? 'popPath' : 'beginPath') ||
+      bytes + 8 + (j - i - 1) * 16 > 16_000_000
     )
       break
     bytes += 8 + (j - i - 1) * 16
     ends.push(j)
-    i = j + 3
+    i = j + stride
   }
   if (!ends.length) return
   // Each header holds the point count (high bit = evenodd) and RGBA.
@@ -116,7 +120,7 @@ function polygonRun(commands: Command[], start: number) {
     view.setUint32(offset, (end - start - 1) | (fill.text === 'evenodd' ? 0x80000000 : 0))
     view.setUint32(offset + 4, fill.args[0])
     offset = writePoints(view, offset + 8, commands, start + 1, end)
-    start = end + 3
+    start = end + stride
   }
   return { end: i, data }
 }
@@ -133,7 +137,7 @@ function packLines(commands: Command[], resources: Buffer[], vector: boolean) {
         data = new ArrayBuffer((end - i) * 16)
         writePoints(new DataView(data), 0, commands, i, end)
       }
-    } else if (!vector && commands[i].op === 'pushPath') {
+    } else if (!vector && (commands[i].op === 'pushPath' || commands[i].op === 'beginPath')) {
       const run = polygonRun(commands, i)
       if (run) {
         data = run.data
@@ -193,21 +197,21 @@ function imageRuns(commands: Command[]) {
 
 // Only the original frame's command array is eligible. Queries, SVG and
 // drawCanvas replay the full geometry, even when they share command objects.
-type Fill = { start: number; end: number; pop: Command; matrix: number[] }
+type Fill = { start: number; end: number; pop: Command; matrix: number[]; font?: Buffer }
 const fills = new WeakMap<Command[], Fill[]>()
-const identities = new WeakMap<Command, number>()
+const identities = new WeakMap<Command | Buffer, number>()
 let nextPath = 0
 const masks = new Map<string, Buffer>()
 let maskBytes = 0
 
-export function markFill(commands: Command[], start: number, matrix: number[]) {
+export function markFill(commands: Command[], start: number, matrix: number[], font?: Buffer) {
   const end = commands.length - 1
   let list = fills.get(commands)
   if (!list) {
     list = []
     fills.set(commands, list)
   }
-  if (list.length < 128) list.push({ start, end, pop: commands[end], matrix })
+  if (list.length < 128) list.push({ start, end, pop: commands[end], matrix, font })
 }
 
 function remember(key: string, data: Buffer) {
@@ -232,20 +236,25 @@ function prepareFills(w: number, h: number, commands: Command[], resources: Buff
   let cursor = 0
   let previous: number[] | undefined
   let transform = ''
-  for (const { start, end, matrix, pop } of list) {
+  for (const { start, end, matrix, pop, font } of list) {
     if (commands[end] !== pop) continue
-    const last = commands[end - 2]
+    const last = font ?? commands[end - 2]
     const id = identities.get(last)
     if (!id) {
       identities.set(last, ++nextPath)
       continue
     }
-    const paint = commands[end - 1]
+    const paint = font ? pop : commands[end - 1]
+    const color = font ? paint.args[15] : paint.args[0]
     if (previous !== matrix) {
       transform = [w, h, ...matrix].join(',')
       previous = matrix
     }
-    const key = `${id},${transform},${paint.text === 'evenodd'}`
+    // The font identity covers the immutable face. Text, layout, pen and
+    // color determine the exact coverage, including the black-ink blend rule.
+    const key = font
+      ? JSON.stringify([id, transform, paint.args, paint.text])
+      : `${id},${transform},${paint.text === 'evenodd'}`
     const mask = masks.get(key)
     if (mask?.length === 1) continue
     if (!out) {
@@ -253,21 +262,22 @@ function prepareFills(w: number, h: number, commands: Command[], resources: Buff
       resources = resources.slice()
     }
     const slot = resources.length
-    const stop = mask ? start : end - 1
+    const stop = mask || font ? start : end - 1
     for (let i = cursor; i < stop; i++) out.push(commands[i])
     if (mask) {
       resources.push(mask)
       // Adjacent masks occupy consecutive slots. Only colors vary within a run.
       const prior = out.at(-1)
-      if (prior?.op === 'replayFill') prior.args.push(paint.args[0])
-      else out.push({ op: 'replayFill', args: [slot, paint.args[0]], text: '' })
+      if (prior?.op === 'replayFill') prior.args.push(color)
+      else out.push({ op: 'replayFill', args: [slot, color], text: '' })
       cursor = end + 1
     } else {
       record ??= []
       record.push({ key, slot })
       resources.push(Buffer.alloc(1))
-      out.push({ op: 'recordFill', args: [paint.args[0], slot], text: paint.text })
-      cursor = end
+      if (font) out.push({ op: 'recordStrokeText', args: [...paint.args, slot], text: paint.text })
+      else out.push({ op: 'recordFill', args: [color, slot], text: paint.text })
+      cursor = font ? end + 1 : end
     }
   }
   if (out) for (let i = cursor; i < commands.length; i++) out.push(commands[i])
@@ -304,7 +314,7 @@ export function job(
   resources: Buffer[],
   format: Format,
   options?: EncodeOptions,
-  read?: number[],
+  read?: number[] | 'snapshot',
   stream?: number,
 ): Job {
   const png = format === 'png' ? (options as PngEncodeOptions | undefined) : undefined
@@ -329,17 +339,43 @@ export function job(
     commands = packed.commands
     resources = packed.resources
   }
-  if (read) commands = commands.concat({ op: 'read', args: read, text: '' })
+  // Large text readbacks are often mostly transparent. Give the synchronous
+  // renderer fresh zeroed storage so it can leave blank pages untouched.
+  const sparse =
+    read === 'snapshot' ||
+    (format === 'raw' &&
+      commands[0]?.op !== 'float16' &&
+      commands[1]?.op !== 'float16' &&
+      read?.length === 4 &&
+      read[0] === 0 &&
+      read[1] === 0 &&
+      read[2] === w &&
+      read[3] === h &&
+      w * h >= 65536 &&
+      w * h <= 4194304 &&
+      (commands.some((c) => c.op === 'font') ||
+        // Bitmap glyphs are recorded as small images, without a font command.
+        (commands.length > 0 &&
+          commands.every((c) => c.op === 'drawImage' && c.args[9] * c.args[10] < (w * h) / 8))))
+  if (sparse) {
+    commands = commands.concat({ op: 'readInto', args: [resources.length], text: '' })
+    const output =
+      read === 'snapshot' ? Buffer.from(new SharedArrayBuffer(w * h * 4)) : Buffer.alloc(w * h * 4)
+    resources = [...resources, output]
+  } else if (read) commands = commands.concat({ op: 'read', args: read, text: '' })
   // Keep one bounded glyph cache per isolate, keyed by immutable font identity.
   // Give Blood a private output slot so drawing commands and assets stay immutable.
-  const index = vector ? -1 : commands.findIndex((c) => c.op === 'font')
+  const index = vector || sparse ? -1 : commands.findIndex((c) => c.op === 'font')
   const face = commands[index]?.args[0]
   if (face !== undefined) {
     commands = commands.slice()
     commands[index] = { ...commands[index], args: [face, resources.length] }
     resources = [...resources, Buffer.from([0])]
   }
-  let out = resources.length && commands.length > 1 ? imageRuns(commands) : commands
+  let out =
+    resources.length && commands.length > 1 && commands.some((c) => c.op === 'drawImage')
+      ? imageRuns(commands)
+      : commands
   if (stream !== undefined) {
     if (format === 'webp') level = webpQuality(options)
     out = out.concat({ op: 'codec', text: format, args: [stream] })
@@ -360,12 +396,19 @@ export function job(
         : 6,
     filters: Number.isInteger(filters) && filters > 0 && filters <= 248 && filters % 8 === 0 ? filters : 248,
   }
-  return { commands: Buffer.from(JSON.stringify(request)), resources, face, record }
+  return {
+    commands: Buffer.from(JSON.stringify(request)),
+    resources,
+    face,
+    record,
+    png: request.format === 'png',
+  }
 }
 
 let glyphs: { font: Buffer; masks: Buffer } | undefined
 function loadBinding(): {
   render(input: Buffer, assets: Buffer[] | Buffer): Buffer
+  encodePng(input: Buffer, assets: Buffer[]): Promise<Buffer>
   fontStore(): number
   fontStore(version: number): Buffer | 0
   fontStore(version: number, snapshot: Buffer): number
@@ -400,26 +443,84 @@ export function svgBounds(text: string): Buffer {
   return binding.render(Buffer.from(`\x01${text}`), Buffer.allocUnsafe(32))
 }
 
-export function render(input: Job): Buffer {
+function loadMasks(input: Job) {
   const font = input.face === undefined ? undefined : input.resources[input.face]
   // Workers receive a structured clone, so compare the actual face on a new buffer.
   if (font && glyphs && (glyphs.font === font || glyphs.font.equals(font))) {
     input.resources[input.resources.length - 1] = glyphs.masks
   }
-  const result = binding.render(input.commands, input.resources)
+  return font
+}
+
+function saveMasks(input: Job, font: Buffer | undefined) {
   if (input.record) for (const { key, slot } of input.record) remember(key, input.resources[slot])
   if (font) {
     glyphs = { font, masks: input.resources[input.resources.length - 1] }
   }
+}
+
+// Like measurement and SVG bounds, coverage only needs a one-byte
+// operation tag and its payload. The immutable face stays in resources.
+export function fontCoverage(data: Buffer, text: string) {
+  return binding.render(Buffer.from(`\x02${text}`), [data])
+}
+
+// One-off labels can reuse native glyphs without allocating a whole-line
+// mask. Repeated labels go through the regular transform and style key.
+const recentLabels = new Set<string>()
+function skipTextMasks(commands: Command[]) {
+  const list = fills.get(commands)
+  if (!list) return true
+  const { font, end, pop } = list[0]
+  if (list.length !== 1 || !font || commands[end] !== pop) return false
+  const first = !identities.has(font)
+  if (first) identities.set(font, ++nextPath)
+  if (pop.args[11] !== 0 || recentLabels.has(pop.text)) return first
+  if (recentLabels.size >= 64) recentLabels.clear()
+  recentLabels.add(pop.text)
+  return true
+}
+
+// A short text-only read has no image packing, streams or encoder
+// options. Like the sparse job path, the native renderer owns the glyph
+// cache and writes only the occupied rows of a new, zeroed buffer.
+export function readFrame(w: number, h: number, commands: Command[], resources: Buffer[]) {
+  if (
+    commands.length < 32 &&
+    commands[0]?.op === 'font' &&
+    w * h >= 65536 &&
+    w * h <= 4194304 &&
+    commands.every((c) => c.op === 'font' || c.op === 'strokeText' || c.op === 'fillText') &&
+    skipTextMasks(commands)
+  ) {
+    const out = commands.concat({ op: 'readInto', args: [resources.length], text: '' })
+    const request = { w, h, commands: out, format: 'raw', level: 6, filters: 248 }
+    return binding.render(Buffer.from(JSON.stringify(request)), [...resources, Buffer.alloc(w * h * 4)])
+  }
+  return render(job(w, h, commands, resources, 'raw', undefined, [0, 0, w, h]))
+}
+
+export function render(input: Job): Buffer {
+  const font = loadMasks(input)
+  const result = binding.render(input.commands, input.resources)
+  saveMasks(input, font)
   return input.metadata ? insertMetadata(result, input.metadata) : result
 }
 
-// One FIFO per JS isolate. postMessage snapshots the buffers before returning.
+// Keep a single FIFO per isolate, including streams that share a worker encoder.
+let tail = Promise.resolve()
 let worker: Worker | undefined
+let workerReady = false
+let seenSharedImage = false
 let clearedBefore = 0
 
 export function clearRenderCaches() {
+  binding.render(
+    Buffer.from('{"format":"clearReadback","w":0,"h":0,"level":0,"filters":0,"commands":[]}'),
+    [],
+  )
   masks.clear()
+  recentLabels.clear()
   maskBytes = 0
   glyphs = undefined
   // Let pending encodes finish without repopulating the evicted masks.
@@ -427,42 +528,69 @@ export function clearRenderCaches() {
   worker?.postMessage({ clear: true })
 }
 
-export async function encodeAsync(input: Job): Promise<Buffer> {
-  if (!worker) {
-    // Keep Node's Worker initialization outside WebIDL conversion. Commands
-    // are serialized and assets are immutable, but the frame can append assets.
-    input.resources = input.resources.slice()
-    await Promise.resolve()
-  }
-  return new Promise((resolve, reject) => {
-    if (!worker) {
-      const active = new Worker(new URL('./worker.cjs', import.meta.url))
-      worker = active
-      active.on('message', ({ id, bytes, error, recorded }) => {
-        const pending = jobs.get(id)
-        if (!pending) return
-        jobs.delete(id)
-        if (recorded && id >= clearedBefore)
-          for (const [key, mask] of recorded)
-            remember(key, Buffer.from(mask.buffer, mask.byteOffset, mask.byteLength))
-        if (error) pending.reject(new Error(error))
-        else pending.resolve(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
-        if (!jobs.size) active.unref()
-      })
-      function stop(error: Error) {
-        if (worker !== active) return
-        worker = undefined
-        for (const pending of jobs.values()) pending.reject(error)
-        jobs.clear()
-      }
-      active.on('error', stop)
-      active.on('exit', (code) => stop(new Error(`Bediz worker exited with code ${code}`)))
-      active.unref()
+export function encodeAsync(input: Job): Promise<Buffer> {
+  // Commands are serialized and assets are immutable. Snapshot the list before
+  // yielding, since further draws can still append assets to the frame.
+  input.resources = input.resources.slice()
+  const id = nextId++
+  const result = tail.then(async () => {
+    if (!input.png) return workerEncode(input, id)
+    // Workers can read immutable canvas snapshots without copying their pixels
+    // into libuv. Keep the first request and worker startup off the critical path.
+    if (input.resources.some((b) => b.byteLength >= 262144 && b.buffer instanceof SharedArrayBuffer)) {
+      if (workerReady) return workerEncode(input, id)
+      if (seenSharedImage && !worker) startWorker()
+      seenSharedImage = true
     }
-    const id = nextId++
-    worker.postMessage({ id, ...input })
+    const font = loadMasks(input)
+    const bytes = await binding.encodePng(input.commands, input.resources)
+    if (id >= clearedBefore) saveMasks(input, font)
+    return input.metadata ? insertMetadata(bytes, input.metadata) : bytes
+  })
+  tail = result.then(
+    () => {},
+    () => {},
+  )
+  return result
+}
+
+function startWorker() {
+  const active = new Worker(new URL('./worker.cjs', import.meta.url))
+  worker = active
+  active.on('message', ({ ready, id, bytes, error, recorded }) => {
+    if (ready) {
+      if (worker === active) workerReady = true
+      return
+    }
+    const pending = jobs.get(id)
+    if (!pending) return
+    jobs.delete(id)
+    if (recorded && id >= clearedBefore)
+      for (const [key, mask] of recorded)
+        remember(key, Buffer.from(mask.buffer, mask.byteOffset, mask.byteLength))
+    if (error) pending.reject(new Error(error))
+    else pending.resolve(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+    if (!jobs.size) active.unref()
+  })
+  function stop(error: Error) {
+    if (worker !== active) return
+    worker = undefined
+    workerReady = false
+    for (const pending of jobs.values()) pending.reject(error)
+    jobs.clear()
+  }
+  active.on('error', stop)
+  active.on('exit', (code) => stop(new Error(`Bediz worker exited with code ${code}`)))
+  active.unref()
+  return active
+}
+
+function workerEncode(input: Job, id: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const active = worker ?? startWorker()
+    active.postMessage({ id, ...input })
     jobs.set(id, { resolve, reject })
-    worker.ref()
+    active.ref()
   })
 }
 let nextId = 0

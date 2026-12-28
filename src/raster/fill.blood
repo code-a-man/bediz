@@ -17,7 +17,7 @@ priv fn raster(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, target: Tar
 }
 
 priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, target: Target, mut mask: Mask,
-                     collect: bool, mut bands: Vec<u8>) {
+                     collect: bool, mut bands: Vec<u8>, translated: bool = false, tile: bool = false) {
     let (color, clear, capture, clipped) = match target {
         .Surface { color, clear } => (color, clear, false, true),
         .ClippedMask => (0u32, false, true, true),
@@ -29,7 +29,12 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
     if determinant(m) == 0.0 { return }
     if c.state.antialias && c.browser_coverage && !clear && !collect && !(target is .Glyph) && !(target is .LayerMask { bounds: _ }) &&
         grid_ellipse(mut c,path,m,target,false,mut mask) { return }
-    let clip = if target is .LayerMask { bounds } { bounds } else if clipped { c.state.clip } else { full_rect(c) }
+    let clip = if tile { tile_clip() } else if target is .LayerMask { bounds } { bounds } else if clipped { c.state.clip } else { full_rect(c) }
+    // Compound strokes use the same coverage for gradients and effect layers
+    // as for solid ink. These masks are consumed immediately, not cached.
+    if c.browser_coverage && c.state.antialias && !clear && c.planes.len() == 0 && path.contours.len() > 1 &&
+        (target is .ClippedMask || target is .LayerMask { bounds: _ } || (!capture && casts_shadow(c))) &&
+        grid_polygon_at(mut c.surface,path,color,rule,capture,mut mask,m,clip,false) { return }
     let left = clip.right
     let right = clip.left
     let top = clip.bottom
@@ -61,7 +66,7 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
         if points.len() < 3 { continue }
         if path.contours.len() == 1 && points.len() == 4 {
             if target is .FillCache { return }
-            if !capture {
+            if !(target is .Glyph) {
                 let p = points
                 rectangle = (p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y)
                     || (p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x)
@@ -103,7 +108,22 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
     }
     // A single closed rectangle has no winding ambiguity. Use the same
     // clipped bounds as the general path, including fractional edges.
-    if capture { mask = new_mask(bounds, target is .Glyph) }
+    // A translated glyph can supply previously rounded rows. Recheck
+    // the bounds after flattening before reusing any samples.
+    let refresh = 0u64
+    if capture {
+        // Every sample inside an integer-aligned rectangle has full coverage.
+        if rectangle && left == left.floor() && top == top.floor() && right == right.floor() && bottom == bottom.floor() {
+            mask = new_mask(bounds,false,255)
+            return
+        }
+        if translated && target is .Glyph && mask.tie_rows != 0 && mask.x0 == left.to_u64() && mask.x1 == right.ceil().to_u64() &&
+            mask.y0 == top.to_u64() && mask.y1 == bottom.ceil().to_u64() && mask.y1-mask.y0 <= 64 {
+            refresh = mask.tie_rows
+            mask.tie_rows = 0
+            mask.tie = false
+        } else { mask = new_mask(bounds, target is .Glyph) }
+    }
     if !c.state.antialias {
         scan_aliased(mut c.surface, mut mask, mut edges, rounded_pixels(bounds), rule, capture, color, clear)
         return
@@ -132,6 +152,13 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
     while next_y < stop_y {
         let y = next_y
         next_y += 1
+        if refresh != 0 {
+            if (refresh & (1u64 << (y-mask.y0).to_u8())) == 0 { continue }
+            let w = mask.x1-mask.x0
+            let start = (y-mask.y0)*w
+            let bytes = mask.bytes.slice_mut(start,start+w)
+            for byte in mut bytes { byte = 0 }
+        }
         let y0 = std.num.max(y.to_f64(), top)
         let y1 = std.num.min((y+1).to_f64(), bottom)
         if indexed {
@@ -149,6 +176,18 @@ priv fn raster_bands(mut c: Canvas, path: Path, rule: FillRule, m: Matrix, targe
                 while cursor < edges.len() && edges[cursor].a.y <= at {
                     if edges[cursor].b.y > at { active.push(edges[cursor]) }
                     cursor += 1
+                }
+                // Localize crossings in dense rows. Keep the incremental sweep
+                // for very large bursts and for glyph band recording.
+                if at == y0 && !record && active.len() >= 32 && active.len() <= 512 &&
+                    (cursor+512 >= edges.len() || edges[cursor+512].a.y >= y1) {
+                    while cursor < edges.len() && edges[cursor].a.y < y1 {
+                        active.push(edges[cursor])
+                        cursor += 1
+                    }
+                    scan_groups(mut row,x0,bounds,mut active,mut hits,rule,y0,y1)
+                    pending = true
+                    break
                 }
                 let event = if cursor < edges.len() { std.num.min(bottom, edges[cursor].a.y) } else { bottom }
                 let until = std.num.min(y1,event)
@@ -237,10 +276,29 @@ priv fn store_row(mut mask: Mask, mut row: Vec<f64>, y: u64, glyph: bool) {
                 j += 4
                 continue
             }
+            // Add 2^52 to round four normalized coverages into the low
+            // mantissa byte. Leave half-byte ties (and out-of-range
+            // samples) to the scalar path, which rounds halves upward.
+            if glyph {
+                let v = pixels*255.0
+                let biased = v+4503599627370496.0
+                let delta = std.simd.f64x4.abs((biased-4503599627370496.0)-v)
+                if (delta < 0.499999999).bitmask() == 15 && (pixels >= 0.0).bitmask() == 15 &&
+                    (pixels <= 1.0).bitmask() == 15 {
+                    let lanes = std.simd.f64x4.to_array(biased)
+                    let packed = (lanes[0].to_bits()&255) | ((lanes[1].to_bits()&255)<<8) |
+                        ((lanes[2].to_bits()&255)<<16) | ((lanes[3].to_bits()&255)<<24)
+                    std.bytes.store_u32_le_slice(mut bytes,base+j,packed.to_u32())
+                    std.simd.f64x4.store_slice(std.simd.f64x4.splat(0.0),mut buf,j)
+                    j += 4
+                    continue
+                }
+            }
         }
         let w = weight(buf[j])
         if glyph && (buf[j]*255.0-w.to_f64()).abs() >= 0.499999999 {
             mask.tie = true
+            if mask.y1-mask.y0 <= 64 { mask.tie_rows |= 1u64 << (y-mask.y0).to_u8() }
         }
         bytes[base+j] = w.to_u8()
         buf[j] = 0.0

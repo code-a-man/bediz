@@ -9,6 +9,9 @@ priv struct GlyphMask {
 // Each cache owns one face. Absolute subpixel origins avoid quantization or
 // accidental reuse of coverage clipped at a different surface boundary.
 pub struct GlyphCache {
+    priv tiles: GlyphTiles = GlyphTiles {}
+    priv cells: CellCache = CellCache {}
+    priv prefix: StrokePrefix = StrokePrefix {}
     priv font: Font
     priv entries: Vec<GlyphMask>
     priv bands: Vec<GlyphBands>
@@ -25,6 +28,15 @@ pub struct GlyphCache {
 pub fn GlyphCache.new(move font: Font, mask_bytes: u64) -> GlyphCache {
     let reserve = if mask_bytes >= 262144 { mask_bytes/4 } else { 0u64 }
     GlyphCache { font: move font, entries: [], bands: [], band_budget: reserve, budget: mask_bytes-reserve }
+}
+
+// Cmap coverage is independent of shaping, spacing and the current paint.
+pub fn GlyphCache.coverage(cache: GlyphCache, text: str) -> Vec<u8> fails { FontError } {
+    let out = Vec.with_capacity_u8(text.len())
+    for code in text.chars() {
+        out.push(if cache.font.glyph_id(code)? == 0 { 0u8 } else { 1u8 })
+    }
+    move out
 }
 
 pub fn GlyphCache.measure_text(cache: GlyphCache, text: str, size: f64) -> f64 fails { FontError } {
@@ -49,12 +61,54 @@ priv fn lookup_mask(mut cache: GlyphCache, mut c: Canvas, id: u64, x: f64, y: f6
     // Keep fixed labels compact. Record geometry only after the same
     // glyph actually moves horizontally at this size and baseline.
     let moved = false
+    let shiftable = cache.entries.len()
     for i in 0..cache.entries.len() {
         let g = cache.entries[i]
         if g.id == id && g.y == y && g.size == size && g.second == second && g.next_x == next_x {
             if g.x == x { return .Some(i) }
             moved = true
+            // A whole-pixel translation preserves coverage. Only recycle
+            // unpinned, unclipped masks. Recompute rows near rounding ties.
+            // Paired glyphs retain their original two absolute positions.
+            if i >= pinned && second == 0 && (!g.mask.tie || g.mask.tie_rows != 0) && g.mask.bytes.len() > 0 &&
+                g.mask.x0 > 0 && g.mask.x1 < cache.width.to_u64() && g.mask.y0 > 0 &&
+                g.mask.y1 < cache.height.to_u64() && x >= 0.0 && x <= 2048.0 && g.x >= 0.0 && g.x <= 2048.0 &&
+                x == x.floor() && g.x == g.x.floor() {
+                let dx = x-g.x
+                if g.mask.x0.to_f64()+dx > 0.0 && g.mask.x1.to_f64()+dx < cache.width.to_f64() {
+                    shiftable = i
+                }
+            }
         }
+    }
+    if shiftable < cache.entries.len() {
+        let dx = x-cache.entries[shiftable].x
+        let path = Path.new()
+        if cache.entries[shiftable].mask.tie {
+            let shape = Outline { points: [], flags: [], ends: [] }
+            place_outline(cache.font,id,mut shape,mut path,x,y,size/cache.font.units.to_f64())?
+        }
+        let mask = Mask { bytes: [] }
+        std.mem.swap(mut mask,mut cache.entries[shiftable].mask)
+        mask.x0 = (mask.x0.to_f64()+dx).to_u64()
+        mask.x1 = (mask.x1.to_f64()+dx).to_u64()
+        if mask.tie {
+            let unused: Vec<u8> = []
+            cache.used -= mask.bytes.cap()
+            raster_bands(mut c,path,.NonZero,Matrix {},.Glyph,mut mask,false,mut unused,true)
+            if mask.bytes.cap() > cache.budget-cache.used {
+                let last = cache.entries.len()-1
+                cache.entries.swap(shiftable,last)
+                cache.entries.truncate(last)
+                cache.dirty = true
+                return .None
+            }
+            cache.used += mask.bytes.cap()
+        }
+        cache.entries[shiftable].mask = move mask
+        cache.entries[shiftable].x = x
+        cache.dirty = true
+        return .Some(shiftable)
     }
     let mask = Mask { bytes: [] }
     let reused = false
@@ -122,13 +176,13 @@ priv fn blit_mask(mut s: Surface, mask: Mask, color: u32) {
     }
 }
 
-priv fn masked_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: f64, size: f64, color: u32) -> bool fails { FontError } {
+priv fn prepare_masks(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: f64, size: f64) -> Option<u64> fails { FontError } {
     let m = c.state.matrix
     let clip = c.state.clip
     if !c.state.antialias || cache.budget == 0 || !direct(c, false) || c.planes.len() != 0 ||
         m.a != 1.0 || m.d != 1.0 || m.b != 0.0 || m.c != 0.0 || m.e != 0.0 || m.f != 0.0 ||
         clip.left != 0.0 || clip.top != 0.0 || clip.right != c.surface.width.to_f64() || clip.bottom != c.surface.height.to_f64() {
-        return false
+        return .None
     }
     if cache.width != c.surface.width || cache.height != c.surface.height { reset_masks(mut cache, c) }
     let scale = size/cache.font.units.to_f64()
@@ -143,8 +197,8 @@ priv fn masked_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: 
             let range = glyph_range(cache.font,id)?
             if range.start == range.end { continue }
         }
-        let .Some(i) = lookup_mask(mut cache, mut c, id, x+origin, y, size, pinned)? else { return false }
-        if i < pinned { return false }
+        let .Some(i) = lookup_mask(mut cache, mut c, id, x+origin, y, size, pinned)? else { return .None }
+        if i < pinned { return .None }
         let mask = cache.entries[i].mask
         if mask.bytes.len() == 0 { continue }
         // Clipping or overlapping boxes can split the same contour into
@@ -152,12 +206,12 @@ priv fn masked_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: 
         tie = tie || mask.tie
         boundary = boundary || mask.x0 < right || mask.x0 == 0 || mask.y0 == 0 ||
             mask.x1 == cache.width.to_u64() || mask.y1 == cache.height.to_u64()
-        if tie && boundary { return false }
+        if tie && boundary { return .None }
         let merge = false
         if mask.x0 < right {
             for k in 0..pinned {
                 if separated(cache.entries[k].mask, mask) { continue }
-                if k+1 != pinned || cache.entries[k].second != 0 { return false }
+                if k+1 != pinned || cache.entries[k].second != 0 { return .None }
                 merge = true
             }
         }
@@ -167,14 +221,19 @@ priv fn masked_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: 
             // blended once. A third touching glyph needs the full path.
             let first = cache.entries[pinned-1].id
             let start = cache.entries[pinned-1].x
-            let .Some(pair) = lookup_mask(mut cache,mut c,first,start,y,size,pinned,id+1,x+origin)? else { return false }
-            if pair < pinned || cache.entries[pair].mask.tie { return false }
+            let .Some(pair) = lookup_mask(mut cache,mut c,first,start,y,size,pinned,id+1,x+origin)? else { return .None }
+            if pair < pinned || cache.entries[pair].mask.tie { return .None }
             cache.entries.swap(pair,pinned-1)
         } else {
             cache.entries.swap(i,pinned)
             pinned += 1
         }
     }
+    .Some(pinned)
+}
+
+priv fn masked_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: f64, y: f64, size: f64, color: u32) -> bool fails { FontError } {
+    let .Some(pinned) = prepare_masks(mut cache,mut c,text,x,y,size)? else { return false }
     for i in 0..pinned { blit_mask(mut c.surface, cache.entries[i].mask, color) }
     true
 }
@@ -191,6 +250,7 @@ pub fn GlyphCache.fill_text(mut cache: GlyphCache, mut c: Canvas, text: str, x: 
 pub fn GlyphCache.masks_changed(cache: GlyphCache) -> bool { cache.dirty }
 
 pub fn GlyphCache.save_masks(cache: GlyphCache) -> Vec<u8> {
+    if cache.tiles.entries.len() != 0 { return save_tiles(cache.tiles) }
     let out = Vec.with_capacity<u8>(16+cache.entries.len()*48+cache.used+cache.bands.len()*40+cache.band_used)
     out.push_u32_be(cache.width)
     out.push_u32_be(cache.height)
@@ -216,6 +276,11 @@ pub fn GlyphCache.save_masks(cache: GlyphCache) -> Vec<u8> {
 pub fn GlyphCache.load_masks(mut cache: GlyphCache, c: Canvas, src: [u8]) {
     reset_masks(mut cache, c)
     cache.dirty = false
+    cache.tiles = GlyphTiles {}
+    if src.len() >= 8 && std.bytes.load_u32_be(src,0) == TILE_SNAPSHOT {
+        load_tiles(mut cache,src)
+        return
+    }
     if src.len() < 12 || std.bytes.load_u32_be(src, 0) != cache.width
         || std.bytes.load_u32_be(src, 4) != cache.height { return }
     let count = std.bytes.load_u16_be(src, 10).to_u64()

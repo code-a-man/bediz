@@ -1,5 +1,6 @@
-// Create identical RGBA input once. Each timed iteration imports it into a
+// Prepare one RGBA card per request. Each timed iteration imports it into a
 // new Canvas and encodes to memory. Decode through the same reader afterwards.
+import { unique } from '../unique.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -8,7 +9,7 @@ import { PNG } from 'pngjs'
 
 import { rgbError } from '../diff.mjs'
 import { order, packages, pngSync } from '../engines.mjs'
-const filename = 'out/export-card.png'
+const filename = i => 'out/export-card-'+i+'.rgba'
 const cases = {jpeg92:['jpeg',92], jpeg100:['jpeg',100], webp100:['webp',100], gif:['gif'], defaultPng:['png'], png:['png',{compressionLevel:1,filters:8}]}
 
 function prepare(api,source,name) {
@@ -27,23 +28,28 @@ function prepare(api,source,name) {
 if (Object.hasOwn(packages,process.argv[2])) {
   const api = await import(packages[process.argv[2]])
   const name = process.argv[3], frames = name==='gif'||name==='webp100'?10:50
-  const draw = prepare(api,PNG.sync.read(readFileSync(filename)),name)
-  for (let i=0;i<4;i++) draw()
+  const draw = Array.from({length:frames+4},(_,i)=>prepare(api,{width:960,height:320,data:readFileSync(filename(i))},name))
+  for (let i=0;i<4;i++) draw[i]()
   const cpu = process.cpuUsage(), start = performance.now()
-  let bytes = 0
-  for (let i=0;i<frames;i++) bytes += draw().length
+  const outputs=[]
+  for (let i=0;i<frames;i++) outputs.push(draw[i+4]())
   const fps = frames*1000/(performance.now()-start), used = process.cpuUsage(cpu)
+  unique(outputs,frames)
+  const bytes=outputs.reduce((n,p)=>n+p.length,0)
   console.log(JSON.stringify({fps,bytes:bytes/frames,cpuMs:(used.user+used.system)/1000/frames,rss:process.resourceUsage().maxRSS/1024}))
 } else {
   const {levelCard} = await import('../card.mjs')
-  const {demo} = await import('../scene.mjs')
+  const profiles = JSON.parse(readFileSync('out/profiles.json'))
   const napi = await import('@napi-rs/canvas')
   const apis = {napi,bediz:await import('bediz'),canvas:await import('canvas')}
   mkdirSync('out',{recursive:true})
-  const png = await levelCard(demo,readFileSync('out/avatar.png'))
-  writeFileSync(filename,png)
-  const src = PNG.sync.read(png)
-  assert(src.data.every((v,i)=>i%4!==3||v===255))
+  for(let i=0;i<54;i++){
+    const png = await levelCard(profiles[i],readFileSync('out/avatar-'+i+'.png'))
+    const src = PNG.sync.read(png)
+    assert(src.data.every((v,i)=>i%4!==3||v===255))
+    writeFileSync(filename(i),src.data)
+  }
+  const src = {width:960,height:320,data:readFileSync(filename(4))}
   const results = []
   for (const name of process.argv.length>2?process.argv.slice(2):Object.keys(cases)) {
     const engines = ['jpeg','png'].includes(cases[name][0]) ? Object.keys(packages) : ['bediz','napi']

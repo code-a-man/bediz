@@ -176,10 +176,16 @@ priv fn svg_scalar(value: f64, digits: u8 = 8) -> str {
     let v = x.to_f64()
     if v.abs() >= 0.0001 && v.abs() < 1.0e8 {
         let out = ""
-        let decimals = std.num.max(0.0,digits.to_f64()-1.0-v.abs().log10().floor()).to_u8()
+        // Resolve common canvas coordinates without logarithms.
+        let a = v.abs()
+        let exponent = if a >= 1.0 && a < 10000.0 {
+            if a < 10.0 { 0.0 } else if a < 100.0 { 1.0 } else if a < 1000.0 { 2.0 } else { 3.0 }
+        } else { a.log10().floor() }
+        let decimals = std.num.max(0.0,digits.to_f64()-1.0-exponent).to_u8()
         if decimals <= 11 {
             // Match %g when a binary coordinate lands on an exact decimal tie.
-            let scale = 10.0f64.pow(decimals.to_f64())
+            let scales = [1.0f64,10.0,100.0,1000.0,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11]
+            let scale = scales[decimals.to_u64()]
             std.text.push_f64_trimmed(mut out,(v*scale).round_ties_even()/scale,decimals)
             return out
         }
@@ -197,7 +203,9 @@ priv fn svg_scalar(value: f64, digits: u8 = 8) -> str {
 }
 
 priv fn svg_point(mut out: std.text.Builder, pt: Point) {
-    out.push_str("${svg_scalar(pt.x)} ${svg_scalar(pt.y)}")
+    out.push_str(svg_scalar(pt.x))
+    out.push_str(" ")
+    out.push_str(svg_scalar(pt.y))
 }
 
 // Emit absolute coordinates. A full ellipse needs two endpoints because SVG
