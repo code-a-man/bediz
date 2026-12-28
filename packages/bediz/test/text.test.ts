@@ -331,3 +331,74 @@ test('stroked glyph masks preserve edge blending, layout and intervening paints'
   expect(first.equals(read(draw('#1d89a3', 8, 9)))).toBe(false)
   expect(first.equals(read(draw('#1d89a3')))).toBe(true)
 })
+
+test.each(['round', 'miter'] as const)('full RGBA reads preserve changing %s labels', (join) => {
+  function draw(width: number, label: string, lineWidth: number, x: number) {
+    const c = createCanvas(width, 240).getContext('2d')
+    c.font = 'bold 60px Metrics'
+    c.lineJoin = join
+    c.lineWidth = lineWidth
+    c.strokeStyle = '#ff4057'
+    c.strokeText(label, x, 165)
+    c.fillStyle = '#fff'
+    c.fillText(label, x, 165)
+    return Buffer.from(c.getImageData(0, 0, 800, 240).data.buffer)
+  }
+  for (const [i, text] of ['0', '1', '29', '307', 'İ', 'Şg', '21', '0'].entries()) {
+    const width = i === 6 ? 4 : 10
+    const x = i === 5 ? 7.25 : 48
+    const label = `Bediz Canvas ${text}`
+    // The wider surface uses a partial read and a separate mask key.
+    const expected = draw(801, label, width, x)
+    const actual = draw(800, label, width, x)
+    expect(actual.equals(expected)).toBe(true)
+    actual.fill(255)
+  }
+})
+
+test('browser text shares horizontal quarter-pixel phases without rounding advances', () => {
+  for (const op of ['fillText', 'strokeText'] as const) {
+    const draw = (x: number) => {
+      const c = createCanvas(360, 200).getContext('2d')
+      c.font = 'bold 60px Metrics'
+      c.lineJoin = 'round'
+      c.lineWidth = 8
+      c[op]('O', x, 96)
+      return Buffer.from(c.getImageData(0, 0, 360, 200).data)
+    }
+    const a = draw(12)
+    expect(a.some((v) => v !== 0)).toBe(true)
+    expect(draw(12.1).equals(a)).toBe(true)
+    expect(draw(12.18).equals(a)).toBe(false)
+    expect(draw(12.18).equals(draw(12.25))).toBe(true)
+    expect(draw(-4.1).equals(draw(-4))).toBe(true)
+  }
+})
+
+test('repeated glyphs blend in order across full reads and PNG snapshots', async () => {
+  function draw(split: boolean) {
+    const c = createCanvas(400, 180).getContext('2d')
+    c.font = 'bold 60px Metrics'
+    c.fontKerning = 'none'
+    c.lineJoin = 'round'
+    c.lineWidth = 12
+    c.fillStyle = '#095436'
+    c.fillRect(0, 0, 400, 180)
+    c.strokeStyle = '#fc5475a0'
+    c.fillStyle = 'white'
+    const step = c.measureText('O').width
+    for (const op of ['strokeText', 'fillText'] as const) {
+      if (split) {
+        for (let i = 0; i < 6; i++) c[op]('O', 40 + i * step, 116)
+      } else c[op]('OOOOOO', 40, 116)
+    }
+    return c
+  }
+  const whole = draw(false)
+  const raw = Buffer.from(whole.getImageData(0, 0, 400, 180).data)
+  const png = await whole.canvas.encode('png')
+  expect(png.equals(draw(true).canvas.encodeSync('png'))).toBe(true)
+  const copy = createCanvas(400, 180).getContext('2d')
+  copy.drawImage(await loadImage(png), 0, 0)
+  expect(Buffer.from(copy.getImageData(0, 0, 400, 180).data).equals(raw)).toBe(true)
+})

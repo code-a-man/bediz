@@ -308,6 +308,20 @@ test "SVG path numbers retain small nonzero coordinates" {
     assert p.to_svg() == "M0 0L1 -2.3841858e-06"
 }
 
+test "compound miter offsets match independent contours after failed curve fits" {
+    // The stationary cubic cannot supply a tangent after the first line.
+    let path = Path.from_svg("M2 4Q8 1 12 8L3 10Z M20 4H24C24 4 24 4 24 4H30Z M35 3Q42 7 35 11Z M38 14Q40 18 48 11")
+    let style = Stroke { width: 3.5, join: .Miter }
+    let tol = flatness(Matrix {})
+    let together = stroke_outline(path,style,tol,true)
+    let expected = Path.new()
+    for i in 0..path.contours.len() {
+        let part = stroke_outline(path,style,tol,true,i,i+1)
+        expected.append_path(move part,Matrix {})
+    }
+    assert together.equals(expected)
+}
+
 test "round strokes keep closed glyph outlines connected" {
     let p = Path.from_svg("M8 8H24Q32 8 32 16V32H8Z M16 16H24V24H16Z")
     let style = Stroke { width: 6.0, join: .Round }

@@ -1,0 +1,166 @@
+namespace addon
+
+priv fn emoji_scalar(mut name: Vec<u8>, cp: u32) {
+    name.push(117)
+    if cp > 65535 { name.push(49) }
+    for shift in [12u32,8,4,0] { name.push(b"0123456789ABCDEF"[((cp >> shift)&15).to_u64()]) }
+}
+
+// Apple uses a pair of names for flags and joined professions. Skin
+// tones are suffixes .1 through .5, with .0 for a neutral profession.
+// Other sequences and unavailable names go through the platform shaper.
+priv fn emoji_name(text: str) -> Vec<u8> {
+    let code = [0u32;5]
+    let n = 0u64
+    for cp in text.chars() {
+        if n == code.len() || cp < 0x2000 || cp > 0x1ffff { return [] }
+        code[n] = cp.to_u64().to_u32()
+        n += 1
+    }
+    if n == 0 || code[0] == 0xfe0f { return [] }
+    let name = Vec.with_capacity_u8(15)
+    emoji_scalar(mut name,code[0])
+    if code[0] >= 0x1f1e6 && code[0] <= 0x1f1ff {
+        if n != 2 || code[1] < 0x1f1e6 || code[1] > 0x1f1ff { return [] }
+        name.push(95)
+        emoji_scalar(mut name,code[1])
+        return move name
+    }
+    if n == 1 || (n == 2 && code[1] == 0xfe0f && code[0] < 65536) { return move name }
+    let tone = if code[1] >= 0x1f3fb && code[1] <= 0x1f3ff { code[1]-0x1f3fa } else { 0u32 }
+    let join = if tone > 0 { 2u64 } else { 1u64 }
+    if n > join {
+        if (code[0] != 0x1f468 && code[0] != 0x1f469 && code[0] != 0x1f9d1) ||
+            code[join] != 0x200d || (n != join+2 && !(n == join+3 && code[join+2] == 0xfe0f)) { return [] }
+        name.push(95)
+        emoji_scalar(mut name,code[join+1])
+    }
+    name.push(46)
+    name.push(48+tone.to_u8())
+    move name
+}
+
+// Resolve a PostScript glyph name in the version 2 'post' table. Names
+// 0..257 are standard Macintosh glyphs, followed by length-prefixed names.
+priv fn strike_glyph(post: [u8], name: [u8]) -> u64 {
+    if post.len() < 34 || std.bytes.load_u32_be(post,0) != 0x00020000 { return 0 }
+    let n = std.bytes.load_u16_be(post,32).to_u64()
+    let pos = 34+2*n
+    let id = 258u64
+    while pos < post.len() && id <= 65535 {
+        let next = pos+1+post[pos].to_u64()
+        if next > post.len() { return 0 }
+        if post[pos+1..next].eq(name) {
+            for i in 1..n { if std.bytes.load_u16_be(post,34+2*i).to_u64() == id { return i } }
+            return 0
+        }
+        pos = next
+        id += 1
+    }
+    0
+}
+
+// Read only the first face's directory, names and bitmap offsets. A
+// different collection layout or an unavailable strike uses CoreText.
+priv fn apple_strike(text: str, side: u32, mut out: [u8], file: [u8]) -> bool needs { Node } {
+    let name = emoji_name(text)
+    if name.len() == 0 || file.len() < 16 || std.bytes.load_u32_be(file,0) != 0x74746366 ||
+        std.bytes.load_u32_be(file,8) == 0 { return false }
+    let face = std.bytes.load_u32_be(file,12).to_u64()
+    if face+12 > file.len() { return false }
+    let tables = std.bytes.load_u16_be(file,face+4).to_u64()
+    if tables > 128 || face+12+tables*16 > file.len() { return false }
+    let addr = 0u64
+    let len = 0u64
+    let glyph = 0u64
+    for i in 0..tables {
+        let entry = face+12+i*16
+        let offset = std.bytes.load_u32_be(file,entry+8).to_u64()
+        let size = std.bytes.load_u32_be(file,entry+12).to_u64()
+        if offset+size > file.len() { return false }
+        let tag = std.bytes.load_u32_be(file,entry)
+        if tag == 0x706f7374 && size > 34 && size <= 262144 {
+            glyph = strike_glyph(file[offset..offset+size],name)
+        } else if tag == 0x73626978 {
+            addr = offset
+            len = size
+        }
+    }
+    if glyph == 0 || len < 8 { return false }
+    let sbix = file[addr..addr+len]
+    let count = std.bytes.load_u32_be(sbix,4).to_u64()
+    if std.bytes.load_u16_be(sbix,0) != 1 || count > 32 || 8+count*4 > len { return false }
+    for i in 0..count {
+        let at = std.bytes.load_u32_be(sbix,8+i*4).to_u64()
+        let index = at+4+glyph*4
+        if index+8 > len { return false }
+        let pixels = std.bytes.load_u16_be(sbix,at).to_u32()
+        if pixels < side && i+1 < count { continue }
+        let start = at+std.bytes.load_u32_be(sbix,index).to_u64()
+        let end = at+std.bytes.load_u32_be(sbix,index+4).to_u64()
+        if end < start+32 || end > len || pixels == 0 || pixels > 512 || end-start > 1048576 { return false }
+        let record = sbix[start..end]
+        if std.bytes.load_u32_be(record,0) != 0 || std.bytes.load_u32_be(record,4) != 0x706e6720 ||
+            std.bytes.load_u32_be(record,8) != 0x89504e47 || std.bytes.load_u32_be(record,24) != pixels ||
+            std.bytes.load_u32_be(record,28) != pixels { return false }
+        // The system strike only needs the decoded bytes, not an ICC profile.
+        let caps = image.Caps { max_pixels:pixels.to_u64()*pixels.to_u64() }
+        let .Ok(frame) = try image.decode(record[8..record.len()],caps) else { return false }
+        if frame.w != pixels || frame.h != pixels { return false }
+        // Premultiply once in Blood. CoreGraphics can scale this bitmap
+        // directly, and a matching strike needs no graphics context at all.
+        for k in 0..frame.pixels.len()/4 {
+            let pos = k*4
+            let alpha = frame.pixels[pos+3].to_u32()
+            if alpha == 255 { continue }
+            for j in 0..3u64 {
+                frame.pixels[pos+j] = ((frame.pixels[pos+j].to_u32()*alpha+127)/255).to_u8()
+            }
+        }
+        if pixels != side { return Node.draw_strike(frame.pixels,pixels,mut out,side) != 0 }
+        for i in 0..out.len() { out[i] = frame.pixels[i] }
+        return true
+    }
+    false
+}
+
+// No JS handles or shared mutable state on the scaling workers. Each
+// cluster owns one output slice until the synchronous batch returns.
+@export("bediz_system_apple_glyph")
+pub fn apple_glyph(text: [u8], side: u32, mut out: [u8], file: [u8]) -> u32 {
+    if std.os.target() is .MacOs {
+        provide { Node } {
+            if side == 0 || side > 512 || out.len() != 4*side.to_u64()*side.to_u64() { return 0 }
+            let .Ok(cluster) = try std.text.from_utf8_slice(text) else { return 0 }
+            if !apple_strike(cluster,side,mut out,file) &&
+                Node.emoji(0,0,text,text.len(),side,mut out,out.len()) != out.len() { return 0 }
+            emoji_rgba(mut out)
+            return 1
+        }
+    }
+    0
+}
+
+// The canvas image path takes straight RGBA. Both platform paths return
+// premultiplied bytes, rounded here in the same order as the bitmap context.
+priv fn emoji_rgba(mut out: [u8]) {
+    for i in 0..out.len()/4 {
+        let pos = i*4
+        let a = out[pos+3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for j in 0..3u64 { out[pos+j] = ((out[pos+j].to_u32()*255+a/2)/a).to_u8() }
+    }
+}
+
+// The batch borrows each PNG from HarfBuzz until the decode finishes.
+// Keep the same per-strike input limit as the single-glyph path.
+@export("bediz_system_decode_strike")
+pub fn decode_strike(png: [u8], mut out: [u8], w: u32, h: u32) -> u32 {
+    if png.len() < 24 || png.len() > 262144 || std.bytes.load_u32_be(png,0) != 0x89504e47 ||
+        std.bytes.load_u32_be(png,16) != w || std.bytes.load_u32_be(png,20) != h { return 0 }
+    let caps = image.Caps { max_pixels:w.to_u64()*h.to_u64() }
+    let .Ok(frame) = try image.decode(png,caps) else { return 0 }
+    if frame.w != w || frame.h != h || frame.pixels.len() != out.len() { return 0 }
+    for i in 0..out.len() { out[i] = frame.pixels[i] }
+    1
+}

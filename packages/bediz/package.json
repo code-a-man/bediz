@@ -1,6 +1,6 @@
 {
   "name": "@code-a-man/bediz",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "license": "MPL-2.0",
   "engines": { "node": ">=18" },
   "os": ["darwin", "linux", "win32"],

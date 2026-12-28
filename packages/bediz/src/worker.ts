@@ -18,3 +18,4 @@ parentPort?.on('message', ({ clear, id, commands, resources, face, record, metad
     parentPort?.postMessage({ id, error: String(e) })
   }
 })
+parentPort?.postMessage({ ready: true })

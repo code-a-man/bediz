@@ -310,16 +310,19 @@ test "grid crossings keep incoming slopes ahead of new edges at the same x" {
         edges.push(GridEdge { x: 7, top: if i < 2 { 0i64 } else { 4i64 }, end: 8,
                               slope: i, winding: 1, rise: 0 })
     }
-    order_grid(mut edges,4)
-    for i in 0..4u64 { assert edges[i].slope == [1i64,0,2,3][i] }
+    let keys: Vec<ActiveEdge> = []
+    for i in 0..edges.len() { keys.push(ActiveEdge { x:edges[i].x,id:i }) }
+    order_grid(mut keys,4,edges.view_of())
+    for i in 0..4u64 { assert edges[keys[i].id].slope == [1i64,0,2,3][i] }
 
     // Enough simultaneous crossings to exhaust the insertion budget.
     for x in 1..80i64 {
         edges.push(GridEdge { x: -x, top: 0, end: 8, slope: 1, winding: -1, rise: 0 })
     }
-    order_grid(mut edges,4)
-    for i in 0..79u64 { assert edges[i].x == i.to_i64()-79 }
-    for i in 0..4u64 { assert edges[i+79].slope == [1i64,0,2,3][i] }
+    for i in 4..edges.len() { keys.push(ActiveEdge { x:edges[i].x,id:i }) }
+    order_grid(mut keys,4,edges.view_of())
+    for i in 0..79u64 { assert keys[i].x == i.to_i64()-79 }
+    for i in 0..4u64 { assert edges[keys[i+79].id].slope == [1i64,0,2,3][i] }
 }
 
 test "coverage runs preserve gaps, edge flags and unaligned tails" {
@@ -341,6 +344,24 @@ test "coverage runs preserve gaps, edge flags and unaligned tails" {
     }
 }
 
+test "direct A8 rows match coverage runs for every alpha and flag combination" {
+    let n = 1024u64
+    let c = Canvas.new(n.to_u32(),2,0,false,.Browser)?
+    for compact in [false,true] {
+        let direct = Mask { y0:3,bytes:Vec.filled<u8>(n*2,0) }
+        let runs = Mask { y0:3,bytes:Vec.filled<u8>(n*2,0) }
+        let a = Vec.filled<u16>(n,0)
+        let b = Vec.filled<u16>(n,0)
+        for i in 0..n { a[i] = i.to_u16(); b[i] = i.to_u16() }
+        mask_row(mut direct,mut a.view_of_mut(),4,compact)
+        coverage_row(mut c.surface,mut runs,mut b,0,4,0xffffffff,compact,false)
+        for i in 0..n {
+            assert a[i] == 0 && direct.bytes[i] == 0
+            assert direct.bytes[n+i] == runs.bytes[n+i]
+        }
+    }
+}
+
 test "steep edges preserve fractional coverage across adjacent scan bands" {
     let left = Ramp { lo: UNIT_X/4, hi: 3*UNIT_X/4, rise: 0 }
     let right = Ramp { lo: 3*UNIT_X+UNIT_X/4, hi: 3*UNIT_X+3*UNIT_X/4, rise: 0 }
@@ -352,6 +373,70 @@ test "steep edges preserve fractional coverage across adjacent scan bands" {
     let full = Vec.filled<u16>(4,0)
     coverage_span(mut full,0,left,right,255,false)
     assert full[0] == 128 && full[1] == 255 && full[2] == 255 && full[3] == 128
+}
+
+test "aligned and short edge ramps agree with clipped integration including pair flags" {
+    for left_width in 0..3i64 {
+        for right_width in 0..3i64 {
+            let left = Ramp { lo:2*UNIT_X,hi:2*UNIT_X,rise:49152 }
+            let right = Ramp { lo:9*UNIT_X,hi:9*UNIT_X,rise:28672 }
+            if left_width > 0 {
+                left.lo += UNIT_X/4
+                left.hi += left_width*UNIT_X-UNIT_X/4
+            }
+            if right_width > 0 {
+                right.hi -= UNIT_X/4
+                right.lo -= right_width*UNIT_X-UNIT_X/4
+            }
+            for height in [64i64,128,255] {
+                let shared = height != 255
+                let seed = if shared { 273u16 } else { 0u16 }
+                let row = Vec.filled<u16>(9,seed)
+                let a = Vec.filled<u16>(5,seed)
+                let b = Vec.filled<u16>(4,seed)
+                coverage_span(mut row,1,left,right,height,shared)
+                // Both clips cut through the interior, forcing the general integrator.
+                coverage_span(mut a,1,left,right,height,shared)
+                coverage_span(mut b,6,left,right,height,shared)
+                a.append_copy(b)
+                assert row.view_of().eq(a.view_of())
+            }
+        }
+    }
+}
+
+test "single pixel quarter spans retain subpixel coverage and clipping" {
+    for x in 1..5i64 {
+        for inset in [0i64,1234,16384] {
+            let left = Ramp { lo:x*UNIT_X+inset,hi:x*UNIT_X+2*inset,rise:65536 }
+            let right = Ramp { lo:(x+1)*UNIT_X-2*inset,hi:(x+1)*UNIT_X-inset,rise:65536 }
+            let row = Vec.filled<u16>(2,309)
+            let expected = row.clone()
+            for height in [64i64,128,64] {
+                coverage_span(mut row,2,left,right,height,true)
+                integrate_ramps(mut expected,2,left,right,height,true)
+                assert row.view_of().eq(expected.view_of())
+            }
+        }
+    }
+}
+
+test "dense miter strokes preserve both direct and recorded coverage" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let path = text_path(font,"08QBMüAV9çWIgp",28.125,104.5,60.0)?
+        for limit in [1.0f64,10.0] {
+            let style = Stroke { width:9.5,join:.Miter,miter_limit:limit }
+            for color in [0xff4057ffu32,0x000000ff] {
+                let direct = Canvas.new(820,160,0x2751af93,false,.Browser)?
+                let recorded = Canvas.new(820,160,0x2751af93,false,.Browser)?
+                direct.stroke_path(path,color,style)
+                let bytes = recorded.record_text_stroke(path,color,style)
+                assert bytes.len() > 0
+                assert direct.surface.pixels.view_of().eq(recorded.surface.pixels.view_of())
+            }
+        }
+    }
 }
 
 test "aliased coverage preserves paint alpha, holes, saved state and cache isolation" {
@@ -420,4 +505,205 @@ test "large gradient layers use the full coverage plane beyond the cache limit" 
     assert mask.grid_blend && mask.bytes.len() > 131072
     assert coverage(mask,0,16) == 255 && coverage(mask,120,90) == 0
     assert coverage(mask,790,220) == 0
+}
+
+test "quarter-row buckets preserve equal starts and reject expensive reordering without mutation" {
+    let edges: Vec<GridEdge> = []
+    for i in 0..384u64 {
+        // Empty rows between starts, coincident pairs and a few local inversions.
+        let top = (i%24).to_i64()*3
+        let x = ((i/24+1)/4).to_i64()
+        edges.push(GridEdge { top, x, end: top+8, slope: 0, winding: 1, rise: 0, chain: i })
+    }
+    edges.swap(0,288)
+    let expected = edges.view_of().to_vec()
+    expected.sort_by { a,b =>
+        if a.top == b.top { std.Ord.cmp(a.x,b.x) } else { std.Ord.cmp(a.top,b.top) }
+    }
+    let order = bucket_grid(edges)
+    assert order.len() == edges.len()
+    for i in 0..edges.len() { assert edges[order[i]].chain == expected[i].chain }
+
+    for i in 0..edges.len() {
+        edges[i].top = 0
+        edges[i].x = -i.to_i64()
+    }
+    assert bucket_grid(edges).len() == 0
+    for i in 0..edges.len() { assert edges[i].x == -i.to_i64() }
+    edges[0].top = 4096
+    assert bucket_grid(edges).len() == 0
+}
+
+test "merging new grid edges preserves crossing and tie order across bands" {
+    let edges: Vec<GridEdge> = []
+    let active: Vec<ActiveEdge> = []
+    let incoming: Vec<ActiveEdge> = []
+    for i in 0..120u64 {
+        let edge = GridEdge { x: (i%7).to_i64(), top: if i < 80 { 0i64 } else { 4i64 },
+                              end: 9, slope: (i%3).to_i64(), winding: 1, rise: 0, chain: i }
+        edges.push(edge)
+        let key = ActiveEdge { x:edge.x,id:i }
+        if i < 80 { active.push(key) } else { incoming.push(key) }
+    }
+    let expected = active.view_of().to_vec()
+    expected.append_copy(incoming)
+    order_grid(mut expected,4,edges.view_of())
+    merge_grid(mut active,mut incoming,4,edges.view_of())
+    assert incoming.len() == 0 && active.len() == expected.len()
+    for i in 0..active.len() { assert active[i].id == expected[i].id }
+}
+
+test "dense edge events preserve odd gaps and projected crossings before a merge" {
+    let bounds = Rect { left:0.0,top:0.0,right:512.0,bottom:1.0 }
+    let surface = Surface.new(512,1,0)?
+    for event in [1i64,2] {
+        for slope in [0i64,UNIT_X] {
+            let edges: Vec<GridEdge> = []
+            for i in 0..127i64 {
+                let top = if i == 126 { event } else { 0i64 }
+                let x = (4*i)*UNIT_X+UNIT_X/8
+                edges.push(GridEdge { x,top,end:4,slope,rise:UNIT_X,winding:1 })
+                edges.push(GridEdge { x:x+11*UNIT_X/4,top,end:4,slope:-slope,rise:UNIT_X,winding:-1 })
+            }
+            // A coincident pair selects the dense sweep without changing the ink.
+            let dense = edges.clone()
+            for winding in [1i64,-1] {
+                dense.push(GridEdge { x:510*UNIT_X,top:0,end:4,slope:0,rise:0,winding })
+            }
+            let a = new_mask(bounds,false)
+            let b = new_mask(bounds,false)
+            grid_sweep(mut surface,mut a,mut edges,bounds,0xffffffff,.NonZero,false)
+            grid_sweep(mut surface,mut b,mut dense,bounds,0xffffffff,.NonZero,false)
+            assert a.bytes.view_of().eq(b.bytes.view_of())
+        }
+    }
+}
+
+test "fused quarter bands match sequential merge, advance and sort" {
+    let edges: Vec<GridEdge> = []
+    let old: Vec<ActiveEdge> = []
+    let fresh: Vec<ActiveEdge> = []
+    for i in 0..192u64 {
+        let top = if i%3 == 0 { 4i64 } else { 1i64 }
+        let x = (i%37).to_i64()*UNIT_X
+        let slope = (18-(i%37).to_i64())*UNIT_X*6
+        let end = if i%5 == 0 { 5i64 } else { 7i64 }
+        edges.push(GridEdge { x,top,end,slope,rise:1024,winding:if i%2 == 0 { 1i64 } else { -1i64 },chain:i+1 })
+        let key = ActiveEdge { x,id:i }
+        if top == 4 { fresh.push(key) } else { old.push(key) }
+    }
+    order_grid(mut old,4,edges.view_of())
+    order_grid(mut fresh,4,edges.view_of())
+    let a = Vec.filled<u16>(40,0)
+    let b = Vec.filled<u16>(40,0)
+    let ends = Vec.filled<i64>(edges.len(),0)
+    let check = ends.clone()
+    let out = Vec.filled<ActiveEdge>(edges.len(),ActiveEdge { x:0,id:0 })
+    let (n,stop,sorted) = quarter_band(mut a,0,old.view_of(),fresh.view_of(),edges.view_of(),5,
+        mut ends.view_of_mut(),mut out.view_of_mut())
+    out.truncate(n)
+    if !sorted { order_grid(mut out,5,edges.view_of()) }
+    merge_grid(mut old,mut fresh,4,edges.view_of())
+    let (m,last,_) = grid_band(mut b,0,mut old.view_of_mut(),edges.view_of(),.NonZero,1,false,5,mut check.view_of_mut())
+    old.truncate(m)
+    order_grid(mut old,5,edges.view_of())
+    assert a.view_of().eq(b.view_of()) && ends.view_of().eq(check.view_of())
+    assert n == m && stop == last
+    for i in 0..n { assert old[i].x == out[i].x && old[i].id == out[i].id }
+}
+
+test "quarter-band endpoints keep exact shared coverage at pixel boundaries" {
+    let empty: Vec<ActiveEdge> = []
+    let ends: Vec<i64> = []
+    for left in [0i64,1,1023,16384,65535] {
+        for right in [0i64,1,2047,32768,65535] {
+            for dx in [-1i64,0,1] {
+                let x = 3*UNIT_X+left
+                let y = 7*UNIT_X+right
+                let edges = [GridEdge { x,top:0,end:2,slope:4*dx,rise:0,winding:1 },
+                             GridEdge { x:y,top:0,end:2,slope:-4*dx,rise:0,winding:-1 }]
+                let old = [ActiveEdge { x,id:0 },ActiveEdge { x:y,id:1 }]
+                let out = old
+                let actual = Vec.filled<u16>(7,213)
+                let expected = actual.clone()
+                let _ = quarter_band(mut actual,2,old,empty.view_of(),edges,1,mut ends.view_of_mut(),mut out)
+                let _ = grid_band(mut expected,2,mut old,edges,.NonZero,1,false,1,mut ends.view_of_mut())
+                assert actual.view_of().eq(expected.view_of())
+            }
+        }
+    }
+}
+
+test "glyph tiles blend all coverage levels, unaligned rows and short tails" {
+    let mask = Vec.filled<u8>(274,0)
+    for i in 0..256u64 { mask[9+i] = i.to_u8() }
+    for i in 265..274u64 { mask[i] = 255 }
+    for color in [0x000000ffu32,0xffffffff,0x155aedff,0xd9135274] {
+        for tail in 0..8u64 {
+            let actual = Vec.filled<u32>(275,0x041f4c88)
+            let expected = actual.clone()
+            let end = 274-tail
+            let bytes = mask.view_of()[1..end]
+            blit_tile(mut actual.slice_mut(1,end),bytes,color)
+            blit_alpha(mut expected.slice_mut(1,end),bytes,color)
+            assert actual.view_of().eq(expected.view_of())
+        }
+    }
+}
+
+test "packed grid blending matches every scalar opacity" {
+    let mask: Vec<u8> = []
+    for i in 0..256u64 { mask.push(i.to_u8()) }
+    for color in [0x000000ffu32,0xffffffff,0x155aedff] {
+        for flags in 0..16u32 {
+            let row = Vec.filled<u32>(256,0x041f4c88)
+            for i in 0..64u64 {
+                let group = std.bytes.load_u32_le(mask.view_of(),4*i)
+                grid_over4(mut row.view_of_mut(),4*i,group,flags,color)
+            }
+            for i in 0..256u64 {
+                let a = i.to_u32()
+                let expected = if flags & (1u32 << (a%4)) != 0 {
+                    let factor = a+(a >> 7)
+                    grid_scale(0x041f4c88,256-factor,grid_lanes(color)*factor.to_u64())
+                } else { grid_over(0x041f4c88,color,a) }
+                assert row[i] == expected
+            }
+        }
+    }
+}
+
+test "vector glyph rows preserve half-byte ties and clipped coverage" {
+    let mask = Mask { y1:1,bytes:Vec.filled<u8>(1025,0) }
+    for bias in [0.0f64,0.4999999999,0.5,0.5000000001,0.71] {
+        let row: Vec<f64> = []
+        let tie = false
+        for i in 0..1024u64 {
+            let v = ((i%257).to_f64()+bias-1.0)/255.0
+            row.push(v)
+            if (v*255.0-weight(v).to_f64()).abs() >= 0.499999999 { tie = true }
+        }
+        let copy = row.clone()
+        mask.tie = false
+        store_row(mut mask,mut row,0,true)
+        assert mask.tie == tie
+        for i in 0..1024u64 {
+            assert row[i] == 0.0 && mask.bytes[i].to_u32() == weight(copy[i])
+        }
+    }
+}
+
+test "grid reciprocals and signed rounding match the scalar edge rules" {
+    for i in 1..1024i64 {
+        assert grid_recip(i) == 4194304/i
+        if i >= 8 {
+            for dx in [-4095i64,-1,0,1,4095] {
+                assert grid_ratio(dx,i) == (dx*(4194304/i)) >> 6
+                assert grid_ratio(dx,-i) == (dx*(-4194304/i)) >> 6
+            }
+        }
+    }
+    for v in [-8388608.0f64,-32766.125,-1.0,-0.0001,0.0,12.9999999999,8388607.875] {
+        assert grid_floor(v) == v.floor().to_i64()
+    }
 }

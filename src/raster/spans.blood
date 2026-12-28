@@ -85,8 +85,8 @@ priv fn paint_band(mut surface: Surface, mut mask: Mask, target: Target, r: Rect
         }
     } else {
         let base = (y-mask.y0)*(mask.x1-mask.x0)
-        let bytes = mask.bytes.view_of_mut()
-        for i in base+first-mask.x0..base+limit-mask.x0 { bytes[i] = 255 }
+        let run = mask.bytes.slice_mut(base+first-mask.x0,base+limit-mask.x0)
+        for byte in mut run { byte = 255 }
     }
     // The opposite edge lies entirely outside each sloped run. Its
     // contribution is the full pixel width on the left and zero on the right.

@@ -115,6 +115,22 @@ test "translucent spans and partial clears match scalar blending across all cove
     }
 }
 
+test "translucent spans preserve mixed and blank SIMD blocks across rows" {
+    let s = Surface.new(25,3)?
+    s.pixels[16] = 0xfedcbbff
+    s.pixels[34] = 0x22113388
+    let expected = s.pixels.clone()
+    let src = premul(0x9a1278bd,197)
+    for y in 0..3u64 {
+        for x in 1..24u64 {
+            let i = y*25+x
+            expected[i] = src+scale_pixel(expected[i],255-(src&255))
+        }
+    }
+    span(mut s,0,1,24,0x9a1278bd,197,false,3)
+    assert s.pixels.view_of().eq(expected.view_of())
+}
+
 test "repeated rectangle rows agree with individual clipped spans for fill and clear" {
     for w in [0.25f64, 1.0, 2.125, 7.25, 16.0] {
         let c = Canvas.new(17, 9)?

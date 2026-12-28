@@ -90,10 +90,11 @@ priv fn text_layout(data: [u8], text: str, size: f64, rtl: bool, letter: f64) ->
     let complex = false
     let step = letter
     for cp in text.chars() {
-        if (cp >= 0x590 && cp <= 0x97f) || (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff) {
+        if (cp >= 0x590 && cp <= 0x97f) || (cp >= 0x1a20 && cp <= 0x1aaf) ||
+            (cp >= 0x11300 && cp <= 0x1137f) || (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff) {
             // Cursive scripts ignore letter spacing. Indic vowels and
             // conjuncts receive spacing once per grapheme cluster.
-            if (cp >= 0x600 && cp < 0x900) || cp >= 0xfb50 { step = 0.0 }
+            if (cp >= 0x600 && cp < 0x900) || (cp >= 0xfb50 && cp <= 0xfeff) { step = 0.0 }
             complex = true
             break
         }

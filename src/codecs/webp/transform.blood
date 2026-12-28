@@ -80,6 +80,13 @@ priv fn vp8_quant(dc: i32, ac: i32) -> Vp8Quant {
     Vp8Quant { dc, ac, inv_dc: 1048576/dc, inv_ac: 1048576/ac }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn vp8_quantize_dc(value: i32, q: Vp8Quant) -> i32 {
+    let level = (value.abs()*q.inv_dc+458752) >> 20
+    if value < 0 { 0-level } else { level }
+}
+
 @inline
 @overflow(wrap)
 priv fn vp8_quantize(src: [i32;16], q: Vp8Quant, first: u32) -> Vp8Block {

@@ -7,11 +7,23 @@
 - Async PNG exports now run on Node’s thread pool, avoiding JavaScript worker startup on the first export. Streaming exports still use the worker.
 - Reuse coverage for repeated solid text strokes and retain glyph masks across pixel reads. Full-frame RGBA reads skip transparent spans.
 - Reduced work for round and bevel joins, dense paths, clipped gradients and large coverage masks.
+- Reduced copying during RGBA transfers, image scaling, repeated sprite draws and PNG encoding. Queued exports preserve the pixels and drawing state captured at submission.
+
+### Text and fonts
+
+- Fixed long stalls when exporting PNGs containing outlined text. Repeated draws can reuse glyph outlines and coverage while retaining the current paint and placement.
+- Linux packages now include HarfBuzz 15.2.0 for shaping. FriBidi remains optional for mixed-direction text. macOS uses CoreText for complex scripts.
+- Added automatic fallback for missing Japanese, Chinese and Korean glyphs after checking the requested families. Set `ctx.lang` to guide the choice for shared Han characters. The first lookup can take longer, especially when opening a large system font. Register a specific font to make the result predictable across hosts.
+- Improved right-to-left spacing, combining accents, emoji cluster handling and color emoji rendering.
 
 ### SVG and Lottie
 
-- Fixed SVG palette variables, viewport backgrounds, inherited gradient colors, font selection and text baselines. Embedded SVG images resolve their own palettes.
+- Fixed SVG palette variables, viewport backgrounds, inherited gradient colors, font selection and text baselines. Handled malformed curly quotes in root attributes and duplicated viewBox tails. Embedded SVG images resolve their own palettes.
 - Fixed radial gradient highlights and embedded SVG assets in Lottie animations. Lottie JSON now accepts a UTF-8 byte order mark.
+
+### Benchmarks
+
+- The [44-workload suite](bench/README.md#variable-input-suite) now varies inputs within each timed batch and checks the resulting outputs. The [0.0.3 measurements](BENCHMARK.md) use this protocol. Earlier reports used repeated inputs.
 
 ## 0.0.2
 

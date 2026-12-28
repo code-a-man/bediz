@@ -1,0 +1,113 @@
+namespace bediz
+
+// When a stroke and fill are the only two paints, the common pixel is
+// either ink on transparent black or a fill over a fully opaque stroke.
+// Precompute the two 256-entry palettes in final canvas byte order.
+@inline(always)
+@overflow(wrap)
+priv fn line_over(dst: u32, color: u32, a: u32) -> u32 {
+    let src = premul(color,a)
+    src+scale_pixel(dst,255-(src&255))
+}
+
+priv fn blank_surface(pixels: [u32]) -> bool {
+    let i = 0u64
+    let bits = std.simd.u32x8.splat(0)
+    while i+32 <= pixels.len() {
+        let a = std.simd.u32x8.load_slice(pixels,i) | std.simd.u32x8.load_slice(pixels,i+8)
+        let b = std.simd.u32x8.load_slice(pixels,i+16) | std.simd.u32x8.load_slice(pixels,i+24)
+        bits = bits | a | b
+        i += 32
+    }
+    if (bits != 0u32).bitmask() != 0 { return false }
+    for k in i..pixels.len() { if pixels[k] != 0 { return false } }
+    true
+}
+
+@overflow(wrap)
+priv fn line_pixels(mut c: Canvas, cache: GlyphCache, count: u64, b: [u8], stroke: u32, fill: u32) -> Option<(u64,u64)> {
+    let left = (std.bytes.load_u32_be(b,0)&0x1fffffff).to_u64()
+    let top = std.bytes.load_u32_be(b,4).to_u64()
+    let right = std.bytes.load_u32_be(b,8).to_u64()
+    let bottom = std.bytes.load_u32_be(b,12).to_u64()
+    let w = c.surface.width.to_u64()
+    if right <= left || bottom <= top || right > w || bottom > c.surface.height.to_u64() { return .None }
+    let stride = right-left
+    let size = stride*(bottom-top)
+    if size > 131072 || b.len() != 16+size+(size+7)/8 { return .None }
+    let ink = Vec.filled<u8>(size,0)
+    for k in 0..count {
+        let m = cache.entries[k].mask
+        if m.x0 < left || m.x1 > right || m.y0 < top || m.y1 > bottom || m.grid_blend { return .None }
+        let width = m.x1-m.x0
+        for y in m.y0..m.y1 {
+            let at = (y-top)*stride+m.x0-left
+            let src = (y-m.y0)*width
+            // prepare_masks proved that no two nonempty samples overlap.
+            let dst = ink.slice_mut(at,at+width)
+            let row = m.bytes.view_of()[src..src+width]
+            for j in 0..width { dst[j] |= row[j] }
+        }
+    }
+    if !blank_surface(c.surface.pixels.view_of()) { return .None }
+    let outer = [0u32;256]
+    let inner = [0u32;256]
+    for i in 0..256u64 {
+        outer[i] = readback(premul(stroke,i.to_u32())).swap_bytes()
+        inner[i] = line_over(stroke,fill,i.to_u32()).swap_bytes()
+    }
+    let samples = b[16..16+size]
+    let pairs = b[16+size..b.len()]
+    for y in top..bottom {
+        let base = (y-top)*stride
+        let dst = c.surface.pixels.slice_mut(y*w+left,y*w+right)
+        for k in 0..stride {
+            let i = base+k
+            let a = samples[i].to_u64()
+            let f = ink[i].to_u64()
+            if a == 255 { dst[k] = inner[f]; continue }
+            if f == 0 && pairs[i/8] == 0 { dst[k] = outer[a]; continue }
+            let pair = pairs[i/8] & (1u8 << (i%8).to_u8()) != 0
+            let src = if pair { grid_scale(stroke,(a+(a >> 7)).to_u32()) } else { premul(stroke,a.to_u32()) }
+            dst[k] = readback(line_over(src,fill,f.to_u32())).swap_bytes()
+        }
+    }
+    .Some((top*w+left,(bottom-1)*w+right))
+}
+
+// Consume the canvas so straight RGBA can never escape as a premultiplied
+// drawing surface. Unsupported masks use the normal two draws and readback.
+pub fn GlyphCache.read_line(mut cache: GlyphCache, move c: Canvas, text: str, x: f64, y: f64, size: f64,
+                            stroke: u32, style: Stroke, fill: u32) -> (Vec<u8>,Readback) fails { FontError } {
+    c.defer_stroke = true
+    let bytes = cache.record_line(mut c,text,x,y,size,stroke,style)?
+    c.defer_stroke = false
+    if bytes.len() > 0 {
+        if prepare_masks(mut cache,mut c,text,x,y,size)? is .Some(n) {
+            if line_pixels(mut c,cache,n,bytes.view_of(),stroke,fill) is .Some((start,end)) {
+                return (move bytes,Readback { pixels:move c.surface.pixels,start,end })
+            }
+            let _ = c.replay_fill(bytes.view_of(),stroke)
+            for i in 0..n { blit_mask(mut c.surface,cache.entries[i].mask,fill) }
+            return (move bytes,c.readback_le())
+        }
+        let _ = c.replay_fill(bytes.view_of(),stroke)
+        c.fill_text(cache.font,text,x,y,size,fill)?
+    } else { cache.fill_text(mut c,text,x,y,size,fill)? }
+    (move bytes,c.readback_le())
+}
+
+// A shaped run already has the visual glyph order, ligatures and offsets.
+// Retain one path for the nonzero fill across joining glyph boundaries.
+pub fn GlyphCache.read_layout(mut cache: GlyphCache, move c: Canvas, layout: TextLayout, x: f64, y: f64,
+                              size: f64, stroke: u32, style: Stroke, fill: u32) -> (Vec<u8>,Readback) fails { FontError } {
+    let path = layout_path(cache.font,layout,x,y,size)?
+    let mask: Vec<u8> = []
+    if layout.glyphs.len() > 0 && can_trace(cache,c,stroke,style,size) {
+        mask = cell_line(mut cache,mut c,"",x,y,size,stroke,style,layout)?
+        if mask.len() == 0 && style.join == .Round { mask = round_grid(mut c,path,stroke,style.width) }
+    }
+    if mask.len() == 0 { mask = c.record_text_stroke(path,stroke,style) }
+    c.fill_path(path,fill,.NonZero)
+    (move mask,c.readback_le())
+}

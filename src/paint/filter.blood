@@ -117,6 +117,12 @@ priv fn source_layer(mut c: Canvas, path: Path, rule: FillRule, kind: SourceKind
     let h = mask.y1-mask.y0
     let x0 = bounds.left.to_i64()+mask.x0.to_i64()
     let y0 = bounds.top.to_i64()+mask.y0.to_i64()
+    if kind is .Solid(color) && c.state.alpha == 255 {
+        // A blank layer needs only the premultiplied mask, including partial edges.
+        let pixels = Vec.filled<u32>(w*h,0)
+        blit_tile(mut pixels.view_of_mut(),mask.bytes.view_of(),color)
+        return Layer { x: x0, y: y0, w, h, pixels: move pixels }
+    }
     let pixels = Vec.with_capacity<u32>(w*h)
     let det = determinant(m)
     for y in 0..h {
@@ -162,6 +168,9 @@ priv fn blur_rgba(src: [u32], w: u64, h: u64, window: u64, pad: u64) -> Vec<u32>
             let first = y*w
             let next = end*w
             let j = 0u64
+            while j+8 <= w && (std.simd.u32x8.load_slice(src,first+j) == std.simd.u32x8.load_slice(src,next+j)).bitmask() == 255 {
+                j += 8
+            }
             while j < w && src[first+j] == src[next+j] { j += 1 }
             if j < w { break }
             end += 1
@@ -182,7 +191,8 @@ priv fn blur_rgba(src: [u32], w: u64, h: u64, window: u64, pad: u64) -> Vec<u32>
             for k in 0..4u64 {
                 pixel = (pixel<<8) | ((c[k].to_u64()*reciprocal)>>32).to_u32()
             }
-            for j in y..end { dst[x*h+j] = pixel }
+            let run = dst.slice_mut(x*h+y,x*h+end)
+            for p in mut run { p = pixel }
         }
         y = end
     }

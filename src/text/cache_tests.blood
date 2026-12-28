@@ -317,3 +317,366 @@ test "cached row runs preserve separated interiors, gaps and fractional edges" {
     assert !a.replay_fill(bytes, 0x15721aff)
     assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
 }
+
+test "changing stroke suffix reuses only independent quarter bands" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let cache = GlyphCache.new(move font,1048576)
+        let style = Stroke { width: 10.0,join: .Round }
+        for text in ["Bediz Canvas 0","Bediz Canvas 1","Bediz Canvas 27","Bediz Canvas 123","Bediz Canvas İ","Bediz Canvasğ"] {
+            let a = Canvas.new(1080,400,0x23575b77,false,.Browser)?
+            let b = Canvas.new(1080,400,0x23575b77,false,.Browser)?
+            let path = cache.text_outline(text,48.0,210.0,60.0)?
+            let reference = a.record_text_stroke(path,0xff4057ff,style)
+            if text == "Bediz Canvas 27" {
+                assert cache.prefix.mask.bytes.len() > 0
+                let tail = stroke_outline(path,style,flatness(Matrix {}),true,cache.prefix.count)
+                let joined = join_quarters(mut b,cache.prefix,tail,0xff4057ff)
+                assert joined.view_of().eq(reference.view_of())
+            } else {
+                let bytes = cache.record_stroke(mut b,move path,0xff4057ff,style)
+                assert bytes.view_of().eq(reference.view_of())
+            }
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        }
+    }
+}
+
+test "direct round joins match the full stroked path at fractional origins" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let cache = GlyphCache.new(move font,1048576)
+        for label in ["xL7z5W6p8Ü","Çağrı İstanbul","MİÄVg019B","avO8VşÇ"] {
+            for width in [1.0f64,4.5,10.0,17.0] {
+                let c = Canvas.new(820,160,0x296183ad,false,.Browser)?
+                let other = Canvas.new(820,160,0x296183ad,false,.Browser)?
+                let path = cache.text_outline(label,32.125+width/8.0,102.25,60.0)?
+                let expected = c.record_text_stroke(path,0xff4057ff,Stroke { width,join:.Round })
+                let actual = round_grid(mut other,path,0xff4057ff,width)
+                assert actual.len() > 0
+                assert expected.view_of().eq(actual.view_of())
+                assert c.surface.pixels.view_of().eq(other.surface.pixels.view_of())
+            }
+        }
+    }
+}
+
+test "fixed pitch strokes share the winding sweep across overlapping cells" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let cache = GlyphCache.new(move font,2097152)
+        for width in [14.0f64,6.5] {
+            let style = Stroke { width,join:.Round }
+            for label in ["OOOOOO","OOOOOE","OOOOOO","OOO OOO"," OO OO OO"] {
+                let a = Canvas.new(920,190,0x43718bac,false,.Browser)?
+                let b = Canvas.new(920,190,0x43718bac,false,.Browser)?
+                let path = cache.text_outline(label,40.125,127.5,125.0)?
+                let reference = a.record_text_stroke(path,0x184ccaff,style)
+                let actual = cache.record_line(mut b,label,40.125,127.5,125.0,0x184ccaff,style)?
+                assert actual.view_of().eq(reference.view_of())
+                assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+                assert cache.cells.positions.len() >= 6 && cache.cells.width == width
+            }
+        }
+    }
+}
+
+test "miter cells retain overlapping joins, style changes and clipped line coverage" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        // At 62.5 px this 1000-unit face has exactly representable advances.
+        font.kerning = false
+        let cache = GlyphCache.new(move font,2097152)
+        for limit in [10.0f64,1.0,10.0] {
+            let style = Stroke { width:10.0,join:.Miter,miter_limit:limit }
+            for text in ["AAAAAA","AAAAAA","Bediz Canvas 5","Bediz Canvas 7","AAOAWAV"] {
+                let x = if text == "AAOAWAV" { -7.125 } else { 32.125 }
+                let a = Canvas.new(810,160,0x43718bac,false,.Browser)?
+                let b = Canvas.new(810,160,0x43718bac,false,.Browser)?
+                let path = cache.text_outline(text,x,99.5,62.5)?
+                let expected = a.record_text_stroke(path,0xff4057ff,style)
+                let actual = cache.record_line(mut b,text,x,99.5,62.5,0xff4057ff,style)?
+                assert expected.view_of().eq(actual.view_of())
+                assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+                if text == "AAAAAA" { assert cache.cells.miter == limit && cache.cells.positions.len() == 6 }
+            }
+        }
+    }
+}
+
+test "miter shifts reuse only same-exponent origins and preserve the full grid" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?,2097152)
+        let style = Stroke { width:10.0 }
+        let layout = TextLayout { width:240.0,glyphs:[] }
+        for i in 0..6u64 {
+            let id = cache.font.glyph_id(if i%2 == 0 { 65u32 } else { 79u32 })?
+            layout.glyphs.push(PositionedGlyph { id,x:i.to_f64()*40.0,y:0.0 })
+        }
+        for x in [576.0f64,618.0,494.0,711.25,797.0] {
+            let a = Canvas.new(1180,170,0x33445566,false,.Browser)?
+            let b = Canvas.new(1180,170,0x33445566,false,.Browser)?
+            let path = layout_path(cache.font,layout,x,119.375,60.0)?
+            let expected = a.record_text_stroke(path,0xd82f12ff,style)
+            let actual = cache.record_line(mut b,"",x,119.375,60.0,0xd82f12ff,style,layout)?
+            assert expected.len() != 0 && expected.view_of().eq(actual.view_of())
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+            if x == 576.0 { assert cache.cells.positions.len() == 6 && cache.cells.entries.len() < 6 }
+        }
+        let a = Canvas.new(1150,285,0,false,.Browser)?
+        let b = Canvas.new(1150,285,0,false,.Browser)?
+        let path = layout_path(cache.font,layout,576.0,211.0,211.0)?
+        let expected = a.record_text_stroke(path,0xd82f12ff,style)
+        let actual = cache.record_line(mut b,"",576.0,211.0,211.0,0xd82f12ff,style,layout)?
+        assert expected.view_of().eq(actual.view_of()) && cache.cells.positions.len() == 6
+        assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+    }
+}
+
+test "proportional miter cells preserve fractional grid phases" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?,2097152)
+        let style = Stroke { width:8.0 }
+        let layout = TextLayout { width:245.0,glyphs:[] }
+        for i in 0..6u64 {
+            let id = cache.font.glyph_id(if i%2 == 0 { 65u32 } else { 79u32 })?
+            let origin = (i/2).to_f64()*81.375+(i%2).to_f64()*40.25
+            layout.glyphs.push(PositionedGlyph { id,x:origin,y:0.0 })
+        }
+        // The second origin changes phase by half a grid step. The third
+        // reuses the first phase, with no whole-pixel alignment required.
+        for x in [576.0f64,576.0+1.0/512.0,593.0+1.0/256.0,501.25] {
+            let a = Canvas.new(990,160,0x43718bac,false,.Browser)?
+            let b = Canvas.new(990,160,0x43718bac,false,.Browser)?
+            let path = layout_path(cache.font,layout,x,112.75,62.5)?
+            let expected = a.record_text_stroke(path,0xd82f12ff,style)
+            let actual = cache.record_line(mut b,"",x,112.75,62.5,0xd82f12ff,style,layout)?
+            assert expected.len() != 0 && expected.view_of().eq(actual.view_of())
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+            if x == 576.0 { assert cache.cells.pitch == 0.0 && cache.cells.positions.len() < 6 }
+        }
+    }
+}
+
+test "recorded miter strips preserve full-canvas mask coordinates and reject protruding ink" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?,2097152)
+        let style = Stroke { width:10.0 }
+        for text in ["OOOOOO","OOOOOO","Bediz Canvas 1","Bediz Canvas 2"] {
+            let a = Canvas.new(790,340,0,false,.Browser)?
+            let b = Canvas.new(790,100,0,false,.Browser)?
+            let path = cache.text_outline(text,32.125,204.75,60.0)?
+            let expected = a.record_text_stroke(path,0xff4057ff,style)
+            let actual = cache.record_line(mut b,text,32.125,204.75,60.0,0xff4057ff,style,TextLayout {},135,340)?
+            assert expected.len() > 0 && expected.view_of().eq(actual.view_of())
+            b.expand_text_rows(135,340)?
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        }
+        let short = Canvas.new(790,16,0,false,.Browser)?
+        let rejected = cache.record_line(mut short,"OOOOOO",32.125,204.75,60.0,0xff4057ff,style,TextLayout {},190,340)?
+        assert rejected.len() == 0 && blank_surface(short.surface.pixels.view_of())
+        let invalid = cache.record_line(mut short,"OOOOOO",32.125,204.75,60.0,0xff4057ff,style,TextLayout {},340,340)?
+        assert invalid.len() == 0 && blank_surface(short.surface.pixels.view_of())
+    }
+}
+
+test "fractional cell translations preserve caps, descenders and shared coverage" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        font.kerning = false
+        let cache = GlyphCache.new(move font,2097152)
+        let style = Stroke { width:10.0,join:.Round }
+        let reused = false
+        let traced = false
+        for label in ["óB8hpgÇMUğM8İ","8MgUóBpMÇğ8hİ","óB8hpgÇMUğM8İ","óBëhpgÇjUğM8İ"] {
+            let a = Canvas.new(820,160,0x362197bd,false,.Browser)?
+            let b = Canvas.new(820,160,0x362197bd,false,.Browser)?
+            let path = cache.text_outline(label,38.125,93.25,62.5)?
+            let expected = a.record_text_stroke(path,0xff4057ff,style)
+            let actual = cache.record_line(mut b,label,38.125,93.25,62.5,0xff4057ff,style)?
+            assert expected.len() > 0 && actual.view_of().eq(expected.view_of())
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+            for slot in cache.cells.positions { if slot.shift%UNIT_X != 0 { reused = true } }
+            if cache.cells.positions.len() == 13 {
+                let first = std.bytes.load_u32_be(expected,4).to_i64()*4
+                let last = std.bytes.load_u32_be(expected,12).to_i64()*4
+                let (begin,end) = cell_window(cache.cells,cache.cells.positions,first,last)
+                traced = end-begin >= (last-first)/2
+            }
+        }
+        assert reused && traced
+    }
+}
+
+test "joint text readback preserves the stroke mask, transparent margins and color rounding" {
+    provide { std.sys.Host } {
+        let font = Font.parse(test_font_bytes()?)?
+        let cache = GlyphCache.new(move font,2097152)
+        for bg in [0u32,0x1956ce73] {
+            for label in ["Jz8aÜVNgw9", "İğç2RŞYkO0", "OBhxÜaZV99"] {
+                let a = Canvas.new(740,160,bg,false,.Browser)?
+                let b = Canvas.new(740,160,bg,false,.Browser)?
+                let style = Stroke { width:7.25,join:.Round }
+                let path = cache.text_outline(label,27.25,108.5,60.0)?
+                let mask = a.record_text_stroke(path,0x2257caff,style)
+                cache.fill_text(mut a,label,27.25,108.5,60.0,0x9acf2d85)?
+                let (saved,actual) = cache.read_line(move b,label,27.25,108.5,60.0,0x2257caff,style,0x9acf2d85)?
+                assert saved.len() > 0 && saved.view_of().eq(mask.view_of())
+                assert actual.pixels.view_of().eq(a.into_readback_le().view_of())
+                let clean = Canvas.recycle_readback(740,160,move actual)?
+                assert blank_surface(clean.surface.pixels.view_of())
+            }
+        }
+    }
+}
+
+test "integer glyph translations leave pinned, fractionally positioned and clipped masks alone" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?,1048576)
+        let actual = Canvas.new(1152,112)?
+        let expected = Canvas.new(1152,112)?
+        for x in [9.0f64,45.0,508.0,826.0,1004.0,68.0,6.25,-8.0,31.0,1139.0,17.0] {
+            actual.clear_rect(0.0,0.0,1152.0,112.0)
+            expected.clear_rect(0.0,0.0,1152.0,112.0)
+            cache.fill_text(mut actual,"O",x,77.0,60.0,0xab1234db)?
+            expected.fill_text(cache.font,"O",x,77.0,60.0,0xab1234db)?
+            assert actual.surface.pixels.view_of().eq(expected.surface.pixels.view_of())
+            if x == 68.0 { assert cache.entries.len() == 1 }
+        }
+        let id = cache.font.glyph_id(79)?
+        let .Some(first) = lookup_mask(mut cache,mut actual,id,17.0,77.0,60.0,0)? else { assert false; return }
+        cache.entries.swap(first,0)
+        let second = lookup_mask(mut cache,mut actual,id,99.0,77.0,60.0,1)?
+        assert second.is_some() && cache.entries[0].x == 17.0
+    }
+}
+
+test "cell eviction retains every live position and current line reference" {
+    let cells = CellCache {}
+    for i in 0..512u64 {
+        cells.entries.push(CellStroke { id:i,x:i.to_f64(),box:[0.0,0.0,0.0,0.0],edges:[] })
+    }
+    for i in [3u64,5,129,130,480,511] {
+        let _ = position_cell(mut cells,CellSlot { source:i,shift:0,x:i.to_f64(),left:0.0,right:0.0 })
+    }
+    let line: Vec<CellSlot> = [cells.positions[0],cells.positions[2],cells.positions[0]]
+    trim_cells(mut cells,mut line)
+    assert cells.entries.len() == 384 && cells.positions.len() == 5
+    for pos in cells.positions { assert cells.entries[pos.source].id == pos.x.to_u64() }
+    for pos in line { assert cells.entries[pos.source].id == pos.x.to_u64() }
+}
+
+test "translated masks only rescan rows with ambiguous half-byte coverage" {
+    let c = Canvas.new(100,90)?
+    let a = Path.new()
+    a.rect(11.0,1.0,10.0,62.0)
+    a.rect(11.5,63.0,9.0,2.0)
+    let original = Mask { bytes:[] }
+    raster(mut c,a,.NonZero,Matrix {},.Glyph,mut original)
+    assert original.tie && original.tie_rows == (3u64 << 62)
+    let b = Path.new()
+    b.rect(41.0,1.0,10.0,62.0)
+    b.rect(41.5,63.0,9.0,2.0)
+    original.x0 += 30
+    original.x1 += 30
+    original.bytes[620] = 0
+    original.bytes[639] = 0
+    let expected = Mask { bytes:[] }
+    raster(mut c,b,.NonZero,Matrix {},.Glyph,mut expected)
+    let unused: Vec<u8> = []
+    raster_bands(mut c,b,.NonZero,Matrix {},.Glyph,mut original,false,mut unused,true)
+    assert original.bytes.view_of().eq(expected.bytes.view_of())
+    assert original.tie_rows == expected.tie_rows
+}
+
+test "glyph tiles share phases across placements and restore both paints from snapshots" {
+    provide { std.sys.Host } {
+        let first = GlyphCache.new(Font.parse(test_font_bytes()?)?,1048576)
+        let second = GlyphCache.new(Font.parse(test_font_bytes()?)?,1048576)
+        let a = Canvas.new(360,140,0,false,.Browser)?
+        let b = Canvas.new(360,140,0,false,.Browser)?
+        let id = first.font.glyph_id(79)?
+        let run = TextLayout { glyphs:[
+            PositionedGlyph { id,x:0.0,y:0.0 }, PositionedGlyph { id,x:40.1,y:0.0 },
+            PositionedGlyph { id,x:80.25,y:0.0 }, PositionedGlyph { id,x:120.0,y:0.0 }
+        ] }
+        for width in [9.0f64,0.0] {
+            assert first.draw_tiles(mut a,"",run,-3.0,90.0,60.0,0xec4080ac,width)?
+        }
+        assert first.tiles.entries.len() == 4
+        let saved = first.save_masks()
+        second.load_masks(b,saved)
+        assert second.tiles.entries.len() == 4 && !second.masks_changed()
+        for width in [9.0f64,0.0] {
+            assert second.draw_tiles(mut b,"",run,-3.0,90.0,60.0,0xec4080ac,width)?
+        }
+        assert !second.masks_changed() && a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        second.load_masks(b,saved.view_of()[0..saved.len()-1])
+        assert second.tiles.entries.len() < 4
+        saved[32] = 255
+        second.load_masks(b,saved)
+        assert second.tiles.entries.len() == 0
+    }
+}
+
+test "changing counters reuse matching tiles and preserve fresh coverage" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?,1048576)
+        let run = TextLayout {}
+        for label in ["Count 9","Count 10","Count 11","Count 10"] {
+            let fresh = GlyphCache.new(Font.parse(test_font_bytes()?)?,1048576)
+            let a = Canvas.new(360,104,0,false,.Browser)?
+            let b = Canvas.new(360,104,0,false,.Browser)?
+            assert cache.draw_tiles(mut a,label,run,3.25,78.0,60.0,0xff4057ff,10.0,0,0,.Some(0xffffffff))?
+            assert fresh.draw_tiles(mut b,label,run,3.25,78.0,60.0,0xff4057ff,10.0)?
+            assert fresh.draw_tiles(mut b,label,run,3.25,78.0,60.0,0xffffffff,0.0)?
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        }
+    }
+}
+
+test "paired glyph tiles preserve stroke then fill order for overlapping letters" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?,1048576)
+        cache.set_spacing(TextSpacing { letter:-14.0 })
+        let a = Canvas.new(260,96,0,false,.Browser)?
+        let b = Canvas.new(260,96,0,false,.Browser)?
+        let run = TextLayout {}
+        for x in [3.25f64,4.0] {
+            assert cache.draw_tiles(mut a,"AVAVA",run,x,104.0,60.0,0xec4080ac,9.0,32,160,.Some(0x2266ddbf))?
+            assert cache.draw_tiles(mut b,"AVAVA",run,x,104.0,60.0,0xec4080ac,9.0,32,160)?
+            assert cache.draw_tiles(mut b,"AVAVA",run,x,104.0,60.0,0x2266ddbf,0.0,32,160)?
+            assert a.surface.pixels.view_of().eq(b.surface.pixels.view_of())
+        }
+    }
+}
+
+test "cached face coverage follows Unicode scalars without allocating masks" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?, 1048576)
+        let values = cache.coverage("A🚀B")?
+        assert values.len() == 3 && values[0] == 1 && values[1] == 0 && values[2] == 1
+        assert cache.coverage("")?.len() == 0 && !cache.masks_changed()
+    }
+}
+
+test "text strip fallback preserves previous ink and rejects an outlying glyph atomically" {
+    provide { std.sys.Host } {
+        let cache = GlyphCache.new(Font.parse(test_font_bytes()?)?, 1048576)
+        let strip = Canvas.new(240,60,0,false,.Browser)?
+        let full = Canvas.new(240,200,0,false,.Browser)?
+        let id = cache.font.glyph_id(79)?
+        let plain = TextLayout { glyphs:[PositionedGlyph { id,x:0.0,y:0.0 }] }
+        let tall = TextLayout { glyphs:[
+            PositionedGlyph { id,x:50.0,y:0.0 }, PositionedGlyph { id,x:90.0,y:-55.0 }
+        ] }
+        assert cache.draw_tiles(mut strip,"",plain,15.0,110.0,32.0,0x3366bbab,4.0,70,200)?
+        assert cache.draw_tiles(mut full,"",plain,15.0,110.0,32.0,0x3366bbab,4.0)?
+        assert !cache.draw_tiles(mut strip,"",tall,15.0,110.0,32.0,0xee442299,0.0,70,200)?
+        strip.expand_text_rows(70,200)?
+        assert strip.surface.pixels.view_of().eq(full.surface.pixels.view_of())
+        assert cache.draw_tiles(mut strip,"",tall,15.0,110.0,32.0,0xee442299,0.0)?
+        assert cache.draw_tiles(mut full,"",tall,15.0,110.0,32.0,0xee442299,0.0)?
+        assert strip.surface.pixels.view_of().eq(full.surface.pixels.view_of())
+    }
+}

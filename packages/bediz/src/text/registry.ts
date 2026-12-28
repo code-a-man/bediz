@@ -88,16 +88,23 @@ export function add(name: string, entry: Entry) {
   revision++
 }
 
-function parse(data: Uint8Array) {
-  let face: Face | undefined
+function registrationBytes(data: Uint8Array) {
+  // Extracting a collection member already returns an owned snapshot.
+  // Avoid copying every other member into a temporary shared buffer.
+  if (Buffer.isBuffer(data) && isCollection(data)) return member(data, 0)
   // The registration snapshot is private and immutable. Sending it to
   // the encoder worker must not clone the entire font for every frame.
   const copy = Buffer.from(new SharedArrayBuffer(data.byteLength))
   copy.set(data)
-  const bytes = isCollection(copy) ? member(copy, 0) : copy
+  return isCollection(copy) ? member(copy, 0) : copy
+}
+
+function parse(data: Uint8Array) {
+  let face: Face | undefined
+  const bytes = registrationBytes(data)
   if (bytes) {
     const bitmap = bitmapMetrics(bytes)
-    face = readFace(bitmap ?? bytes)
+    face = readFace(bitmap ?? bytes, !bitmap)
     if (bitmap && face) face.source = bytes
     if (!face) {
       const empty = metricsOnly(bytes)

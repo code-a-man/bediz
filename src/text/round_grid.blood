@@ -1,0 +1,203 @@
+namespace bediz
+
+// Closed round strokes have two winding contours. Send their lines and
+// circular joins straight to the browser grid, without allocating a second
+// path and then walking its points and curves again.
+@inline(always)
+priv fn round_point(p: Point) -> Point {
+    Point { x: p.x.to_f32().to_f64(), y: p.y.to_f32().to_f64() }
+}
+
+@inline(always)
+priv fn round_tangent(v: Point, reverse: bool) -> Point {
+    if !reverse { return v }
+    // Subtracting identical coordinates produces positive zero in either
+    // direction. Retain its sign for atan2 at an axis-aligned join.
+    Point { x: 0.0-v.x, y: 0.0-v.y }
+}
+
+// A short monotone quadratic on the 1/256 grid has two samples.
+// Evaluate its midpoint in fixed point. As in grid_curve, the second
+// segment starts at the actual accumulated x of the first one.
+@overflow(wrap)
+priv fn short_join(mut edges: Vec<GridEdge>, from: Point, p: Point, to: Point) -> bool {
+    if (p.y-from.y)*(p.y-to.y) > 0.0 { return false }
+    let up = from.y > to.y
+    let a = if up { to } else { from }
+    let b = if up { from } else { to }
+    let ay = grid_floor(a.y*256.0)
+    let by = grid_floor(b.y*256.0)
+    let first = (ay+32) >> 6
+    let end = (by+32) >> 6
+    if by-ay >= 512 { return false }
+    if first == end { return true }
+    let ax = grid_floor(a.x*256.0)
+    let bx = grid_floor(b.x*256.0)
+    let px = grid_floor(p.x*256.0)
+    let py = grid_floor(p.y*256.0)
+    let ux = ((2*px-ax-bx) >> 2).abs()
+    let uy = ((2*py-ay-by) >> 2).abs()
+    if std.num.max(ux,uy)+std.num.min(ux,uy)/2 >= 240 { return false }
+    let mid = std.num.min(end,first+((2*py+by-3*ay+128) >> 8))
+    let stop = if mid == first { end } else { mid }
+    let x = ax*256
+    let u = if mid == first { bx*256 } else { (ax+2*px+bx)*64 }
+    let dx = (u-x) >> 10
+    let dy = (stop-first)*16
+    let slope = grid_ratio(dx,dy)
+    let winding = if up { -1i64 } else { 1i64 }
+    let chain = edges.len()+1
+    edges.push(GridEdge { x, top:first, end:stop, slope, rise:curve_rise(slope,dx,dy), winding, chain })
+    if stop < end {
+        edges.push(GridEdge { x:bx*256, top:stop, end, slope:0, rise:0, winding, chain, dy:(end-stop)*16 })
+    }
+    true
+}
+
+priv fn round_arc(mut edges: Vec<GridEdge>, mut box: [f64;4], clip: Rect, center: Point,
+                  a: Point, b: Point, r: f64, prev: Point, next: Point, cross: f64, dot: f64) -> bool {
+    // For a single quadrant the conic control is the intersection of
+    // the two tangents. Use it only when the error margin rounds to one
+    // f32 value and the conic needs no subdivision. Near a rounding
+    // boundary, use the same polar evaluation as the general stroker.
+    if dot > 0.000001 && dot <= 1.000001 {
+        let v = r/(1.0+dot)
+        let x = center.x+(prev.y+next.y)*v
+        let y = center.y-(prev.x+next.x)*v
+        let margin = 1.0e-9
+        if x > margin && y > margin && (x-margin).to_f32() == (x+margin).to_f32() &&
+            (y-margin).to_f32() == (y+margin).to_f32() {
+            let p = round_point(Point { x,y })
+            let dev = (a.x-2.0*p.x+b.x).abs()+(a.y-2.0*p.y+b.y).abs()
+            // cos(theta/2) >= (1+cos(theta))/2.
+            if dev*(1.0-dot) < 0.99*(3.0+dot) {
+                extend_box(mut box,p)
+                return short_join(mut edges,a,p,b) || grid_quad(mut edges,a,p,b,true,clip)
+            }
+        }
+    }
+    let start = (-prev.x).atan2(prev.y)
+    let sweep = cross.abs().atan2(dot)
+    let count = if sweep > std.f64.PI*0.5 { 2u64 } else { 1u64 }
+    let step = sweep/count.to_f64()
+    let w = (step*0.5).cos()
+    let from = a
+    for k in 0..count {
+        let angle = start+step*k.to_f64()
+        let p = round_point(polar(center,r/w,r/w,angle+step*0.5,0.0,1.0))
+        let to = if k+1 == count { b } else { round_point(polar(center,r,r,angle+step,0.0,1.0)) }
+        extend_box(mut box,p)
+        extend_box(mut box,to)
+        let dx = from.x-2.0*p.x+to.x
+        let dy = from.y-2.0*p.y+to.y
+        // The Manhattan distance bounds the conic error from above.
+        let depth = if (dx.abs()+dy.abs())*(1.0-w) < 0.99*(1.0+w) { 0u32 }
+            else { conic_depth(dx.hypot(dy),w) }
+        if !(depth == 0 && p.x >= 0.0 && p.y >= 0.0 && short_join(mut edges,from,p,to)) &&
+            !ellipse_quads(mut edges,from,p,to,w.to_f32(),depth,true,clip) { return false }
+        from = to
+    }
+    true
+}
+
+priv fn round_side(mut edges: Vec<GridEdge>, mut box: [f64;4], pts: [Point], tangents: [Point],
+                   r: f64, reverse: bool, clip: Rect) -> bool {
+    let n = pts.len()
+    let prev = round_tangent(tangents[n-1],reverse)
+    let last = pts[0]
+    // The closing line is the first grid edge. Find the last join that
+    // stroke_side would emit, ignoring redundant collinear vertices.
+    for j in 1..n {
+        let i = if reverse { j-1 } else { n-j }
+        let v = tangents[i]
+        let u = tangents[if i == 0 { n-1 } else { i-1 }]
+        if v.x*u.y != v.y*u.x || v.x*u.x+v.y*u.y < 0.0 {
+            last = round_point(offset(pts[i],normal(round_tangent(if reverse { u } else { v },reverse)),-r))
+            break
+        }
+        if j+1 == n { return false }
+    }
+    for j in 0..n {
+        let i = if reverse { n-1-j } else { j }
+        let p = pts[i]
+        let next = round_tangent(tangents[if reverse { if i == 0 { n-1 } else { i-1 } } else { i }],reverse)
+        let cross = prev.x*next.y-prev.y*next.x
+        let dot = prev.x*next.x+prev.y*next.y
+        if cross != 0.0 || dot < 0.0 || j == 0 {
+            if edges.len() >= 65536 { return false }
+            let a = round_point(offset(p,normal(prev),-r))
+            let b = round_point(offset(p,normal(next),-r))
+            extend_box(mut box,a)
+            extend_box(mut box,b)
+            grid_edge(mut edges,last,a)
+            if cross >= 0.0 {
+                if !round_arc(mut edges,mut box,clip,p,a,b,r,prev,next,cross,dot) { return false }
+            } else {
+                let pivot = round_point(p)
+                extend_box(mut box,pivot)
+                grid_edge(mut edges,a,pivot)
+                grid_edge(mut edges,pivot,b)
+            }
+            last = b
+        }
+        prev = next
+    }
+    true
+}
+
+priv fn round_grid(mut c: Canvas, path: Path, color: u32, width: f64) -> Vec<u8> {
+    let clip = c.state.clip
+    let r = width*0.5
+    if r < 0.01 || r > 512.0 || path.contours.len() < 2 { return [] }
+    let edges = Vec.with_capacity<GridEdge>(std.num.min(path.contours.len()*160,8192u64))
+    let box = [clip.right,clip.bottom,0.0f64,0.0f64]
+    if !round_geometry(mut edges,mut box,c,path,width) { return [] }
+    paint_round(mut c,mut edges,box,color)
+}
+
+priv fn round_geometry(mut edges: Vec<GridEdge>, mut box: [f64;4], c: Canvas, path: Path, width: f64) -> bool {
+    let pts: Vec<Point> = []
+    let tangents: Vec<Point> = []
+    round_geometry_into(mut edges,mut box,path,width,c.state.clip,flatness(c.state.matrix),mut pts,mut tangents)
+}
+
+priv fn round_geometry_into(mut edges: Vec<GridEdge>, mut box: [f64;4], path: Path, width: f64,
+                            clip: Rect, tol: f64, mut pts: Vec<Point>, mut tangents: Vec<Point>) -> bool {
+    let r = width*0.5
+    for part in path.contours {
+        if !part.closed || part.points.len() < 2 { return false }
+        pts.clear()
+        flatten(part,tol,mut pts,4096,true)
+        if pts.len() > 4096 { return false }
+        let n = 0u64
+        for i in 0..pts.len() {
+            let p = pts[i]
+            if !(p.x >= r && p.x <= clip.right-r && p.y >= r && p.y <= clip.bottom-r &&
+                 p.x+r <= 32766.0 && p.y+r <= 32766.0) { return false }
+            if n == 0 || !same(p,pts[n-1]) { pts[n] = p; n += 1 }
+        }
+        if n > 1 && same(pts[0],pts[n-1]) { n -= 1 }
+        if n < 3 { return false }
+        pts.truncate(n)
+        tangents.clear()
+        for i in 0..n {
+            let (v,len) = tangent_length(pts[i],pts[if i+1 == n { 0u64 } else { i+1 }])
+            if !(len > 1.0e-12) { return false }
+            tangents.push(v)
+        }
+        for reverse in [false,true] {
+            if !round_side(mut edges,mut box,pts.view_of(),tangents.view_of(),r,reverse,clip) { return false }
+        }
+    }
+    if box[0] < 0.0 || box[1] < 0.0 || box[2] > clip.right || box[3] > clip.bottom { return false }
+    true
+}
+
+priv fn paint_round(mut c: Canvas, mut edges: Vec<GridEdge>, box: [f64;4], color: u32) -> Vec<u8> {
+    let clip = c.state.clip
+    let shape = GridBounds { left: box[0], top: box[1], right: box[2], bottom: box[3], convex:false, diagonal:true }
+    let mask = Mask { bytes: [] }
+    if !paint_grid(mut c.surface,mut edges,shape,color,.NonZero,true,mut mask,clip,true,true) ||
+        !mask.grid_blend || mask.bytes.len() == 0 { return [] }
+    stroke_bytes(mut c,mask,color)
+}

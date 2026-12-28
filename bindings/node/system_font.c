@@ -3,6 +3,10 @@
 // finishes. No user buffers or graphics contexts survive that operation.
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #ifdef __APPLE__
 #include <CoreText/CoreText.h>
@@ -14,18 +18,45 @@ typedef struct {
     CGGlyph glyphs[];
 } SystemRun;
 
+// A single immutable face can serve successive lines across Node workers.
+// Keep the owned bytes as the key. The caller's address may be reused.
+static pthread_mutex_t face_lock = PTHREAD_MUTEX_INITIALIZER;
+static CFDataRef last_data;
+static CTFontRef last_font;
+
+static void replace_face(CFDataRef data, CTFontRef font) {
+    pthread_mutex_lock(&face_lock);
+    CFDataRef old_data = last_data;
+    CTFontRef old_font = last_font;
+    last_data = data;
+    last_font = font;
+    pthread_mutex_unlock(&face_lock);
+    if (old_font) { CFRelease(old_font); CFRelease(old_data); }
+}
+
 CTFontRef bediz_open_face(const uint8_t *data, size_t len, double size,
                            const double *axes, size_t count) {
+    int cache = !count && len <= 1024 * 1024;
+    if (cache) {
+        CTFontRef hit = NULL;
+        pthread_mutex_lock(&face_lock);
+        if (last_font && CTFontGetSize(last_font) == size && (size_t)CFDataGetLength(last_data) == len &&
+            !memcmp(CFDataGetBytePtr(last_data), data, len))
+            hit = CFRetain(last_font);
+        pthread_mutex_unlock(&face_lock);
+        if (hit) return hit;
+    }
     CFDataRef bytes = CFDataCreate(NULL, data, len);
     if (!bytes) return NULL;
     CGDataProviderRef provider = CGDataProviderCreateWithCFData(bytes);
-    CFRelease(bytes);
-    if (!provider) return NULL;
+    if (!provider) { CFRelease(bytes); return NULL; }
     CGFontRef face = CGFontCreateWithDataProvider(provider);
     CGDataProviderRelease(provider);
-    if (!face) return NULL;
+    if (!face) { CFRelease(bytes); return NULL; }
     CTFontRef font = CTFontCreateWithGraphicsFont(face, size, NULL, NULL);
     CGFontRelease(face);
+    if (cache && font) replace_face(bytes, CFRetain(font));
+    else CFRelease(bytes);
     if (!font || !count) return font;
 
     CFMutableDictionaryRef vars = CFDictionaryCreateMutable(NULL, 0,
@@ -139,14 +170,12 @@ int bediz_system_mask(void *run, const double *origins, uint32_t flags,
 // A shared module can serve several Node environments. Publish immutable
 // registration snapshots without retaining JS references between isolates.
 #include <stdatomic.h>
-#include <string.h>
 #ifdef _WIN32
 #include <windows.h>
 static SRWLOCK font_lock = SRWLOCK_INIT;
 #define FONT_LOCK() AcquireSRWLockExclusive(&font_lock)
 #define FONT_UNLOCK() ReleaseSRWLockExclusive(&font_lock)
 #else
-#include <pthread.h>
 static pthread_mutex_t font_lock = PTHREAD_MUTEX_INITIALIZER;
 #define FONT_LOCK() pthread_mutex_lock(&font_lock)
 #define FONT_UNLOCK() pthread_mutex_unlock(&font_lock)
@@ -157,6 +186,12 @@ static uint32_t environments;
 static size_t font_length;
 static void *font_snapshot;
 
+void bediz_system_clear_font_cache(void) {
+#ifdef __APPLE__
+    replace_face(NULL, NULL);
+#endif
+}
+
 void bediz_system_font_env(int attach) {
     FONT_LOCK();
     if (attach) environments++;
@@ -165,6 +200,7 @@ void bediz_system_font_env(int attach) {
         font_snapshot = NULL;
         font_length = 0;
         font_version = 0;
+        bediz_system_clear_font_cache();
     }
     FONT_UNLOCK();
 }

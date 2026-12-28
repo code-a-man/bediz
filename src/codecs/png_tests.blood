@@ -185,6 +185,30 @@ test "PNG adaptive filtering agrees with scalar residuals across flat spans and 
     }
 }
 
+test "adaptive PNG gives unfiltered bytes priority on a nonzero tie" {
+    let row = [0u8;136]
+    let above = [0u8;136]
+    let out = [99u8;133]
+    row[135] = 41
+    for hint in 0..5u8 {
+        assert adaptive_row(row,above,248,hint,mut out) == 0
+        assert out[0] == 0
+        for i in 0..132u64 { assert out[i+1] == row[i+4] }
+    }
+}
+
+test "packed PNG alpha checks include every lane and the scalar tail" {
+    let row = [255u8;260]
+    for i in 0..65u64 {
+        let at = i*4
+        row[at+3] = 0
+        assert !normalize_png_row(mut row,true,.Canvas)
+        assert normalize_png_row(mut row,false,.Canvas)
+        assert std.bytes.load_u32_be(row,at) == 0
+        for j in 0..4u64 { row[at+j] = 255 }
+    }
+}
+
 test "opaque block PNG matches canvas output with odd strides and rejects translucent tails" {
     let enc = PngEncoder.new()
     for w in [1u32, 7, 8, 9, 35, 130] {
@@ -237,6 +261,20 @@ test "packed RGBA PNG preserves canvas rounding for transparent blocks and tails
             let .Some(bytes) = png else { fail InvalidStop {} }
             let regular = enc.encode(c,settings)
             assert bytes.view_of().eq(regular.view_of())
+        }
+    }
+}
+
+test "PNG opaque scanlines check all lanes and trailing pixels" {
+    let pixels = [0x172439ffu32;83]
+    for rounding in [RgbaTarget.Canvas, RgbaTarget.Png] {
+        assert png_row_target(pixels,rounding) is .Stored
+        for i in 0..83u64 {
+            pixels[i] = 0x142335fe
+            let target = png_row_target(pixels,rounding)
+            assert !(target is .Stored)
+            assert png_row_target(pixels,.Stored) is .Stored
+            pixels[i] = 0x172439ff
         }
     }
 }

@@ -15,10 +15,11 @@ priv fn band_value(data: [u8], at: u64) -> f64 {
 // Integrate each boundary independently. For a slope contained in one
 // column its mean x is exact. Wider slopes contribute the difference of
 // the cumulative triangular areas at successive column boundaries.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn band_edge(mut row: [f64], a: f64, b: f64, dy: f64, right: bool) {
-    let x = a.to_u64()
-    let end = b.ceil().to_u64()
+    let x = grid_floor(a).to_u64()
+    let end = (-grid_floor(-b)).to_u64()
     if end <= x { return }
     if end == x+1 {
         let middle = (a+b)*0.5-x.to_f64()
@@ -40,13 +41,14 @@ priv fn band_edge(mut row: [f64], a: f64, b: f64, dy: f64, right: bool) {
 }
 
 @inline
+@overflow(wrap)
 priv fn glyph_band(mut row: [f64], l: Hit, r: Hit, dy: f64) {
     let a = std.num.min(l.top,l.bottom)
     let b = std.num.max(l.top,l.bottom)
     let c = std.num.min(r.top,r.bottom)
     let d = std.num.max(r.top,r.bottom)
-    let start = b.ceil().to_u64()
-    let end = c.to_u64()
+    let start = (-grid_floor(-b)).to_u64()
+    let end = grid_floor(c).to_u64()
     if start <= end {
         band_edge(mut row,a,b,dy,false)
         for i in start..end { row[i] += dy }

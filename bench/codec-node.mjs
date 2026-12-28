@@ -1,4 +1,5 @@
 // End-to-end putImageData + encodeSync. Decode only after the timed processes exit.
+import { unique } from './unique.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -55,20 +56,32 @@ async function decode(api,bytes) {
 if(process.argv[2]==='--run') {
   const api=await import(engines[process.argv[3]])
   const {format,options}=cases[process.argv[4]]
-  const input=new api.ImageData(pixels,width,height)
+  // Scroll the source vertically. The last frame aligns with the quality reference.
+  const inputs=Array.from({length:warmup+frames},(_,i)=>{
+    const split=(frames+warmup-1-i)*13*width*4
+    const data=new Uint8ClampedArray(pixels.length)
+    data.set(pixels.subarray(split))
+    data.set(pixels.subarray(0,split),pixels.length-split)
+    return new api.ImageData(data,width,height)
+  })
+  const outputs=[]
   let start,cpu,bytes
   for(let i=-warmup;i<frames;i++) {
     if(i===0) { cpu=process.cpuUsage(); start=performance.now() }
     const c=api.createCanvas(width,height)
-    c.getContext('2d').putImageData(input,0,0)
-    if(i===-warmup) assert(c.data().equals(reference))
+    c.getContext('2d').putImageData(inputs[i+warmup],0,0)
     bytes=c.encodeSync(format,options)
+    if(i>=0) outputs.push(bytes)
   }
   const fps=frames*1000/(performance.now()-start)
   const {user,system}=process.cpuUsage(cpu)
   const {maxRSS}=process.resourceUsage()
+  unique(outputs,frames)
+  const check=api.createCanvas(width,height)
+  check.getContext('2d').putImageData(inputs.at(-1),0,0)
+  assert(check.data().equals(reference))
   console.log(JSON.stringify({fps,cpu:(user+system)/1e6,rss:maxRSS/1024,
-    bytes:bytes.length,output:bytes.toString('base64')}))
+    bytes:outputs.reduce((n,p)=>n+p.length,0)/frames,output:bytes.toString('base64')}))
 } else {
   const results={}, summary={}, quality={}, encoded={}
   const order=Object.keys(engines)

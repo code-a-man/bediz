@@ -1,0 +1,160 @@
+namespace bediz
+
+// A single unmarked word needs only visual order and nominal advances if
+// no other enabled substitution or positioning lookup applies to it.
+priv fn simple_rtl_table(f: Font, text: str, script: u64, positioning: bool,
+                         mut plain: Vec<u64>, mut forms: Vec<u64>) -> bool fails { FontError } {
+    let table = if positioning { f.gpos } else { f.gsub }
+    let b = f.bytes.view_of()[table.start..table.end]
+    if b.len() == 0 || dword(b,0)? != 0x00010000 { return false }
+    let scripts = word(b,4)?
+    let features = word(b,6)?
+    let list = word(b,8)?
+    let lang = 0u64
+    for i in 0..word(b,scripts)? {
+        let rec = scripts+2+6*i
+        if dword(b,rec)? != script { continue }
+        let at = scripts+word(b,rec+4)?
+        if word(b,at)? == 0 { return false }
+        lang = at+word(b,at)?
+        break
+    }
+    if lang == 0 || word(b,lang+2)? != 65535 || word(b,lang+4)? > 32 { return false }
+    let work = GsubWork {}
+    let joins = 0u64
+    let optional: Vec<u64> = []
+    for i in 0..word(b,lang+4)? {
+        let index = word(b,lang+6+i*2)?
+        if index >= word(b,features)? { return false }
+        let rec = features+2+index*6
+        let tag = dword(b,rec)?
+        // Optional alternates and historical ligatures are off by default.
+        if !positioning && (tag == 0x61616c74 || tag == 0x73616c74 || tag == 0x686c6967) { continue }
+        let feature = features+word(b,rec+4)?
+        let count = word(b,feature+2)?
+        if count > 16 { return false }
+        let join = if tag == 0x696e6974 { 1u64 } else if tag == 0x6d656469 { 2u64 } else if tag == 0x66696e61 { 4u64 } else { 0u64 }
+        if !positioning && join != 0 {
+            // joining_run uses the first matching feature. Verify that the
+            // script's default language selects exactly those single forms.
+            if script != 0x61726162 || count != 1 || (joins&join) != 0 { return false }
+            let at = lookup_offset(b,list,word(b,feature+4)?)?
+            let active = feature_lookups(b,tag)?
+            if active.len() != 1 || active[0] != at || word(b,at)? != 1 { return false }
+            if (word(b,at+2)?&0xfff6) != 0 { return false }
+            // joining_run infers joining type from coverage. Incomplete
+            // tables must not make a dual-joining letter break a word.
+            let slot = 0u64
+            for cp in text.chars() {
+                let dual = cp == 0x626 || cp == 0x628 || (cp >= 0x62a && cp <= 0x62e) ||
+                    (cp >= 0x633 && cp <= 0x63a) || (cp >= 0x641 && cp <= 0x647) || cp >= 0x649
+                let expected = if join == 4 { cp != 0x621 } else { dual }
+                let id = required_glyph(b,active.view_of(),plain[slot],f.glyphs)?
+                if id == 0 || (id != plain[slot]) != expected { return false }
+                slot += 1
+            }
+            joins |= join
+            continue
+        }
+        let compose = !positioning && tag == 0x63636d70
+        for j in 0..count {
+            let at = lookup_offset(b,list,word(b,feature+4+2*j)?)?
+            // Only right-to-left and ignore-marks flags are safe here.
+            if (word(b,at+2)?&0xfff6) != 0 { return false }
+            let kind = word(b,at)?
+            if positioning {
+                // A mark attachment cannot apply unless its mark is present.
+                if kind < 4 || kind > 6 {
+                    if tag != 0x6b65726e || kind != 2 { return false }
+                }
+            } else if !(compose && kind == 6) && !(kind == 4 && (compose || tag == 0x726c6967 || tag == 0x6c696761)) { return false }
+            let n = word(b,at+4)?
+            if n > 32 { return false }
+            for k in 0..n {
+                let sub = at+word(b,at+6+2*k)?
+                if !positioning && kind == 4 {
+                    if word(b,sub)? != 1 { return false }
+                    if tag == 0x6c696761 {
+                        // Optional ligatures see the result of required substitutions,
+                        // regardless of their order in the language's feature list.
+                        optional.push(sub)
+                    } else if compose {
+                        for m in 0..plain.len() {
+                            if ligature_at(b,sub,f.glyphs,mut plain,m,mut work)? { return false }
+                        }
+                    } else {
+                        // Apply a required Arabic ligature in logical order. Compact
+                        // consumed slots before the next lookup and GPOS coverage.
+                        let kept = 0u64
+                        for m in 0..forms.len() {
+                            if forms[m] == std.u64.MAX { continue }
+                            if ligature_at(b,sub,f.glyphs,mut forms,m,mut work)? {
+                                if script != 0x61726162 || n != 1 || forms[m] == 0 { return false }
+                            }
+                            if kept != m { forms[kept] = forms[m] }
+                            kept += 1
+                        }
+                        if kept < forms.len() { forms.truncate(kept) }
+                    }
+                } else {
+                    if word(b,sub)? > 2 { return false }
+                    let coverage = sub+word(b,sub+2)?
+                    let ids = if compose { plain.view_of() } else { forms.view_of() }
+                    for id in ids {
+                        if range_value(b,coverage,id,true)? != std.u64.MAX { return false }
+                    }
+                }
+            }
+        }
+    }
+    for sub in optional {
+        for m in 0..forms.len() {
+            if ligature_at(b,sub,f.glyphs,mut forms,m,mut work)? { return false }
+        }
+    }
+    positioning || script != 0x61726162 || joins == 7
+}
+
+pub fn GlyphCache.plain_rtl_layout(cache: GlyphCache, text: str, size: f64) -> TextLayout fails { FontError } {
+    plain_rtl_layout(cache.font,text,size)?
+}
+
+priv fn plain_rtl_layout(f: Font, text: str, size: f64) -> TextLayout fails { FontError } {
+    // Power-of-two units and integral 1/64 px sizes preserve exact origins.
+    if text.len() == 0 || text.len() > 256 || (f.units&(f.units-1)) != 0 ||
+        size*64.0 != (size*64.0).floor() || f.fvar.end != 0 || f.instance.end != 0 ||
+        f.cff.table.end != 0 || f.features.len() != 0 { return TextLayout {} }
+    let plain = Vec.with_capacity<u64>(text.len()/2)
+    let script = 0u64
+    for code in text.chars() {
+        let tag = if code >= 0x5d0 && code <= 0x5ea { 0x68656272u64 }
+            else if (code >= 0x621 && code <= 0x63a) || (code >= 0x641 && code <= 0x64a) { 0x61726162u64 }
+            else { return TextLayout {} }
+        if script != 0 && script != tag { return TextLayout {} }
+        script = tag
+        let id = f.glyph_id(code)?
+        if id == 0 { return TextLayout {} }
+        plain.push(id)
+    }
+    let data = f.bytes.view_of()
+    for i in 0..word(data,4)? {
+        let tag = dword(data,12+16*i)?
+        if tag == 0x6d6f7278 || tag == 0x6d6f7274 || tag == 0x6b657278 || tag == 0x7472616b { return TextLayout {} }
+    }
+    let forms = plain.clone()
+    if script == 0x61726162 {
+        let joined = joining_run(f,text)?
+        if joined.len() != plain.len() { return TextLayout {} }
+        for i in 0..plain.len() { forms[i] = joined[plain.len()-1-i] }
+    }
+    if !simple_rtl_table(f,text,script,false,mut plain,mut forms)? ||
+        !simple_rtl_table(f,text,script,true,mut plain,mut forms)? { return TextLayout {} }
+    let layout = TextLayout { glyphs: Vec.with_capacity<PositionedGlyph>(forms.len()) }
+    let scale = size/f.units.to_f64()
+    for i in 0..forms.len() {
+        let id = forms[forms.len()-1-i]
+        layout.glyphs.push(PositionedGlyph { id, x: layout.width, y: 0.0 })
+        layout.width += advance(f,id)*scale
+    }
+    move layout
+}

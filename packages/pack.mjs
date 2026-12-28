@@ -78,6 +78,7 @@ function packNative(target) {
   for (const name of ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt']) {
     copy(dir, toolchain, name, `vendor/blood/${name}`)
   }
+  if (target.startsWith('linux-')) copy(dir, source, 'vendor/harfbuzz.LICENSE')
   if (local) return
 
   const { version, license, engines, repository, homepage, bugs, publishConfig } = manifest

@@ -42,7 +42,7 @@ priv fn offset_side(mut pieces: Vec<ParallelSegment>, part: Contour, style: Stro
     let initial = previous
     for i in 1..count {
         let a = part.points[i-1]
-        let d = part.points[i%n]
+        let d = part.points[if i == n { 0u64 } else { i }]
         let start = pieces.len()
         if start >= 65536 { return false }
         let from = previous
@@ -87,10 +87,12 @@ priv fn offset_side(mut pieces: Vec<ParallelSegment>, part: Contour, style: Stro
     !part.closed || connect_offset(mut pieces,part.points[0],previous,initial,0,radius,style)
 }
 
-priv fn parallel_outline(mut out: Path, part: Contour, style: Stroke, tolerance: f64, mut budget: u64) -> bool {
+priv fn parallel_outline(mut out: Path, part: Contour, style: Stroke, tolerance: f64, mut budget: u64,
+                         mut outer: Vec<ParallelSegment>, mut inner: Vec<ParallelSegment>) -> bool {
     if part.curves.len() == 0 || style.cap != .Butt || style.join == .Round { return false }
-    let outer: Vec<ParallelSegment> = []
-    let inner: Vec<ParallelSegment> = []
+    // Keep the two offset buffers across contours, including failed fits.
+    outer.clear()
+    inner.clear()
     let r = style.width*0.5
     if !offset_side(mut outer,part,style,r,tolerance) || !offset_side(mut inner,part,style,-r,tolerance) { return false }
     let count = 3*(outer.len()+inner.len())+2
@@ -117,7 +119,7 @@ priv fn parallel_outline(mut out: Path, part: Contour, style: Stroke, tolerance:
     for i in 0..inner.len() {
         let p = inner[inner.len()-1-i]
         if i > 0 || (part.closed && !miter_end) {
-            let next = inner[(inner.len()-i)%inner.len()]
+            let next = inner[if i == 0 { 0u64 } else { inner.len()-i }]
             if next.pivot is .Some(v) { out.line_to(v.x,v.y) }
             if !same(next.a,p.b) { out.line_to(p.b.x,p.b.y) }
         }

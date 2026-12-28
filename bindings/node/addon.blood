@@ -25,6 +25,7 @@ extern service Node {
     @c_symbol("bediz_render") fn render() -> std.ffi.CFn<fn(Handle, Handle) -> Option<Handle>>
     @c_symbol("bediz_system_font_store") fn font_store() -> std.ffi.CFn<fn(Handle, Handle) -> Option<Handle>>
     fn font_env(attach: i32) = "bediz_system_font_env"
+    fn clear_font_cache() = "bediz_system_clear_font_cache"
     fn font_version() -> u32 = "bediz_system_font_version"
     fn font_read(version: u32, ptr: u64, cap: u64) -> u64 = "bediz_system_font_read"
     fn font_write(version: u32, ptr: u64, len: u64) -> u32 = "bediz_system_font_write"
@@ -38,9 +39,11 @@ extern service Node {
     fn set_element(env: Handle, array: Handle, index: u32, value: Handle) -> i32 = "napi_set_element"
     fn is_buffer(env: Handle, value: Handle, mut out: u8) -> i32 = "napi_is_buffer"
     fn info(env: Handle, value: Handle, mut ptr: u64, mut len: u64) -> i32 = "napi_get_buffer_info"
+    fn equal(env: Handle, a: Handle, b: Handle, mut result: u8) -> i32 = "napi_strict_equals"
     fn copy(@ptr mut dst: [u8], ptr: u64, len: u64) -> u64 = "memcpy"
     fn write_bytes(ptr: u64, @ptr src: [u8], len: u64) -> u64 = "memmove"
     fn buffer(env: Handle, len: u64, @ptr bytes: [u8], copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
+    fn write_words(ptr: u64, @ptr src: [u32], len: u64) -> u64 = "memcpy"
     fn pixel_buffer(env: Handle, len: u64, @ptr bytes: [u32], copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
     fn codec_buffer(env: Handle, len: u64, addr: u64, copy: Option<Handle>, mut result: u64) -> i32 = "napi_create_buffer_copy"
     fn platform_layout(@ptr data: [u8], len: u64, @ptr text: [u8], bytes: u64, size: f64, flags: i32, @ptr mut glyphs: [f64], cap: u64) -> u64 = "bediz_platform_layout"
@@ -48,8 +51,12 @@ extern service Node {
     fn system_shape(@ptr data: [u8], len: u64, @ptr axes: [u8], count: u64, @ptr text: [u8], bytes: u64, size: f64, flags: u32, @ptr mut glyphs: [f64], cap: u64) -> u64 = "bediz_system_shape"
     fn system_mask(run: u64, @ptr origins: [f64], flags: u32, @ptr mut pixels: [u32], w: u32, h: u32) -> i32 = "bediz_system_mask"
     fn system_free(run: u64) = "bediz_system_free"
+    fn cbdt_batch(data: u64, len: u64, @ptr text: [u8], @ptr ends: [u32], count: u32, w: u32, h: u32, dst: u64) -> i32 = "bediz_system_cbdt_batch"
+    fn emoji_batch(@ptr text: [u8], @ptr ends: [u32], count: u32, side: u32, @ptr mut dst: [u8]) -> i32 = "bediz_system_emoji_batch"
+    fn draw_strike(@ptr rgba: [u8], pixels: u32, @ptr mut dst: [u8], side: u32) -> i32 = "bediz_system_draw_strike"
     fn emoji(data: u64, len: u64, @ptr text: [u8], bytes: u64, side: u32, @ptr mut dst: [u8], cap: u64) -> u64 = "bediz_emoji"
     fn avif_encode(@ptr data: [u32], w: u32, h: u32, quality: u32, alpha: u32, speed: u32, threads: u32, chroma: u32, p3: u32, mut size: u64) -> u64 = "bediz_avif_encode"
+    fn avif_encode_rgba(data: u64, w: u32, h: u32, quality: u32, alpha: u32, speed: u32, threads: u32, chroma: u32, p3: u32, mut size: u64) -> u64 = "bediz_avif_encode"
     fn avif_decode(data: [u8], mut w: u32, mut h: u32, mut p3: u32) -> u64 = "bediz_avif_decode"
     fn avif_free(addr: u64) = "avifFree"
     fn type_error(env: Handle, code: Option<Handle>, message: std.ffi.CStr) -> i32 = "napi_throw_type_error"
@@ -62,7 +69,7 @@ priv struct Invalid {}
 priv struct Inputs { env: Handle, resources: Handle, encoder: u64 = 0, base: u32 = 0, snapshot: u64 = 0 }
 
 // Copy immediately, with no JS entry between checking the pointer and
-// reading it. Async work only sees pinned copies made by snapshot_png.
+// reading it. Async work only sees private copies made by snapshot_png.
 priv fn buffer_info(env: Handle, value: Handle, limit: u64 = 134217728) -> (u64,u64) needs { Node } fails { Invalid } {
     let yes = 0u8
     let addr = 0u64
@@ -125,6 +132,10 @@ priv struct Encoders {
     png: bediz.PngEncoder
     streams: Map<u64,bediz.ImageStream>
     spare: u64 = 0
+    rgba_source: Vec<u8> = []
+    read_face: u64 = 0
+    read_fonts: Vec<bediz.GlyphCache> = []
+    read_pixels: bediz.Readback = bediz.Readback.new()
 }
 
 @c_fn("bediz_drop_encoder")

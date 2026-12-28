@@ -217,6 +217,9 @@ test "TrueType collection extracts shared table offsets into an independent face
         let font = Font.parse(collection_face(data.view_of(),1)?)?
         assert font.measure_text("M",100.0)? == 88.2
         assert (try collection_face(data.view_of(),2)).is_err()
+        // Reject an oversized table even when its directory is complete.
+        std.bytes.store_u32_be_slice(mut data,44,0xffffffff)
+        assert (try collection_face(data.view_of(),0)).is_err()
         data.truncate(80)
         assert (try collection_face(data.view_of(),0)).is_err()
     }

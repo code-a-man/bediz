@@ -43,6 +43,7 @@ if (local) {
 assert.deepEqual(platform.os, [process.platform])
 assert.deepEqual(platform.cpu, [process.arch])
 if (process.platform === 'linux') {
+  assert.ok(readFileSync(join(native, 'vendor/harfbuzz.LICENSE'), 'utf8').includes('HarfBuzz'))
   assert.deepEqual(platform.libc, [process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl'])
 }
 assert.equal(manifest.license, 'MPL-2.0')

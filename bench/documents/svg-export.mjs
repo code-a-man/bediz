@@ -1,5 +1,6 @@
 // Measure only SVG production. Decode both documents with the same independent
 // reader outside timing, and compare them to the direct Canvas raster.
+import { unique } from '../unique.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -29,7 +30,7 @@ async function setup(engine) {
     bar.addColorStop(0,'#f56336')
     bar.addColorStop(1,'#ffdb83')
     x.fillStyle = bar
-    x.fillRect(14,116,177+i%95,8)
+    x.fillRect(14,116+Math.floor(i/240),45+i*97%240,8)
     x.save()
     x.translate(i%7,0)
     if (name === 'images') {
@@ -124,10 +125,12 @@ if (process.argv[2]) {
   for (const [name,n] of Object.entries(counts)) {
     for (let i=0;i<30;i++) draw(name,i)
     const cpu=process.cpuUsage(), start=process.hrtime.bigint()
-    let bytes=0
-    for (let i=0;i<n;i++) bytes+=draw(name,i).length
+    const outputs=[]
+    for (let i=0;i<n;i++) outputs.push(draw(name,i+30))
     const ns=Number(process.hrtime.bigint()-start)
     const {user,system}=process.cpuUsage(cpu)
+    unique(outputs,n)
+    const bytes=outputs.reduce((sum,p)=>sum+p.length,0)
     result[name]={fps:Math.round(n*1e9/ns),cpuUs:(user+system)/n,bytes:Math.round(bytes/n),rss:process.resourceUsage().maxRSS/1024}
   }
   console.log(JSON.stringify(result))

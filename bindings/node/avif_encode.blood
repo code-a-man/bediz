@@ -49,6 +49,30 @@ pub fn avif_planes(rgba: [u8], mut y: [u8], mut u: [u8], mut v: [u8], mut alpha:
         return avif_subsample(rgba,mut y,mut u,mut v,mut alpha,w,layout == 2)
     }
     if layout != 3 && (u.len() != n || v.len() != n) { return 0 }
+    // Lossless 4:4:4 stores G, B, R and alpha as separate byte planes.
+    // Shuffle four RGBA pixels into four contiguous channel words.
+    if layout == 4 {
+        let order = std.simd.u8x16.from_array([1,5,9,13, 2,6,10,14, 0,4,8,12, 3,7,11,15])
+        let bytes = [0u8;16]
+        let i = 0u64
+        while i+4 <= n {
+            let channels = std.simd.u8x16.swizzle(std.simd.u8x16.load(rgba,i*4),order)
+            std.simd.u8x16.store(channels,mut bytes,0)
+            std.bytes.store_u32_le_slice(mut y,i,std.bytes.load_u32_le(bytes,0))
+            std.bytes.store_u32_le_slice(mut u,i,std.bytes.load_u32_le(bytes,4))
+            std.bytes.store_u32_le_slice(mut v,i,std.bytes.load_u32_le(bytes,8))
+            std.bytes.store_u32_le_slice(mut alpha,i,std.bytes.load_u32_le(bytes,12))
+            i += 4
+        }
+        while i < n {
+            y[i] = rgba[i*4+1]
+            u[i] = rgba[i*4+2]
+            v[i] = rgba[i*4]
+            alpha[i] = rgba[i*4+3]
+            i += 1
+        }
+        return 1
+    }
     let i = 0u64
     while i < n {
         // Overlap the final vector. A one-to-three-pixel image uses a
@@ -56,18 +80,11 @@ pub fn avif_planes(rgba: [u8], mut y: [u8], mut u: [u8], mut v: [u8], mut alpha:
         let at = if n < 4 { i } else { std.num.min(i,n-4) }
         let pixels = if n < 4 { std.simd.u32x4.splat(std.bytes.load_u32_le(rgba,at*4)) }
                      else { std.simd.u32x4.load(rgba,at*4) }
-        if layout == 4 {
-            let mask = std.simd.u32x4.splat(255)
-            avif_put(mut y,at,(pixels >> std.simd.u32x4.splat(8)) & mask)
-            avif_put(mut u,at,(pixels >> std.simd.u32x4.splat(16)) & mask)
-            avif_put(mut v,at,pixels & mask)
-        } else {
-            let (luma,cb,cr) = avif_601(pixels)
-            avif_put(mut y,at,luma)
-            if layout != 3 {
-                avif_put(mut u,at,avif_chroma(cb))
-                avif_put(mut v,at,avif_chroma(cr))
-            }
+        let (luma,cb,cr) = avif_601(pixels)
+        avif_put(mut y,at,luma)
+        if layout != 3 {
+            avif_put(mut u,at,avif_chroma(cb))
+            avif_put(mut v,at,avif_chroma(cr))
         }
         avif_put(mut alpha,at,pixels >> std.simd.u32x4.splat(24))
         i += if n < 4 { 1u64 } else { 4u64 }

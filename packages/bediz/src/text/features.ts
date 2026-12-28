@@ -39,7 +39,7 @@ export type TextSettings = {
   fontVariantNumeric: string
   fontVariantLigatures: string
   fontFeatureSettings: Variations
-  language?: number
+  language?: string
 }
 
 export const defaults: TextSettings = {
@@ -64,8 +64,8 @@ const languages = new Map([
 
 export function updateSettings(current: TextSettings, key: keyof TextSettings, value: string) {
   if (key === 'language') {
-    const tag = languages.get(value.split('-', 1)[0].toLowerCase())
-    const language = tag ? Buffer.from(tag).readUInt32BE() : undefined
+    const code = value.split('-', 1)[0].toLowerCase()
+    const language = languages.has(code) || /^(ja|ko|zh)$/.test(code) ? code : undefined
     if (language !== current.language) return { ...current, language }
     return
   }
@@ -130,7 +130,8 @@ export function syntheticCaps(data: Buffer, caps: TextSettings['fontVariantCaps'
 export function fontFeatures(settings: TextSettings) {
   if (settings === defaults) return
   const values = new Map<number, number>()
-  if (settings.language) values.set(0x6c6f636c, settings.language)
+  const tag = settings.language && languages.get(settings.language)
+  if (tag) values.set(0x6c6f636c, Buffer.from(tag).readUInt32BE())
   if (settings.textRendering === 'optimizeSpeed') {
     values.set(0x6c696761, 0)
     values.set(0x636c6967, 0)

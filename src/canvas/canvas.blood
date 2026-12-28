@@ -16,6 +16,7 @@ pub struct Canvas {
     priv half: Vec<[f16;4]> = []
     priv opaque: bool = false
     priv browser_coverage: bool = false
+    priv defer_stroke: bool = false
     priv stroke_bounds: Option<Rect> = .None
     priv state: State
     priv stack: Vec<State>
@@ -34,6 +35,24 @@ pub fn Canvas.new(width: u32, height: u32, background: u32 = 0, opaque: bool = f
         half = Vec.filled<[f16;4]>(count,pack_half(pixel))
         Surface { width,height,pixels:[] }
     } else { Surface.new(width, height, if opaque { premul(background,255) | 255 } else { background })? }
+    canvas_state(move surface,move half,opaque,coverage_mode,clip)
+}
+
+// A renderer may give back a previous readback allocation. Never retain
+// its pixels, transform, clip or other drawing state across frames.
+pub fn Canvas.recycle_readback(width: u32, height: u32, move frame: Readback) -> Canvas fails { image.Error } {
+    let count = width.to_u64()*height.to_u64()
+    if frame.len() != count || count == 0 || count > image.MAX_RASTER_PIXELS {
+        return Canvas.new(width,height,0,false,.Browser)?
+    }
+    let dirty = frame.pixels.slice_mut(frame.start,frame.end)
+    for p in mut dirty { p = 0 }
+    let surface = Surface { width,height,pixels:move frame.pixels }
+    let clip = Rect { left:0.0,top:0.0,right:width.to_f64(),bottom:height.to_f64() }
+    canvas_state(move surface,[],false,.Browser,clip)
+}
+
+priv fn canvas_state(move surface: Surface, move half: Vec<[f16;4]>, opaque: bool, coverage_mode: CoverageMode, clip: Rect) -> Canvas {
     Canvas { opaque, browser_coverage: coverage_mode == .Browser, surface:move surface,half:move half, state: State { matrix: Matrix {}, clip, planes: 0, masks: 0, op: .SourceOver, alpha: 255, filters: [] }, stack: [], planes: [], masks: [] }
 }
 

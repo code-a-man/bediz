@@ -73,7 +73,8 @@ priv fn png_zeros(data: [u8]) -> u64 {
 @overflow(wrap)
 priv fn png_match(data: [u8], at: u64, from: u64) -> u64 {
     let end = std.num.min(258u64,data.len()-at)
-    let n = 0u64
+    // The dictionary lookup already compared the first word.
+    let n = 4u64
     while n+8 <= end {
         let diff = std.bytes.load_u64_le(data,at+n)^std.bytes.load_u64_le(data,from+n)
         if diff != 0 { return n+diff.trailing_zeros()/8 }

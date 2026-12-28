@@ -179,6 +179,14 @@ export function makePixels(
   bytes?: Buffer,
 ) {
   checkSize(width, height, createPrefix)
+  if (bytes && options.pixelFormat === 'rgba-unorm8' && bytes.length === width * height * 4) {
+    const data = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.length)
+    return init(Object.create(ImageData.prototype), { width, height, data, ...options })
+  }
+  return allocatePixels(width, height, options, bytes)
+}
+
+function allocatePixels(width: number, height: number, options: Required<ImageDataSettings>, bytes?: Buffer) {
   // Float16 canvases return the requested representation directly.
   if (bytes && bytes.length > width * height * 4) {
     const data =
@@ -187,10 +195,7 @@ export function makePixels(
         : new Float32Array(bytes.buffer, bytes.byteOffset, width * height * 4)
     return init(Object.create(ImageData.prototype), { width, height, data, ...options })
   }
-  const data =
-    bytes && options.pixelFormat === 'rgba-unorm8'
-      ? new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.length)
-      : allocate(width * height * 4, options.pixelFormat)
+  const data = allocate(width * height * 4, options.pixelFormat)
   if (bytes && !(data instanceof Uint8ClampedArray)) {
     // Recover each stored premultiplied channel before normalizing. At partial
     // alpha, the unpremultiplied byte has already been rounded once.

@@ -378,11 +378,13 @@ pub fn Path.stroke(mut path: Path, style: Stroke) fails { DashError } {
     if !(style.width > 0.0 && style.width.is_finite()) { return }
     let out = Path.new()
     let points: Vec<Point> = []
+    let outer: Vec<ParallelSegment> = []
+    let inner: Vec<ParallelSegment> = []
     let budget = 1048576u64
     for part in path.contours {
         if budget < 16 { fail DashError.TooManySegments }
         if stroke_rectangle(mut out,part,style) { budget -= 16; continue }
-        if parallel_outline(mut out,part,style,0.25,mut budget) { continue }
+        if parallel_outline(mut out,part,style,0.25,mut budget,mut outer,mut inner) { continue }
         points.clear()
         flatten(part,flatness(Matrix {}),mut points,budget/16,true)
         // Bound expansion when chained effects turn each join into a contour.

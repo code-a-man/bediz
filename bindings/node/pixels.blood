@@ -4,6 +4,16 @@ priv fn pixel_result(env: Handle, move pixels: Vec<u32>, mut result: u64) needs 
     if Node.pixel_buffer(env,pixels.len()*4,pixels,.None,mut result) != 0 { fail Invalid {} }
 }
 
+// The host supplies an independent zeroed output. Only copy the span
+// between the first and last nonzero blocks. No JS calls while using addr.
+priv fn sparse_result(input: Inputs, slot: u32, pixels: bediz.Readback, start: u64, total: u64, mut result: u64) needs { Node } fails { Invalid } {
+    if Node.element(input.env,input.resources,input.base+slot,mut result) != 0 { fail Invalid {} }
+    let (addr,n) = buffer_info(input.env,Handle { raw:result })?
+    if n%4 != 0 || total != n/4 || start > total || pixels.len() > total-start { fail Invalid {} }
+    let src = pixels.span()
+    if src.len() > 0 { let _ = Node.write_words(addr+(start+pixels.offset())*4,src,src.len()*4) }
+}
+
 priv fn image_data(input: Inputs, a: [f64]) -> bediz.ImageData needs { Node } fails { Invalid, bediz.ImageDataError } {
     let data = asset(input, a[0].to_u32(), image.MAX_RASTER_PIXELS*4)?
     bediz.ImageData.from_rgba(a[1].to_u32(), a[2].to_u32(), move data)?
@@ -37,6 +47,34 @@ priv fn rgba_block(addr: u64, count: u64) -> [u8;32] needs { Node, std.Unsafe } 
 priv fn image_surface(input: Inputs, a: [f64]) -> bediz.Surface needs { Node, std.Unsafe } fails { Invalid, image.Error } {
     let addr = rgba_address(input,a)?
     bediz.Surface.read_rgba_blocks(a[1].to_u32(),a[2].to_u32(),{ offset,count => rgba_block(addr+offset,count) })?
+}
+
+// A bitmap stroke and fill can replay exactly the same sprites twice.
+// Sample once on transparent black and apply the second source-over at
+// readback. Disjoint snapped columns keep every pixel independent.
+priv fn repeated_sprite_rows(req: Request) -> u32 {
+    let n = req.commands.len()
+    if n < 3 || n%2 == 0 || req.commands[0].op != "drawImage" || req.commands[n-1].args.len() != 1 { return 0 }
+    let count = n/2
+    let right = 0.0
+    let bottom = 0.0
+    for i in 0..count {
+        let first = req.commands[i]
+        let second = req.commands[i+count]
+        let a = first.args.view_of()
+        let b = second.args.view_of()
+        if first.op != "drawImage" || second.op != "drawImage" || a.len() != 11 || b.len() != 11 { return 0 }
+        for k in 0..11u64 { if a[k] != b[k] { return 0 } }
+        // Match canvas_rows for full, downscaled sources with default sampling.
+        if a[3] != 0.0 || a[4] != 0.0 || a[5] != a[1] || a[6] != a[2] ||
+            a[1] != a[1].to_u32().to_f64() || a[2] != a[2].to_u32().to_f64() ||
+            !(a[9] >= 2.0 && a[9] < a[1] && a[10] >= 2.0 && a[10] < a[2] &&
+              a[7] >= 0.0 && a[7] < req.w.to_f64() && a[8] >= 0.0 && a[8] < req.h.to_f64()) ||
+            (a[7]+0.5).floor() < right { return 0 }
+        right = (a[7]+a[1]*(a[9]/a[1])+0.5).floor()
+        bottom = std.num.max(bottom,(a[8]+a[2]*(a[10]/a[2])+0.5).floor())
+    }
+    std.num.min(bottom,req.h.to_f64()).to_u32()
 }
 
 // Only an initial, non-overlapping run can copy translucent sprites

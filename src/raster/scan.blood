@@ -27,14 +27,33 @@ priv fn area(edge: Hit, lo: f64, hi: f64) -> f64 {
 }
 
 priv fn trapezoid(mut row: Vec<f64>, x0: u64, clip: Rect, left: Hit, right: Hit, dy: f64) {
-    let start = std.num.max(clip.left, std.num.min(left.top, left.bottom))
-    let end = std.num.min(clip.right, std.num.max(right.top, right.bottom))
+    let a = std.num.min(left.top,left.bottom)
+    let b = std.num.max(left.top,left.bottom)
+    let c = std.num.min(right.top,right.bottom)
+    let d = std.num.max(right.top,right.bottom)
+    let start = std.num.max(clip.left,a)
+    let end = std.num.min(clip.right,d)
     if end <= start { return }
-    // Only pixels touched by either slope need the area integral.
-    let full = std.num.max(clip.left, std.num.max(left.top, left.bottom)).ceil()
-    let limit = std.num.min(clip.right, std.num.min(right.top, right.bottom)).floor()
     let x = start.to_u64()
     let stop = end.ceil().to_u64()
+    // In a narrow band each edge usually stays in a single column.
+    // Preserve the subtraction order of area at half-byte thresholds.
+    if a >= clip.left && d <= clip.right && clip.left <= x.to_f64() && clip.right >= stop.to_f64() &&
+        b <= (x+1).to_f64() && c >= (stop-1).to_f64() {
+        let lo = x.to_f64()
+        let hi = (stop-1).to_f64()
+        let l = ((a-lo)+(b-lo))*0.5
+        let r = ((c-hi)+(d-hi))*0.5
+        if stop == x+1 { row[x-x0] += (r-l)*dy; return }
+        row[x-x0] += (1.0-l)*dy
+        row[stop-1-x0] += r*dy
+        let full = row.slice_mut(x+1-x0,stop-1-x0)
+        for value in mut full { value += dy }
+        return
+    }
+    // Only pixels touched by either slope need the area integral.
+    let full = std.num.max(clip.left,b).ceil()
+    let limit = std.num.min(clip.right,c).floor()
     while x < stop {
         if limit > full && x == full.to_u64() {
             let until = limit.to_u64()

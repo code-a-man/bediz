@@ -22,7 +22,9 @@ npm install @code-a-man/bediz
 
 Keep optional dependencies enabled. If a native module is missing, run `npm install --include=optional` on the target machine. Installation requires no compiler. For text on servers without system fonts, register a font with `GlobalFonts.registerFromPath()` or install `fonts-dejavu-core` on Ubuntu.
 
-Both text modes use CoreText on macOS for complex scripts and Apple Color Emoji. On Linux, Bediz loads HarfBuzz (`libharfbuzz.so.0`) for shaping and FriBidi (`libfribidi.so.0`) for bidirectional text when available. Without them, built-in layout has more limited script support. For color emoji on Linux, use HarfBuzz and install Noto Color Emoji or register `NotoColorEmoji.ttf` and include its family in `ctx.font`.
+For Japanese, Chinese and Korean text, Bediz checks the families in `ctx.font` first. When a glyph is missing, it tries common installed fonts for these languages. Set `ctx.lang` to `ja`, `zh` or `ko` to guide the choice for shared Han characters. On Linux, install a CJK font such as Noto Sans CJK or register your own font and name it in `ctx.font`. Automatic CJK fallback requires system fonts to be enabled. The first lookup may load a large system font. For predictable glyphs across machines, register the same font file and list it explicitly.
+
+Both text modes use CoreText on macOS for complex scripts and Apple Color Emoji. Linux builds include HarfBuzz for shaping. Mixed-direction text also uses FriBidi (`libfribidi.so.0`) when available. For color emoji on Linux, install Noto Color Emoji or register `NotoColorEmoji.ttf` and include its family in `ctx.font`.
 
 ## Inspect the package
 

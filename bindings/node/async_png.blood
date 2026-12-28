@@ -1,7 +1,7 @@
 namespace addon
 
-// Keep private copies pinned until completion. Even a transfer of the original
-// ArrayBuffer cannot detach memory while the libuv thread is reading it.
+// Only private copies cross to libuv. The encoder owns its reusable
+// storage and each additional Node buffer stays pinned until completion.
 @derive(Copy)
 priv struct Region { addr: u64, len: u64, pin: u64 }
 priv struct Update { slot: u32, data: Vec<u8> }
@@ -42,7 +42,9 @@ priv fn release_png(env: Handle, job: PngJob) needs { Node } {
         })
         if !(saved ?? false) { std.hot.box_drop<Encoders>(job.encoder) }
     }
-    for r in job.snapshot.assets { let _ = Node.unpin(env,r.pin) }
+    for r in job.snapshot.assets {
+        if r.pin != 0 { let _ = Node.unpin(env,r.pin) }
+    }
     if job.resources != 0 { let _ = Node.unpin(env,job.resources) }
     if job.work != 0 { let _ = Node.delete_work(env,job.work) }
 }
@@ -56,6 +58,17 @@ priv fn snapshot_png(env: Handle, resources: Handle, mut job: PngJob) needs { No
         let v = 0u64
         if Node.element(env,resources,i,mut v) != 0 { fail Invalid {} }
         let (addr,n) = buffer_info(env,Handle { raw:v },256*1024*1024)?
+        // A canvas background is often the largest asset. Reuse its storage,
+        // never its pixels. This job owns the encoder until libuv completes,
+        // so the destination returned by memcpy stays valid throughout replay.
+        if i == 0 && n >= 65536 && n <= 4194304 {
+            let enc = std.hot.box_take<Encoders>(job.encoder)
+            if enc.rgba_source.len() != n { enc.rgba_source = Vec.filled<u8>(n,0) }
+            let dst = Node.copy(mut enc.rgba_source,addr,n)
+            std.hot.box_put(job.encoder,move enc)
+            job.snapshot.assets.push(Region { addr:dst,len:n,pin:0 })
+            continue
+        }
         let copy = 0u64
         let ptr = 0u64
         if Node.snapshot(env,n,addr,mut ptr,mut copy) != 0 ||
@@ -74,6 +87,13 @@ pub fn queue_png(env: Handle, info: Handle) -> Option<Handle> {
         let .Ok(commands) = try bytes(env,Handle { raw:args[0] }) else { return failure(env) }
         let job = PngJob { commands:move commands, snapshot:Snapshot { assets:[],updates:[] },
             resources:0,deferred:0,work:0,output:[],owner:data }
+        let owner = std.hot.box_take<Encoders>(data)
+        job.encoder = owner.spare
+        owner.spare = 0
+        std.hot.box_put(data,move owner)
+        if job.encoder == 0 {
+            job.encoder = std.hot.box_new_shared(Encoders { png:bediz.PngEncoder.new(),streams:Map.new() })
+        }
         let name = 0u64
         let promise = 0u64
         let deferred = 0u64
@@ -83,13 +103,6 @@ pub fn queue_png(env: Handle, info: Handle) -> Option<Handle> {
             return failure(env)
         }
         job.deferred = deferred
-        let owner = std.hot.box_take<Encoders>(data)
-        job.encoder = owner.spare
-        owner.spare = 0
-        std.hot.box_put(data,move owner)
-        if job.encoder == 0 {
-            job.encoder = std.hot.box_new_shared(Encoders { png:bediz.PngEncoder.new(),streams:Map.new() })
-        }
         let handle = std.hot.box_new_shared(move job)
         let work = 0u64
         if Node.create_work(env,.None,Handle { raw:name },Node.png_run(),Node.png_done(),handle,mut work) != 0 {

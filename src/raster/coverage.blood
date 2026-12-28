@@ -56,29 +56,69 @@ priv fn coverage_interior(mut inside: [u16], height: i64, shared: bool) {
     }
 }
 
+// The outside sample comes first on either side. A two-pixel ramp
+// uses complementary triangles and keeps the interpolation flags.
+@inline(always)
+@overflow(wrap)
+priv fn short_ramp(mut row: [u16], outer: u64, inner: u64, edge: Ramp, x: i64, height: i64, shared: bool) {
+    let boundary = (x+1)*UNIT_X
+    if outer == inner {
+        let a = (2*boundary-edge.lo-edge.hi) >> 9
+        row[outer] = add_coverage(row[outer],if shared { (a*height)>>8 } else { a },shared)
+        return
+    }
+    let flag = if shared { 0u16 } else { 512u16 }
+    let a = triangle_alpha(boundary-edge.lo,edge.rise)
+    let b = height-triangle_alpha(edge.hi-boundary,edge.rise)
+    row[outer] = add_coverage(row[outer],a,shared) | flag
+    row[inner] = add_coverage(row[inner],b,shared) | flag
+}
+
+// Keep common spans in the sweep. Quarter bands have a constant
+// height and no interpolation flags, so their edge math simplifies.
+@inline(always)
 @overflow(wrap)
 priv fn coverage_span(mut row: Vec<u16>, origin: i64, left: Ramp, right: Ramp,
                       height: i64, shared: bool) {
     let first = left.lo >> 16
     let limit = (right.hi+UNIT_X-1) >> 16
-    let full = (left.hi+UNIT_X-1) >> 16
-    // Steep edges often occupy one pixel each. Integrate both trapezoids
-    // directly and fill the interior without walking the edge cases.
-    if full == first+1 && (right.lo >> 16) == limit-1 && limit-first >= 2 &&
-       first >= origin && limit <= origin+row.len().to_i64() {
-        let a = (first-origin).to_u64()
-        let b = (limit-origin-1).to_u64()
-        let l = (full*2*UNIT_X-left.lo-left.hi) >> 9
-        let r = (right.hi+right.lo-(limit-1)*2*UNIT_X) >> 9
-        row[a] = add_coverage(row[a],if shared { (l*height)>>8 } else { l },shared)
-        row[b] = add_coverage(row[b],if shared { (r*height)>>8 } else { r },shared)
-        coverage_interior(mut row.slice_mut(a+1,b),height,shared)
+    if shared && limit-first == 1 {
+        if first >= origin && first < origin+row.len().to_i64() {
+            let pos = (first-origin).to_u64()
+            let area = (right.hi+right.lo-left.lo-left.hi) >> 9
+            row[pos] = add_coverage(row[pos],(area*height)>>8,true)
+        }
         return
     }
-    let overlap = full > (right.lo >> 16)
-    let left_pair = full-first == 2
-    let right_pair = limit-(right.lo >> 16) == 2
+    let full = (left.hi+UNIT_X-1) >> 16
+    let last = right.lo >> 16
+    let overlap = full > last
     let mirror = Ramp { lo: -right.hi, hi: -right.lo, rise: right.rise }
+    // Most stroke edges cross at most one pixel boundary per band.
+    // Leave overlapping ramps and clipped spans to the general integrator.
+    if !overlap && full-first <= 2 && limit-last <= 2 && limit-first >= 2 &&
+        first >= origin && limit <= origin+row.len().to_i64() {
+        let a = (full-origin).to_u64()
+        let b = (last-origin).to_u64()
+        if first < full { short_ramp(mut row.view_of_mut(),(first-origin).to_u64(),a-1,left,first,height,shared) }
+        if last < limit { short_ramp(mut row.view_of_mut(),(limit-origin-1).to_u64(),b,mirror,-limit,height,shared) }
+        coverage_interior(mut row.slice_mut(a,b),height,shared)
+        return
+    }
+    integrate_ramps(mut row,origin,left,right,height,shared)
+}
+
+@overflow(wrap)
+priv fn integrate_ramps(mut row: Vec<u16>, origin: i64, left: Ramp, right: Ramp,
+                        height: i64, shared: bool) {
+    let first = left.lo >> 16
+    let limit = (right.hi+UNIT_X-1) >> 16
+    let full = (left.hi+UNIT_X-1) >> 16
+    let last = right.lo >> 16
+    let overlap = full > last
+    let mirror = Ramp { lo: -right.hi, hi: -right.lo, rise: right.rise }
+    let left_pair = full-first == 2
+    let right_pair = limit-last == 2
     let x = std.num.max(first,origin)
     let stop = std.num.min(limit,origin+row.len().to_i64())
     let end = std.num.min(stop,right.lo >> 16)

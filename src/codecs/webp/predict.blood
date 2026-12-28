@@ -92,15 +92,25 @@ priv fn vp8_plane(mut writer: Vp8Writer, src: [i32], p: Vp8Predict, start: u32,
                 std.simd.i32x4.store_slice(v,mut samples,(4*j).to_u64())
                 diff |= v ^ ref
             }
-            let same = (diff != 0i32).bitmask() == 0
-            let t = [0i32;16]
-            if same { t[0] = samples[0]*8 } else { t = vp8_dct(samples) }
-            if luma { dc[k] = t[0] }
-            if !same || !luma {
-                let b = vp8_quantize(t,q,if luma { 1u32 } else { 0u32 })
-                blocks[k] = b.coeff
-                ends[k] = b.end
+            if (diff != 0i32).bitmask() == 0 {
+                // Flat residuals have only a DC coefficient. Chroma codes
+                // it here, while luma feeds the separate Walsh transform.
+                let value = samples[0]*8
+                if luma { dc[k] = value }
+                else {
+                    let level = vp8_quantize_dc(value,q)
+                    if level != 0 {
+                        blocks[k][0] = level
+                        ends[k] = 1
+                    }
+                }
+                continue
             }
+            let t = vp8_dct(samples)
+            if luma { dc[k] = t[0] }
+            let b = vp8_quantize(t,q,if luma { 1u32 } else { 0u32 })
+            blocks[k] = b.coeff
+            ends[k] = b.end
         }
     }
     if luma {

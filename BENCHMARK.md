@@ -1,4 +1,31 @@
-# Bediz 0.0.2 benchmarks
+# Bediz 0.0.3 benchmarks
+
+The [variable-input suite](bench/README.md#variable-input-suite) covers 41 raster workloads and three SVG workloads. Each timed batch changes the inputs. The full tables include all four rounds and the median for each workload.
+
+- [Apple M4, macOS arm64, Node.js 24.15.0](docs/benchmarks/0.0.3/m4.csv)
+- [Hetzner Linux x64, two shared vCPUs, Node.js 24.21.0](docs/benchmarks/0.0.3/linux.csv)
+
+## PNG throughput
+
+Median images per second for the 0.0.3 release candidate, built with Blood 0.0.22 on 28 December 2026. Report, watermark and thumbnail use PNG level 6.
+
+| Workload | Apple M4 | Linux x64 |
+| --- | ---: | ---: |
+| Report chart | 454.2 | 92.0 |
+| Watermark | 383.7 | 71.6 |
+| Thumbnail | 736.6 | 165.9 |
+| Profile card · PNG 6 | 673.5 | 122.0 |
+| Profile card · PNG 1 | 1,088.0 | 187.5 |
+| Async profile · PNG 6 | 663.0 | 93.5 |
+| Async profile · PNG 1 | 1,056.5 | 125.0 |
+
+Each round starts a new Node process per workload. The SVG workloads share a process. Each process handles one request at a time. The rates include rendering and encoding for the PNG cases above. They exclude process startup, input preparation and warmup. The profile tests vary the name, rank, level, XP and avatar while keeping the background and font available. A batch with repeated encoded output fails validation.
+
+First use can take longer, especially when an application loads a large system font. The historical report below uses a different protocol. Run both versions with the same inputs and harness to measure a speedup.
+
+## Historical report for 0.0.2
+
+This historical report includes repeated inputs. The current [variable-input suite](bench/README.md#variable-input-suite) changes the input for every timed request. Use the matching version of the harness when reproducing these older results.
 
 We measured 41 raster workloads on each host. Bediz had higher median throughput than `@napi-rs/canvas` in 81 of 82 comparisons. The measured ranges overlapped in 4 comparisons.
 

@@ -387,13 +387,22 @@ pub fn collection_face(b: [u8], index: u64) -> Vec<u8> fails { FontError } {
     let n = word(b,start+4)?
     let size = 12+16*n
     if start+size > b.len() { fail FontError.Malformed }
-    let out = Vec.with_capacity_u8(size)
+    // Validate the directory before allocating. A large shared CJK table
+    // should be copied only once, even when followed by many small tables.
+    let total = size
+    for i in 0..n {
+        let pos = start+20+16*i
+        let offset = dword(b,pos)?
+        let length = dword(b,pos+4)?
+        if offset+length > b.len() || total+length > b.len() { fail FontError.Malformed }
+        total += (length+3)/4*4
+    }
+    let out = Vec.with_capacity_u8(total)
     out.push_bytes(b[start..start+size])
     for i in 0..n {
         let pos = 20+16*i
         let offset = dword(b,start+pos)?
         let length = dword(b,start+pos+4)?
-        if offset+length > b.len() || out.len()+length > b.len() { fail FontError.Malformed }
         let dst = out.len().to_u32()
         std.bytes.store_u32_be_slice(mut out,pos,dst)
         out.push_bytes(b[offset..offset+length])

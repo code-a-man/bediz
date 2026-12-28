@@ -1,6 +1,6 @@
 # Canvas compatibility
 
-For supported Canvas 2D calls, start by [changing the import](packages/bediz/README.md#use-an-existing-renderer). The Bediz 0.0.2 candidate passed all 391 TypeScript signature checks and 14 rendering checks on macOS arm64 and Linux x64. Text layout, edge coverage and encoded bytes can still differ.
+For supported Canvas 2D calls, start by [changing the import](packages/bediz/README.md#use-an-existing-renderer). The Bediz 0.0.3 candidate passed all 391 TypeScript signature checks and 14 rendering checks on macOS arm64 and Linux x64. Text layout, edge coverage and encoded bytes can still differ.
 
 See the [open differences](docs/canvas-audit.md#open-differences) against `@napi-rs/canvas` 1.2.1, including image sampling, stroke edges and text metrics. After building, run `npm run audit:canvas` for API checks and `npm run audit:deep` for pixel and behavior comparisons.
 

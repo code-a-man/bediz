@@ -166,3 +166,26 @@ test "image reduction reads only the cropped RGBA rows at odd widths" {
     })
     assert invalid is .None
 }
+
+test "streamed thumbnail rows match the full box and bilinear passes" {
+    let bytes = Vec.filled<u8>(53*29*4,0)
+    for i in 0..bytes.len() { bytes[i] = ((i*193+i/31+21)%256).to_u8() }
+    let crop = Surface.new(48,24)?
+    for y in 0..24u64 {
+        let at = ((y+2)*53+3)*4
+        read_rgba(bytes.view_of()[at..at+192],mut crop.pixels.slice_mut(y*48,(y+1)*48))
+    }
+    let half = half_image(crop)
+    for width in [1u32,7,16,23] {
+        for height in [1u32,5,8,11] {
+            let got = ImageData.canvas_reduced_rows(53,29,3,2,48,24,1,width,height,{ at,mut dst =>
+                assert at/212 >= 2 && at/212 < 26 && at%212 == 12 && dst.len() == 192
+                for i in 0..dst.len() { dst[i] = bytes[at+i] }
+            })?
+            let target = canvas_level(half,width,height)?
+            let want = Vec.filled<u8>(target.pixels.len()*4,0)
+            write_rgba(target.pixels,mut want,.Png)
+            assert got.view_of().eq(want.view_of())
+        }
+    }
+}

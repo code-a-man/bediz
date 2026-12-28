@@ -128,21 +128,26 @@ test('JPEG uses 4:2:0 except at quality 100 and converts normalized quality', ()
   expect(c.toDataURL('image/jpg')).toBe(c.toDataURL())
 })
 
-test('JPEG direct RGBA export matches a replay with short rows and translucent tails', () => {
-  for (const width of [3, 8, 13]) {
-    const direct = createCanvas(width, 3)
-    const replay = createCanvas(width, 3)
-    const ctx = direct.getContext('2d')
-    const other = replay.getContext('2d')
-    const image = ctx.createImageData(width, 3)
-    for (let i = 0; i < image.data.length; i += 4) image.data.set([i, 170, 255 - i, 255], i)
+test('direct RGBA export matches replay for short rows and translucent tails', () => {
+  for (const width of [3, 8, 13, 15]) {
     for (const alpha of [255, 93, 0]) {
+      const direct = createCanvas(width, 3)
+      const replay = createCanvas(width, 3)
+      const ctx = direct.getContext('2d')
+      const other = replay.getContext('2d')
+      const image = ctx.createImageData(width, 3)
+      for (let i = 0; i < image.data.length; i += 4) image.data.set([i, 170, 255 - i, 255], i)
       image.data[image.data.length - 1] = alpha
       ctx.putImageData(image, 0, 0)
       other.putImageData(image, 0, 0)
       other.fillRect(width, 0, 1, 1)
       for (const quality of [85, 100]) {
         expect(direct.encodeSync('jpeg', quality)).toEqual(replay.encodeSync('jpeg', quality))
+      }
+      for (const quality of [80, 100]) {
+        expect(direct.encodeSync('webp', quality)).toEqual(replay.encodeSync('webp', quality))
+        const config: AvifConfig = { quality, speed: 10 }
+        expect(direct.encodeSync('avif', config)).toEqual(replay.encodeSync('avif', config))
       }
     }
   }
@@ -571,6 +576,24 @@ test('queued PNG and worker encodes preserve call order and independent snapshot
   canvas.width = 1
   await Promise.all(pending)
   expect(completed).toEqual([0, 1, 2])
+})
+
+test('native PNG jobs reuse storage without sharing pixels between queued exports', async () => {
+  const binding = createRequire(import.meta.url)(`../dist/bediz.${nativeTarget()}.node`)
+  const draw = async (w: number, color: number) => {
+    const h = 128
+    const pixels = Buffer.alloc(w * h * 4, color)
+    const commands = [{ op: 'drawImage', args: [0, w, h, 0, 0, w, h, 0, 0, w, h], text: '' }]
+    const request = Buffer.from(JSON.stringify({ w, h, format: 'png', level: 1, filters: 8, commands }))
+    const expected = binding.render(request, [pixels]) as Buffer
+    const pending = binding.encodePng(request, [pixels])
+    pixels.fill(0)
+    structuredClone(pixels, { transfer: [pixels.buffer] })
+    expect((await pending).equals(expected)).toBe(true)
+  }
+  await draw(256, 64)
+  await Promise.all([draw(256, 128), draw(256, 255)])
+  await draw(128, 192)
 })
 
 test('native PNG work owns its inputs and drops invalid requests without poisoning the next job', async () => {

@@ -274,15 +274,17 @@ priv fn stroke_shape(mut c: Canvas, path: Path, paint: Paint, style: Stroke) {
     c.fill_paint(stroke, paint, .NonZero)
 }
 
-priv fn stroke_outline(path: Path, style: Stroke, tolerance: f64, grid: bool = false) -> Path {
+priv fn stroke_outline(path: Path, style: Stroke, tolerance: f64, grid: bool = false, start: u64 = 0, end: u64 = std.u64.MAX) -> Path {
     let stroke = Path.new()
     let points: Vec<Point> = []
+    let outer: Vec<ParallelSegment> = []
+    let inner: Vec<ParallelSegment> = []
     let budget = 1048576u64
     // flatness uses the Frobenius norm. Convert its 1/16 px budget
     // to a quarter-pixel offset tolerance at uniform scale.
     let offset_error = tolerance*4.0*2.0f64.sqrt()
-    for part in path.contours {
-        if grid && parallel_outline(mut stroke,part,style,offset_error,mut budget) { continue }
+    for part in path.contours.view_of()[start..std.num.min(end,path.contours.len())] {
+        if grid && parallel_outline(mut stroke,part,style,offset_error,mut budget,mut outer,mut inner) { continue }
         points.clear()
         flatten(part, tolerance, mut points, std.u64.MAX, true)
         outline(mut stroke, mut points, part.closed, style, grid)

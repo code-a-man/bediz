@@ -1,10 +1,10 @@
 import { markFill } from '../native/binding.js'
 import { canvasRuns } from '../text/emoji.js'
-import { fontCandidates, resolveFont } from '../text/fonts.js'
+import { fontCandidates, type Match, resolveFont } from '../text/fonts.js'
 import { alignment, baselines, measure, measureRuns, type TextMetrics } from '../text/measure.js'
-import type { fontRuns } from '../text/runs.js'
+import { directRun, type fontRuns } from '../text/runs.js'
 import type { CanvasRenderingContext2D } from './context.js'
-import { frame } from './frame.js'
+import { type Frame, frame, identity } from './frame.js'
 import { domString, invalid, numeric, requireArgs } from './webidl.js'
 
 function bounds(runs: ReturnType<typeof canvasRuns>, letter: number, word: number, rtl: boolean) {
@@ -26,7 +26,13 @@ export function measureText(context: CanvasRenderingContext2D, count: number, te
   if (count === 0) invalid(prefix, '1 argument required, but only 0 present.')
   const value = domString(text, prefix)
   const { font, letterSpacing, wordSpacing } = frame(context.canvas).state
-  const runs = canvasRuns(font, value, true, context.direction === 'rtl')
+  const runs = canvasRuns(
+    font,
+    value,
+    true,
+    context.direction === 'rtl',
+    !letterSpacing.px && !wordSpacing.px,
+  )
   const primary = fontCandidates(font)[0]
   const rtl = context.direction === 'rtl'
   const align = alignment(context.textAlign, context.direction)
@@ -61,32 +67,52 @@ export function drawText(
 ) {
   const prefix = `Failed to execute '${op}' on 'CanvasRenderingContext2D': `
   requireArgs(prefix, count, 3)
-  const value = domString(text, prefix)
-  x = numeric(x, prefix)
-  y = numeric(y, prefix)
+  const value = typeof text === 'string' ? text : domString(text, prefix)
+  if (typeof x !== 'number') x = numeric(x, prefix)
+  if (typeof y !== 'number') y = numeric(y, prefix)
   if (maxWidth !== undefined) {
     maxWidth = numeric(maxWidth, prefix)
     if (!Number.isFinite(maxWidth) || maxWidth <= 0) return
   }
   if (!Number.isFinite(x) || !Number.isFinite(y)) return
-  const { font, letterSpacing, wordSpacing } = frame(context.canvas).state
-  const runs = canvasRuns(font, value, false, context.direction === 'rtl')
-  const primary = fontCandidates(font)[0]
-  const align = alignment(context.textAlign, context.direction)
-  const base = baselines.indexOf(context.textBaseline)
+  const f = frame(context.canvas)
+  const { font, letterSpacing, wordSpacing, textAlign, textBaseline, direction } = f.state
+  const candidates = fontCandidates(font)
+  const primary = candidates[0]
+  const align = alignment(textAlign, direction)
+  const base = baselines.indexOf(textBaseline)
+  const direct = directRun(font, value, candidates)
+  if (direct) return record(f, op, direct, x, y, maxWidth, align, base)
+  const runs = canvasRuns(font, value, false, direction === 'rtl', !letterSpacing.px && !wordSpacing.px)
   if (runs.length === 1 && 'match' in runs[0] && runs[0].match === primary)
-    return record(context, op, runs[0], x, y, maxWidth, align, base)
-  const rtl = context.direction === 'rtl'
+    return record(f, op, runs[0], x, y, maxWidth, align, base)
+  return drawRuns(f, op, runs, x, y, maxWidth, align, base, primary)
+}
+
+function drawRuns(
+  f: Frame,
+  op: 'fillText' | 'strokeText',
+  runs: ReturnType<typeof canvasRuns>,
+  x: number,
+  y: number,
+  maxWidth: number | undefined,
+  align: number,
+  base: number,
+  primary: Match,
+) {
+  const { font, letterSpacing, wordSpacing, direction } = f.state
+  const rtl = direction === 'rtl'
   const parts = bounds(runs, letterSpacing.px, wordSpacing.px, rtl)
   const width = parts.reduce((total, part) => total + part.width, 0)
   const scale = maxWidth && width > maxWidth ? maxWidth / width : 1
   x -= (width * scale * align) / 2
-  y -= measure(resolveFont(font, true), primary.size, '', 0, base, 0, 0, rtl, primary).alphabeticBaseline
+  // Alphabetic is already the origin for the individual runs.
+  if (base !== 0)
+    y -= measure(resolveFont(font, true), primary.size, '', 0, base, 0, 0, rtl, primary).alphabeticBaseline
   for (const [i, run] of runs.entries()) {
     const advance = parts[i].width * scale
     if ('emoji' in run) {
       const { data, width, height } = run.emoji
-      const f = frame(context.canvas)
       const { state } = f
       const fill = op === 'fillText'
       const style = fill ? state.fillStyle : state.strokeStyle
@@ -107,13 +133,13 @@ export function drawText(
         run.height,
       ])
       if (alpha < 255) f.add('alpha', [state.globalAlpha])
-    } else record(context, op, run, x, y, advance, 0, 0)
+    } else record(f, op, run, x, y, advance, 0, 0)
     x += advance
   }
 }
 
 function record(
-  context: CanvasRenderingContext2D,
+  f: Frame,
   op: 'fillText' | 'strokeText',
   run: ReturnType<typeof fontRuns>[number],
   x: number,
@@ -122,8 +148,7 @@ function record(
   align: number,
   base: number,
 ) {
-  const f = frame(context.canvas)
-  const { font, letterSpacing, wordSpacing } = f.state
+  const s = f.state
   const {
     data,
     text: value,
@@ -137,31 +162,44 @@ function record(
         f.resource(face.data),
         ...(axes.length ? [f.resource(axes)] : []),
       ])
-    else f.add('font', [f.resource(data)], f.svg ? font.names.join(', ') : '')
+    else f.add('font', [f.resource(data)], f.svg ? s.font.names.join(', ') : '')
     f.font = data
     f.fontAxes = axes
   }
+  const args = [
+    x,
+    y,
+    size,
+    maxWidth ?? 0,
+    align,
+    base,
+    s.letterSpacing.px + tracking,
+    s.wordSpacing.px,
+    Number(s.direction === 'rtl') | flags | (features ? (f.resource(features) + 1) << 7 : 0),
+  ]
+  if (op === 'fillText') {
+    if (typeof s.fillStyle === 'string') {
+      args.push(s.rgba)
+      f.add(op, args, value)
+    } else f.add(op, [...args, ...f.fill()], value)
+    return
+  }
   const start = f.commands.length
-  f.add(
-    op,
-    [
-      x,
-      y,
-      size,
-      maxWidth ?? 0,
-      align,
-      base,
-      letterSpacing.px + tracking,
-      wordSpacing.px,
-      Number(context.direction === 'rtl') | flags | (features ? (f.resource(features) + 1) << 7 : 0),
-      ...(op === 'fillText' ? f.fill() : f.stroke()),
-    ],
-    value,
-  )
-  const s = f.state
+  f.add(op, f.stroke(args), value)
   const cmd = f.commands[start]
+  // The native renderer caches individual masks for these strokes.
+  // Avoid allocating a separate full-line cache key and output slot.
   if (
-    op === 'strokeText' &&
+    s.lineJoin === 'round' &&
+    s.matrix === identity &&
+    s.lineWidth <= 64 &&
+    size <= 192 &&
+    !maxWidth &&
+    !(flags & (2 | 4 | 32)) && // No synthetic italic, bold or grid fitting.
+    !s.dash.length
+  )
+    return
+  if (
     cmd?.op === op &&
     cmd.args.length === 16 &&
     (cmd.args[15] & 255) === 255 &&

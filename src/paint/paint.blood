@@ -116,7 +116,11 @@ priv fn ramp(stops: Vec<Stop>, t: f64, bias: f64, p3: bool = false) -> u32 {
     if hi == stops.len() { return if p3 { srgb_to_p3(stops[lo].color) } else { stops[lo].color } }
     let a = stops[lo]
     let b = stops[hi]
-    let f = (t-a.t)/(b.t-a.t)
+    interpolate_stop(a,b,(t-a.t)/(b.t-a.t),bias,p3)
+}
+
+@inline(always)
+priv fn interpolate_stop(a: Stop, b: Stop, f: f64, bias: f64, p3: bool) -> u32 {
     if p3 {
         // Interpolate in sRGB before changing primaries. Converting the
         // stops first changes every interior color on the ramp.
@@ -248,7 +252,20 @@ priv fn shader_rect(mut c: Canvas, r: Rect, paint: Paint) -> bool {
                     continue
                 }
                 let tile = [0u32; 8]
-                for k in 0..8u64 { tile[k] = premul(sample(paint, 0.0, v, left+k, y), alpha) }
+                // Resolve the stop interval once. Only the dither threshold varies across a row.
+                let t = gradient_position(paint.shader,0.0,v)
+                if !t.is_finite() || paint.stops.len() == 0 { continue }
+                if t < paint.stops[0].t || t >= paint.stops[paint.stops.len()-1].t {
+                    span(mut c.surface,y,left,right,ramp(paint.stops,t,0.5,paint.display_p3),alpha,false)
+                    continue
+                }
+                let hi = upper_stop(paint.stops,t)
+                let a = paint.stops[hi-1]
+                let b = paint.stops[hi]
+                let f = (t-a.t)/(b.t-a.t)
+                for k in 0..8u64 {
+                    tile[k] = premul(interpolate_stop(a,b,f,threshold(left+k,y),paint.display_p3),alpha)
+                }
                 let dst = c.surface.pixels.view_of_mut()
                 let colors = std.simd.u32x8.from_array(tile)
                 let opaque = ((colors & std.simd.u32x8.splat(255)) != 255u32).bitmask() == 0
@@ -266,19 +283,29 @@ priv fn shader_rect(mut c: Canvas, r: Rect, paint: Paint) -> bool {
             return true
         }
         if dy == 0.0 && right-left <= 65536 {
-            let row = Vec.with_capacity<u32>(right-left)
+            let row = Vec.filled<u32>(right-left,0)
             let period = if paint.dither { 8u64 } else { 1u64 }
-            let dst = c.surface.pixels.view_of_mut()
+            // A finite opaque linear ramp overwrites every pixel in each repeated row.
+            let opaque = alpha == 255 && paint.stops.len() != 0 &&
+                gradient_position(paint.shader,m.d*(left.to_f64()+0.5-m.e)/det,0.0).is_finite() &&
+                gradient_position(paint.shader,m.d*(right.to_f64()-0.5-m.e)/det,0.0).is_finite()
+            if opaque {
+                for stop in paint.stops { if (stop.color & 255) != 255 { opaque = false; break } }
+            }
             for first in top..std.num.min(bottom, top+period) {
-                row.clear()
-                for x in left..right {
+                let start = left
+                if opaque && !paint.display_p3 && m.a == 1.0 && m.d == 1.0 && paint.stops.len() >= 2 {
+                    start += gradient_span(mut row.view_of_mut(),left,first,paint,.Direct { e:m.e,v:0.0 },[])
+                }
+                for x in start..right {
                     let u = m.d*(x.to_f64()+0.5-m.e)/det
-                    row.push(premul(sample(paint, u, 0.0, x, first), alpha))
+                    row[x-left] = premul(sample(paint,u,0.0,x,first),alpha)
                 }
                 let y = first
                 while y < bottom {
-                    let at = y*stride
-                    blend_row(row, mut dst[at+left..at+right], .SourceOver)
+                    let at = y*stride+left
+                    if opaque { std.buf.copy_from_slice(mut c.surface.pixels.items,at,row.view_of(),0,right-left) }
+                    else { blend_row(row,mut c.surface.pixels.slice_mut(at,at+right-left),.SourceOver) }
                     y += period
                 }
             }

@@ -29,6 +29,16 @@ priv fn webp_alpha(mut out: std.bytes.Bytes, move src: image.Image) fails { imag
     if out.len() & 1 != 0 { out.push_byte(0) }
 }
 
+// Encode straight RGBA without constructing a canvas. The lossy encoder
+// can reuse the input storage when it needs a separate alpha plane.
+pub fn webp_encode(move src: image.Image, quality: f64) -> Vec<u8> fails { image.Error } {
+    let n = src.w.to_u64()*src.h.to_u64()
+    if n == 0 || n > image.MAX_RASTER_PIXELS || src.pixels.len() != n*4 ||
+        !(quality >= 0.0 && quality <= 100.0) { fail image.Error.Malformed }
+    if quality == 100.0 { return image.webp_encode(src)? }
+    webp_lossy(move src,quality)?
+}
+
 priv fn webp_lossy(move src: image.Image, quality: f64) -> Vec<u8> fails { image.Error } {
     let w = src.w
     let h = src.h

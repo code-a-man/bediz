@@ -329,7 +329,7 @@ pub fn SvgDocument.rect(mut doc: SvgDocument, c: Canvas, x: f64, y: f64, w: f64,
     let dx = if left == 0.0 { "" } else { " x=\"${svg_scalar(left)}\"" }
     let dy = if top == 0.0 { "" } else { " y=\"${svg_scalar(top)}\"" }
     if p.shader is .Pattern { repeat,matrix } {
-        if repeat == .Both && svg_matrix(matrix) == "" && style.stroke is .None &&
+        if repeat == .Both && style.stroke is .None && svg_matrix(matrix) == "" &&
             !casts_shadow(c) && determinant(c.state.matrix) != 0.0 {
             if w == 0.0 || h == 0.0 || c.state.alpha == 0 { return }
             // The nested viewport moves the origin. Keep the original tile

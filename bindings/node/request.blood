@@ -13,6 +13,18 @@ priv fn path_bounds(path: bediz.Path) -> Vec<u8> {
     return move data
 }
 
+priv fn return_dimensions(input: Inputs, w: u32, h: u32, profile: u32) needs { Node } fails { Invalid } {
+    // Growing a full decoded buffer for an eight-byte trailer can
+    // relocate the entire image. Return dimensions in a separate slot.
+    let size = Vec.with_capacity_u8(9)
+    size.push_u32_be(w)
+    size.push_u32_be(h)
+    if profile != 0 { size.push(profile.to_u8()) }
+    let dimensions = 0u64
+    if Node.buffer(input.env, size.len(), size, .None, mut dimensions) != 0 ||
+        Node.set_element(input.env, input.resources, 1, Handle { raw: dimensions }) != 0 { fail Invalid {} }
+}
+
 priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs { Node, std.Unsafe } fails {
     Invalid, bediz.InvalidStop, bediz.DashError, bediz.PathOpError, std.Malformed, std.json.Bad, image.Error, bediz.InvalidRadius, bediz.FontError, bediz.ImageDataError
 } {
@@ -27,8 +39,47 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
         result = input.resources.raw
         return []
     }
+    if payload[0] == 2 {
+        let text = std.text.from_utf8_slice(payload[1..payload.len()])?
+        if input.snapshot == 0 && input.encoder != 0 {
+            let face = 0u64
+            if Node.element(input.env,input.resources,input.base,mut face) != 0 { fail Invalid {} }
+            let enc = std.hot.box_take<Encoders>(input.encoder)
+            defer std.hot.box_put(input.encoder,move enc)
+            if enc.read_fonts.len() == 1 && same_face(input.env,enc.read_face,Handle { raw:face }) {
+                return enc.read_fonts[0].coverage(text)?
+            }
+            // The first coverage query often immediately precedes a text
+            // read. Keep its validated bytes without evicting a warm face
+            // when a fallback font is probed.
+            if enc.read_fonts.len() == 0 {
+                let font = bediz.Font.for_drawing(bytes(input.env,Handle { raw:face })?)?
+                let cache = bediz.GlyphCache.new(move font,2097152)
+                let mask = cache.coverage(text)?
+                let fonts: Vec<bediz.GlyphCache> = []
+                fonts.push(move cache)
+                remember_face(input.env,mut enc,face,move fonts)
+                return move mask
+            }
+        }
+        let font = bediz.Font.for_drawing(asset(input,0)?)?
+        let cache = bediz.GlyphCache.new(move font,0)
+        return cache.coverage(text)?
+    }
     let json = std.text.from_utf8(payload)?
     let req = std.json.decode<Request>(json)?
+    if req.format == "clearReadback" {
+        Node.clear_font_cache()
+        let enc = std.hot.box_take<Encoders>(input.encoder)
+        enc.read_fonts.clear()
+        if enc.read_face != 0 {
+            let _ = Node.unpin(input.env,enc.read_face)
+            enc.read_face = 0
+        }
+        enc.read_pixels = bediz.Readback.new()
+        std.hot.box_put(input.encoder,move enc)
+        return []
+    }
     if req.format == "streamNext" || req.format == "streamCancel" {
         if req.commands.len() != 1 || req.commands[0].args.len() != 1 { fail Invalid {} }
         let id = req.commands[0].args[0].to_u64()
@@ -41,6 +92,35 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
         if chunk.len() > 0 { let _ = enc.streams.insert(id,move stream) }
         return move chunk
     }
+    if req.format == "emoji" && (std.os.target() is .MacOs || (std.os.target() is .Linux && req.commands.len() > 1)) {
+        let n = req.commands.len()
+        let h = if std.os.target() is .MacOs { req.w } else { req.h }
+        if n == 0 || n > 16 || req.w == 0 || req.w > 512 || h == 0 || h > 512 { fail Invalid {} }
+        let size = req.w.to_u64()*h.to_u64()*4*n
+        if size > 4194304 { fail Invalid {} }
+        let ends = [0u32;16]
+        let text = Vec.with_capacity_u8(n*8)
+        for i in 0..n {
+            let label = req.commands[i].text
+            if label.len() == 0 || label.len() > 512 { fail Invalid {} }
+            text.push_bytes(std.bytes.of_str(label))
+            ends[i] = text.len().to_u32()
+        }
+        if std.os.target() is .Linux {
+            // Allocate once for the entire run. Only return the buffer if
+            // every glyph filled its own slice before the workers joined.
+            let font = 0u64
+            let dst = 0u64
+            if Node.element(input.env,input.resources,input.base,mut font) != 0 ||
+                Node.allocate(input.env,size,mut dst,mut result) != 0 { fail Invalid {} }
+            let (addr,len) = buffer_info(input.env,Handle { raw:font })?
+            if Node.cbdt_batch(addr,len,text,ends,n.to_u32(),req.w,h,dst) == 0 { result = 0 }
+            return []
+        }
+        let out = Vec.filled<u8>(size,0)
+        if Node.emoji_batch(text,ends,n.to_u32(),req.w,mut out) == 0 { return [] }
+        return move out
+    }
     if req.format == "emoji" && req.commands.len() == 1 {
         if req.w == 0 || req.w > 512 || req.commands[0].text.len() > 512 { fail Invalid {} }
         let text = std.bytes.of_str(req.commands[0].text)
@@ -50,13 +130,24 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
         let font = 0u64
         if Node.element(input.env,input.resources,input.base,mut font) != 0 { fail Invalid {} }
         let (addr,len) = buffer_info(input.env,Handle { raw: font })?
-        // CoreText writes RGBA directly. HarfBuzz returns an embedded PNG.
-        let cap = if std.os.target() is .MacOs { 4*req.w.to_u64()*req.w.to_u64() } else { 262144u64 }
+        let cap = 8192u64
         let out = Vec.filled<u8>(cap,0)
         let size = Node.emoji(addr,len,text,text.len(),req.w,mut out,cap)
-        if size == cap { return move out }
-        if size == 0 || size > cap { return [] }
-        return out.slice(0,size)
+        // Most PNG strikes fit in 8 KiB. Bound both the encoded bytes and
+        // the decoded dimensions before handing the data to the decoder.
+        if size < 24 || size > 262144 { return [] }
+        if size > cap {
+            out.resize_u8(size,0)
+            if Node.emoji(addr,len,text,text.len(),req.w,mut out,size) != size { return [] }
+        }
+        let png = out.view_of()[0..size]
+        if std.bytes.load_u32_be(png,0) != 0x89504e47 ||
+            std.bytes.load_u32_be(png,16) > 1024 || std.bytes.load_u32_be(png,20) > 1024 { return [] }
+        // A malformed strike should fall back to the outline text run.
+        let .Ok(decoded) = try bediz.decode_raster(png) else { return [] }
+        let (frame,_) = move decoded
+        return_dimensions(input,frame.w,frame.h,0)?
+        return move frame.pixels
     }
     if req.format == "gifFrame" {
         if req.commands.len() != 1 || req.w > 65535 || req.h > 65535 { fail Invalid {} }
@@ -156,15 +247,7 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
             let _ = Node.write_bytes(addr,decoded.pixels,len)
             result = spare
         }
-        // Growing a full decoded buffer for an eight-byte trailer can
-        // relocate the entire image. Return dimensions in a separate slot.
-        let size = Vec.with_capacity_u8(9)
-        size.push_u32_be(decoded.w)
-        size.push_u32_be(decoded.h)
-        if profile != 0 { size.push(profile.to_u8()) }
-        let dimensions = 0u64
-        if Node.buffer(input.env, size.len(), size, .None, mut dimensions) != 0 ||
-            Node.set_element(input.env, input.resources, 1, Handle { raw: dimensions }) != 0 { fail Invalid {} }
+        return_dimensions(input,decoded.w,decoded.h,profile)?
         return move decoded.pixels
     }
     if req.format == "collection" && req.commands.len() == 1 {
@@ -204,14 +287,6 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
         if chars.len() == 0 || Node.bidi_order(chars,chars.len(),cmd.args[0].to_i32(),mut order) == 0 { return [] }
         let out = Vec.with_capacity_u8(chars.len()*4)
         for index in order { out.push_u32_be(index.to_u32()) }
-        return move out
-    }
-    if req.format == "fontCoverage" && req.commands.len() == 1 {
-        let font = bediz.Font.for_drawing(asset(input,0)?)?
-        let out: Vec<u8> = []
-        for code in req.commands[0].text.chars() {
-            out.push(if font.glyph_id(code)? == 0 { 0u8 } else { 1u8 })
-        }
         return move out
     }
     if req.format == "fontPages" && req.commands.len() == 1 {
@@ -254,6 +329,18 @@ priv fn execute(input: Inputs, buffer: Handle, mut result: u64) -> Vec<u8> needs
         out.push_bytes(family.view_of())
         let snapshot = font.metric_snapshot()?
         out.push_bytes(snapshot.view_of())
+        // Reuse registration's already validated copy on the first read.
+        // Plain metadata queries must not evict an active drawing face.
+        if req.commands.len() == 1 && req.commands[0].op == "registerFont" &&
+            input.snapshot == 0 && input.encoder != 0 {
+            let face = 0u64
+            if Node.element(input.env,input.resources,input.base,mut face) != 0 { fail Invalid {} }
+            let fonts: Vec<bediz.GlyphCache> = []
+            fonts.push(bediz.GlyphCache.new(move font,2097152))
+            let enc = std.hot.box_take<Encoders>(input.encoder)
+            remember_face(input.env,mut enc,face,move fonts)
+            std.hot.box_put(input.encoder,move enc)
+        }
         return out
     }
     let pdf = bediz.PdfDocument.new()

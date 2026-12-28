@@ -1,0 +1,119 @@
+namespace bediz
+
+// Retain the common leading contours of consecutive labels. Compare actual
+// outlines so kerning, substitutions and fractional origins are part of the key.
+priv struct StrokePrefix {
+    path: Path = Path.new()
+    count: u64 = 0
+    width: f64 = 0.0
+    w: u32 = 0, h: u32 = 0
+    mask: Mask = Mask { bytes: [] }
+    edges: Vec<GridEdge> = []
+    bounds: GridBounds = GridBounds { left: 0.0,top: 0.0,right: 0.0,bottom: 0.0 }
+}
+
+priv fn common_contours(a: Path, b: Path) -> u64 {
+    let n = std.num.min(a.contours.len(),b.contours.len())
+    for i in 0..n {
+        let p = a.contours[i]
+        let q = b.contours[i]
+        if !p.closed || !q.closed || p.points.len() != q.points.len() || p.curves.len() != q.curves.len() { return i }
+        for j in 0..p.points.len() { if p.points[j] != q.points[j] { return i } }
+        for j in 0..p.curves.len() { if p.curves[j] != q.curves[j] { return i } }
+    }
+    n
+}
+
+// Every band here is shared, so the two-pixel interpolation flags are
+// always zero. Keep the same full-run mask format for subsequent draws.
+priv fn quarter_prefix(mut surface: Surface, mut edges: Vec<GridEdge>, bounds: GridBounds) -> Mask {
+    let r = Rect { left: bounds.left,top: bounds.top,right: bounds.right,bottom: bounds.bottom }
+    if !bounds.contained || r.left < 0.0 || r.top < 0.0 || r.right > surface.width.to_f64() ||
+        r.bottom > surface.height.to_f64() || edges.len() < 2 || !bounds.diagonal || r.right-r.left <= 32.0 ||
+        r.bottom <= r.top || (r.right.ceil()-r.left.floor())*(r.bottom.ceil()-r.top.floor()) > 131072.0 {
+        return Mask { bytes: [] }
+    }
+    let mask = new_mask(r,false)
+    grid_sweep(mut surface,mut mask,mut edges,r,0,.NonZero,false,false,false,true)
+    if mask.last_band <= mask.first_band { return Mask { bytes: [] } }
+    move mask
+}
+
+priv fn join_quarters(mut c: Canvas, prefix: StrokePrefix, tail: Path, color: u32) -> Vec<u8> {
+    let a = prefix.mask
+    if a.bytes.len() == 0 { return [] }
+    let bounds = grid_bounds(c.state.clip)
+    bounds.convex = false
+    let edges: Vec<GridEdge> = []
+    if !grid_geometry(mut edges,mut bounds,tail,c.state.matrix,c.state.clip) || !bounds.contained ||
+        bounds.top < 0.0 || bounds.bottom > c.state.clip.bottom || bounds.right > c.state.clip.right ||
+        bounds.left.floor() < a.x1.to_f64() || edges.len() == 0 ||
+        edges.len()+prefix.edges.len() >= 1048576 { return [] }
+    for e in edges {
+        if e.top < a.first_band || e.end > a.last_band { return [] }
+    }
+    let r = Rect { left: prefix.bounds.left, top: std.num.min(prefix.bounds.top,bounds.top),
+        right: bounds.right, bottom: std.num.max(prefix.bounds.bottom,bounds.bottom) }
+    if (r.right.ceil()-r.left.floor())*(r.bottom.ceil()-r.top.floor()) > 131072.0 { return [] }
+    let mask = new_mask(r,false)
+    grid_sweep(mut c.surface,mut mask,mut edges,r,color,.NonZero,false,false,false,false,a.x1.to_i64()*UNIT_X)
+    if !mask.grid_blend { return [] }
+    let width = a.x1-a.x0
+    for y in a.y0..a.y1 {
+        mask.bytes.copy_from_slice((y-mask.y0)*(mask.x1-mask.x0),a.bytes,(y-a.y0)*width,width)
+    }
+    mask.pairs = Vec.filled<u8>((mask.bytes.len()+7)/8,0)
+    stroke_bytes(mut c,mask,color)
+}
+
+pub fn GlyphCache.record_stroke(mut cache: GlyphCache, mut c: Canvas, move path: Path, color: u32, style: Stroke) -> Vec<u8> {
+    let m = c.state.matrix
+    if !cacheable_fill(c) || !c.browser_coverage || c.opaque || color&255 != 255 ||
+        style.join != .Round || style.cap != .Butt || !style.width.is_finite() || style.width <= 0.0 ||
+        m.a != 1.0 || m.d != 1.0 || m.b != 0.0 || m.c != 0.0 || m.e != 0.0 || m.f != 0.0 ||
+        path.contours.cap() > 256 {
+        return c.record_text_stroke(path,color,style)
+    }
+    let size = 0u64
+    for part in path.contours {
+        size += part.points.cap()+part.curves.cap()
+        if size > 4096 { return c.record_text_stroke(path,color,style) }
+    }
+    let n = common_contours(cache.prefix.path,path)
+    if n < 2 {
+        let bytes = round_grid(mut c,path,color,style.width)
+        if bytes.len() == 0 { bytes = c.record_text_stroke(path,color,style) }
+        cache.prefix = StrokePrefix { path: move path }
+        return move bytes
+    }
+    let clip = c.state.clip
+    if n < cache.prefix.count || cache.prefix.count == 0 || cache.prefix.width != style.width ||
+        cache.prefix.w != c.surface.width || cache.prefix.h != c.surface.height {
+        let outline = stroke_outline(path,style,flatness(m),true,0,n)
+        let bounds = grid_bounds(clip)
+        let edges: Vec<GridEdge> = []
+        if !grid_geometry(mut edges,mut bounds,outline,m,clip) || bounds.convex || edges.cap() > 8192 {
+            return c.record_text_stroke(path,color,style)
+        }
+        cache.prefix.count = n
+        cache.prefix.width = style.width
+        cache.prefix.w = c.surface.width
+        cache.prefix.h = c.surface.height
+        cache.prefix.bounds = bounds
+        cache.prefix.edges = edges.clone()
+        cache.prefix.mask = quarter_prefix(mut c.surface,mut edges,bounds)
+    }
+    // If the suffix could change the prefix coverage, sweep both together.
+    let tail = stroke_outline(path,style,flatness(m),true,cache.prefix.count)
+    let combined = join_quarters(mut c,cache.prefix,tail,color)
+    if combined.len() != 0 { return move combined }
+    let edges = cache.prefix.edges.clone()
+    let bounds = cache.prefix.bounds
+    let mask = Mask { bytes: [] }
+    if grid_geometry(mut edges,mut bounds,tail,m,clip) &&
+        paint_grid(mut c.surface,mut edges,bounds,color,.NonZero,true,mut mask,clip,true,true) &&
+        mask.grid_blend && mask.bytes.len() > 0 {
+        return stroke_bytes(mut c,mask,color)
+    }
+    c.record_text_stroke(path,color,style)
+}

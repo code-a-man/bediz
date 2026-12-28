@@ -169,3 +169,24 @@ test "readback skips transparent spans without losing sparse pixels near SIMD bo
         for i in 0..words.len() { assert words[i] == std.bytes.load_u32_le(expected.data,i*4) }
     }
 }
+
+test "recycled readback clears the entire dirty span including the scalar tail" {
+    let frame = Readback.new()
+    for n in [137u32,137,32,1,1,41,41] {
+        let c = Canvas.recycle_readback(n,1,move frame)?
+        for pixel in c.surface.pixels { assert pixel == 0 }
+        let last = n.to_u64()-1
+        c.surface.pixels[last] = 0xff1144ff
+        if n > 32 { c.surface.pixels[18] = premul(0x69b5f2aa,255) }
+        let expected = c.get_image_data(0,0,n.to_i32(),1)?
+        frame = c.readback_le()
+        assert frame.offset()+frame.span().len() == n.to_u64()
+        for i in 0..frame.len() {
+            let pixel = if i < frame.offset() { 0u32 } else { frame.span()[i-frame.offset()] }
+            assert pixel == std.bytes.load_u32_le(expected.data,i*4)
+        }
+    }
+    let blank = Canvas.recycle_readback(1,41,move frame)?
+    let result = blank.readback_le()
+    assert result.len() == 41 && result.span().len() == 0
+}

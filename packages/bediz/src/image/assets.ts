@@ -113,7 +113,12 @@ export type SvgSource = {
 }
 let tiles = new WeakMap<SvgSource, { data: Map<string, Bitmap>; bytes: number }>()
 
+// Repeated loads can share private pixels and mip levels, never Image state.
+// The key is a private snapshot, since callers can rewrite their input.
+let lastPng: { encoded: Buffer; bitmap: Bitmap } | undefined
+
 export function clearImageCaches() {
+  lastPng = undefined
   spare = undefined
   levels = new WeakMap()
   converted = new WeakMap()
@@ -184,9 +189,7 @@ function svgBytes(bytes: Uint8Array) {
 
 // Only a private, unpooled decode result can be released after reduction.
 // A pattern, a full-size draw or a second scale permanently pins its pixels.
-function shrinkableBitmap(width: number, height: number, pixels: Buffer, encoded: Buffer): Bitmap {
-  let storage = takeBuffer(encoded.length) ?? Buffer.allocUnsafeSlow(encoded.length)
-  storage.set(encoded)
+function shrinkableBitmap(width: number, height: number, pixels: Buffer, storage: Buffer): Bitmap {
   let pinned = false
   const bitmap: Bitmap = {
     width,
@@ -196,7 +199,7 @@ function shrinkableBitmap(width: number, height: number, pixels: Buffer, encoded
         const original = privatePixels.get(bitmap)
         if (original) {
           privatePixels.delete(bitmap)
-          recycle(storage)
+          if (storage !== lastPng?.encoded) recycle(storage)
           storage = original
         } else storage = render(job(1, 1, [], [storage], 'decode'))
         pinned = true
@@ -219,6 +222,8 @@ function decodeBitmap(bytes: Uint8Array): Bitmap {
     data.readUInt32BE(0) === 0x89504e47 &&
     data.readUInt32BE(4) === 0x0d0a1a0a
   const length = png ? data.readUInt32BE(16) * data.readUInt32BE(20) * 4 : 0
+  const cacheable = png && length >= 16384 && length <= 4 * 1024 * 1024 && data.length <= 256 * 1024
+  if (cacheable && lastPng?.encoded.equals(data)) return lastPng.bitmap
   let target = takeBuffer(length)
   if (!target && length >= 16384 && length < 1024 * 1024) {
     target = Buffer.from(new SharedArrayBuffer(length))
@@ -230,14 +235,22 @@ function decodeBitmap(bytes: Uint8Array): Bitmap {
   const height = size.readUInt32BE(4)
   // Keep a snapshot only for large, compact PNGs. Shared input may change
   // between decoding and copying, so it must keep the original pixels.
-  if (pixels.length >= 1024 * 1024 && data.length <= pixels.length / 4 && png && !size[8])
-    return shrinkableBitmap(width, height, pixels, data)
-  return {
+  const shrink = pixels.length >= 1024 * 1024 && data.length <= pixels.length / 4 && png && !size[8]
+  const keep = cacheable && pixels.length === length
+  const bitmap: Bitmap = {
     width,
     height,
     data: pixels,
     colorSpace: size[8] === 2 ? 'icc-p3' : size[8] === 1 ? 'display-p3' : 'srgb',
   }
+  if (shrink || keep) {
+    const encoded = takeBuffer(data.length) ?? Buffer.allocUnsafeSlow(data.length)
+    encoded.set(data)
+    const result = shrink ? shrinkableBitmap(width, height, pixels, encoded) : bitmap
+    if (keep) lastPng = { encoded, bitmap: result }
+    return result
+  }
+  return bitmap
 }
 
 async function decodeSource(image: Image, state: ImageState, source: string | Uint8Array) {
